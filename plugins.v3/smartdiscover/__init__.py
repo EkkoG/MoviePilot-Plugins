@@ -272,7 +272,7 @@ class SmartDiscover(_PluginBase):
         "自动发现并订阅库外高分电影、已完结单季短剧、已看剧集下一季和系列续集（支持复用主程序 AI 终选）。"
     )
     plugin_icon = "Youtube_A.png"
-    plugin_version = "1.4.0"
+    plugin_version = "1.4.1"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "smartdiscover_"
@@ -1371,8 +1371,8 @@ class SmartDiscover(_PluginBase):
         )
         try:
             raw_reply = _run_coro_sync(
-                self._invoke_host_llm(sys_prompt, user_prompt, timeout=30.0),
-                timeout=35.0,
+                self._invoke_host_llm(sys_prompt, user_prompt, timeout=60.0),
+                timeout=65.0,
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[SmartDiscover] AI 口味画像提炼失败，本轮熔断降级到规则排序: {exc}")
@@ -1459,8 +1459,8 @@ class SmartDiscover(_PluginBase):
             )
             try:
                 raw_reply = _run_coro_sync(
-                    self._invoke_host_llm(sys_prompt, user_prompt, timeout=30.0),
-                    timeout=35.0,
+                    self._invoke_host_llm(sys_prompt, user_prompt, timeout=60.0),
+                    timeout=65.0,
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[SmartDiscover] AI 跨圈层荐片第 {round_num} 轮调用失败，熔断后续 AI 阶段: {exc}")
@@ -2079,11 +2079,13 @@ class SmartDiscover(_PluginBase):
     # ------------------------------------------------------------------
 
     @staticmethod
-    async def _invoke_host_llm(sys_prompt: str, user_prompt: str, timeout: float = 45.0) -> str:
+    async def _invoke_host_llm(sys_prompt: str, user_prompt: str, timeout: float = 60.0) -> str:
         from app.agent.llm.helper import LLMHelper
 
-        # 不硬编码 temperature，沿用主程序 LLM_TEMPERATURE 配置（同时兼容推理模型固定温度限制）
-        llm = await LLMHelper.get_llm(streaming=False, thinking_level="off")
+        # 必须显式传 thinking_level="auto"：MoviePilot 省略或传 "off" 时会向 OpenAI 兼容端点透传
+        # reasoning_effort="none"，LiteLLM / 部分推理模型会直接返回 400 UnsupportedParamsError；
+        # 传 "auto" 不额外注入厂商思考参数，且不硬编码 temperature，兼容各类模型与网关。
+        llm = await LLMHelper.get_llm(streaming=False, thinking_level="auto")
         try:
             try:
                 from langchain_core.messages import HumanMessage, SystemMessage
@@ -2137,8 +2139,8 @@ class SmartDiscover(_PluginBase):
         )
         try:
             content = _run_coro_sync(
-                self._invoke_host_llm(sys_prompt, user_prompt, timeout=50.0),
-                timeout=55.0,
+                self._invoke_host_llm(sys_prompt, user_prompt, timeout=90.0),
+                timeout=95.0,
             )
             if not content:
                 logger.warning("[SmartDiscover] 主程序 AI 终选返回为空，已降级为多样性规则排序")
