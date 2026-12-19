@@ -853,8 +853,10 @@ def test_smartdiscover_e2e_dry_run_subscribe_backfill_stale_cleanup_and_clone_ui
     clone._store = dict(plugin._store)
     page_nodes = clone.get_page()
     assert page_nodes[0]["component"] == "VRow"  # 顶部 4 格统计卡片
-    toolbar_btns = page_nodes[1]["content"]
-    assert toolbar_btns[0]["events"]["click"]["api"] == "plugin/SmartDiscoverClone/dry_run"
+    header_actions = page_nodes[1]["content"][1]["content"]
+    action_apis = [b["events"]["click"]["api"] for b in header_actions if b.get("component") == "VBtn"]
+    assert "plugin/SmartDiscoverClone/dry_run" in action_apis
+    assert "plugin/SmartDiscoverClone/run_now" in action_apis
     # 正常状态不显示冗余绿色 VAlert；错误状态才显示 VAlert
     assert not any(n.get("component") == "VAlert" for n in page_nodes)
     clone._store["last_status"] = {"time": "2026-06-01 02:00:00", "level": "error", "message": "测试错误"}

@@ -266,7 +266,7 @@ class SmartDiscover(_PluginBase):
         "自动发现并订阅库外高分电影、已完结单季短剧、已看剧集下一季和系列续集（支持复用主程序 AI 终选）。"
     )
     plugin_icon = "Youtube_A.png"
-    plugin_version = "1.2.4"
+    plugin_version = "1.2.5"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "smartdiscover_"
@@ -2896,7 +2896,7 @@ class SmartDiscover(_PluginBase):
         pages.append(
             {
                 "component": "VRow",
-                "props": {"class": "mb-2"},
+                "props": {"class": "mb-3"},
                 "content": [
                     self._build_stat_card("今日已订阅", f"{today_count} / {self._daily_limit}", "primary"),
                     self._build_stat_card("累计淘片", f"{subscribed_total} 部", "deep-orange"),
@@ -2910,89 +2910,7 @@ class SmartDiscover(_PluginBase):
             }
         )
 
-        # 2. 轻量操作栏（去掉嵌套外框，只常驻两个核心操作）
-        toolbar_items: List[dict] = [
-            {
-                "component": "VBtn",
-                "props": {
-                    "color": "primary",
-                    "variant": "flat",
-                    "size": "small",
-                    "prepend-icon": "mdi-eye-outline",
-                },
-                "text": "预览推荐（不订阅）",
-                "events": {
-                    "click": {
-                        "api": f"plugin/{plugin_id}/dry_run",
-                        "method": "post",
-                    }
-                },
-            },
-            {
-                "component": "VBtn",
-                "props": {
-                    "color": "success",
-                    "variant": "tonal",
-                    "size": "small",
-                    "prepend-icon": "mdi-play",
-                },
-                "text": "立即淘片订阅",
-                "events": {
-                    "click": {
-                        "api": f"plugin/{plugin_id}/run_now",
-                        "method": "post",
-                    }
-                },
-            },
-        ]
-        if preview.get("time"):
-            toolbar_items.append(
-                {
-                    "component": "VBtn",
-                    "props": {
-                        "color": "secondary",
-                        "variant": "text",
-                        "size": "small",
-                        "prepend-icon": "mdi-broom",
-                    },
-                    "text": "清空预览",
-                    "events": {
-                        "click": {
-                            "api": f"plugin/{plugin_id}/clear_history",
-                            "method": "post",
-                        }
-                    },
-                }
-            )
-        if ignored_keys:
-            toolbar_items.append(
-                {
-                    "component": "VBtn",
-                    "props": {
-                        "color": "warning",
-                        "variant": "text",
-                        "size": "small",
-                        "prepend-icon": "mdi-restore",
-                    },
-                    "text": f"恢复不再推荐 ({len(ignored_keys)})",
-                    "events": {
-                        "click": {
-                            "api": f"plugin/{plugin_id}/reset_ignored",
-                            "method": "post",
-                        }
-                    },
-                }
-            )
-
-        pages.append(
-            {
-                "component": "div",
-                "props": {"class": "d-flex flex-wrap align-center ga-2 mb-3"},
-                "content": toolbar_items,
-            }
-        )
-
-        # 3. 状态提示条：仅在出错/警告时高亮 VAlert，正常成功信息不占大横幅破坏卡片节奏
+        # 2. 状态提示条：仅在出错/警告时高亮 VAlert
         if last_status.get("message"):
             alert_type = str(last_status.get("level") or "info")
             if alert_type in ("warning", "error"):
@@ -3009,16 +2927,109 @@ class SmartDiscover(_PluginBase):
                     }
                 )
 
-        # 4. 最近一次试跑预览（扁平无嵌套外框，默认 4 部正好铺满一行）
+        # 紧凑操作按钮组（统一单色主次 + rounded-lg，直接融入首个区块标题行右侧，不单独占行）
+        action_btns: List[dict] = []
+        if ignored_keys:
+            action_btns.append(
+                {
+                    "component": "VBtn",
+                    "props": {
+                        "variant": "text",
+                        "size": "x-small",
+                        "rounded": "lg",
+                        "color": "medium-emphasis",
+                        "prepend-icon": "mdi-restore",
+                    },
+                    "text": f"恢复忽略 ({len(ignored_keys)})",
+                    "events": {
+                        "click": {
+                            "api": f"plugin/{plugin_id}/reset_ignored",
+                            "method": "post",
+                        }
+                    },
+                }
+            )
+        action_btns.extend(
+            [
+                {
+                    "component": "VBtn",
+                    "props": {
+                        "variant": "outlined",
+                        "size": "small",
+                        "rounded": "lg",
+                        "prepend-icon": "mdi-eye-outline",
+                    },
+                    "text": "预览推荐",
+                    "events": {
+                        "click": {
+                            "api": f"plugin/{plugin_id}/dry_run",
+                            "method": "post",
+                        }
+                    },
+                },
+                {
+                    "component": "VBtn",
+                    "props": {
+                        "color": "primary",
+                        "variant": "flat",
+                        "size": "small",
+                        "rounded": "lg",
+                        "prepend-icon": "mdi-play",
+                    },
+                    "text": "立即淘片",
+                    "events": {
+                        "click": {
+                            "api": f"plugin/{plugin_id}/run_now",
+                            "method": "post",
+                        }
+                    },
+                },
+            ]
+        )
+
+        actions_placed = False
+
+        # 3. 最近一次试跑预览（操作按钮直接放在标题行右侧，清空预览就近归位）
         if preview.get("time"):
             preview_cards = [self._build_media_card(it, is_preview=True) for it in preview_items[:4]]
+            prev_ts = str(preview.get("time") or "")
+            short_prev_ts = prev_ts[5:16] if len(prev_ts) >= 16 else prev_ts
+            preview_right = [
+                {
+                    "component": "VBtn",
+                    "props": {
+                        "variant": "text",
+                        "size": "x-small",
+                        "rounded": "lg",
+                        "color": "medium-emphasis",
+                        "prepend-icon": "mdi-broom",
+                    },
+                    "text": "清空预览",
+                    "events": {
+                        "click": {
+                            "api": f"plugin/{plugin_id}/clear_history",
+                            "method": "post",
+                        }
+                    },
+                },
+                *action_btns,
+            ]
+            actions_placed = True
             pages.append(
                 {
                     "component": "div",
-                    "props": {"class": "d-flex justify-space-between align-center mb-2 text-caption text-medium-emphasis"},
+                    "props": {"class": "d-flex flex-wrap justify-space-between align-center ga-2 mb-2"},
                     "content": [
-                        {"component": "span", "text": f"最近一次试跑预览（{preview.get('time')}）"},
-                        {"component": "span", "text": f"共 {len(preview_cards)} 部"},
+                        {
+                            "component": "div",
+                            "props": {"class": "text-body-2 font-weight-medium text-medium-emphasis"},
+                            "text": f"推荐预览 · {short_prev_ts}",
+                        },
+                        {
+                            "component": "div",
+                            "props": {"class": "d-flex flex-wrap align-center ga-2"},
+                            "content": preview_right,
+                        },
                     ],
                 }
             )
@@ -3032,13 +3043,32 @@ class SmartDiscover(_PluginBase):
                 else {
                     "component": "div",
                     "props": {"class": "text-body-2 text-medium-emphasis text-center pa-4 mb-4"},
-                    "text": "本次试跑没有筛出可推荐的新片。",
+                    "text": "本次预览没有筛出可推荐的新片。",
                 }
             )
 
-        # 5. 淘片订阅记录（无嵌套外框；超过 8 条自动按 8 条/页分窗翻页）
+        # 4. 淘片订阅记录（若无预览，操作按钮直接融入本区块标题行右侧）
         recent_history = history[:48]
         if not recent_history:
+            if not actions_placed:
+                pages.append(
+                    {
+                        "component": "div",
+                        "props": {"class": "d-flex flex-wrap justify-space-between align-center ga-2 mb-2"},
+                        "content": [
+                            {
+                                "component": "div",
+                                "props": {"class": "text-body-2 font-weight-medium text-medium-emphasis"},
+                                "text": "淘片订阅记录",
+                            },
+                            {
+                                "component": "div",
+                                "props": {"class": "d-flex flex-wrap align-center ga-2"},
+                                "content": action_btns,
+                            },
+                        ],
+                    }
+                )
             pages.append(
                 {
                     "component": "div",
@@ -3048,13 +3078,30 @@ class SmartDiscover(_PluginBase):
             )
         elif len(recent_history) <= 8:
             history_cards = [self._build_media_card(it, is_preview=False) for it in recent_history]
+            right_node: dict = (
+                {
+                    "component": "div",
+                    "props": {"class": "d-flex flex-wrap align-center ga-2"},
+                    "content": action_btns,
+                }
+                if not actions_placed
+                else {
+                    "component": "span",
+                    "props": {"class": "text-caption text-medium-emphasis"},
+                    "text": f"共 {len(history_cards)} 条",
+                }
+            )
             pages.append(
                 {
                     "component": "div",
-                    "props": {"class": "d-flex justify-space-between align-center mb-2 text-caption text-medium-emphasis"},
+                    "props": {"class": "d-flex flex-wrap justify-space-between align-center ga-2 mb-2"},
                     "content": [
-                        {"component": "span", "text": "淘片订阅记录"},
-                        {"component": "span", "text": f"共 {len(history_cards)} 条"},
+                        {
+                            "component": "div",
+                            "props": {"class": "text-body-2 font-weight-medium text-medium-emphasis"},
+                            "text": f"淘片订阅记录 · {len(history_cards)} 条" if not actions_placed else "淘片订阅记录",
+                        },
+                        right_node,
                     ],
                 }
             )
@@ -3066,6 +3113,25 @@ class SmartDiscover(_PluginBase):
                 }
             )
         else:
+            if not actions_placed:
+                pages.append(
+                    {
+                        "component": "div",
+                        "props": {"class": "d-flex flex-wrap justify-space-between align-center ga-2 mb-2"},
+                        "content": [
+                            {
+                                "component": "div",
+                                "props": {"class": "text-body-2 font-weight-medium text-medium-emphasis"},
+                                "text": f"淘片订阅记录 · {len(recent_history)} 条",
+                            },
+                            {
+                                "component": "div",
+                                "props": {"class": "d-flex flex-wrap align-center ga-2"},
+                                "content": action_btns,
+                            },
+                        ],
+                    }
+                )
             page_size = 8
             chunks = [recent_history[i : i + page_size] for i in range(0, len(recent_history), page_size)]
             window_items = []
@@ -3080,7 +3146,7 @@ class SmartDiscover(_PluginBase):
                                     "class": "d-flex justify-space-between align-center mb-2 text-caption text-medium-emphasis"
                                 },
                                 "content": [
-                                    {"component": "span", "text": f"淘片订阅记录 · 第 {p_idx} / {len(chunks)} 页"},
+                                    {"component": "span", "text": f"第 {p_idx} / {len(chunks)} 页"},
                                     {"component": "span", "text": f"本页 {len(chunk)} 条"},
                                 ],
                             },
