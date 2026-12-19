@@ -266,7 +266,7 @@ class SmartDiscover(_PluginBase):
         "自动发现并订阅库外高分电影、已完结单季短剧、已看剧集下一季和系列续集（支持复用主程序 AI 终选）。"
     )
     plugin_icon = "Youtube_A.png"
-    plugin_version = "1.2.3"
+    plugin_version = "1.2.4"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "smartdiscover_"
@@ -2098,8 +2098,8 @@ class SmartDiscover(_PluginBase):
                     )
                 return {"code": 0, "msg": msg, "added": 0, "items": []}
 
-            # 4. 终选（复用主程序 AI，或强多样性规则排序；若 brainstorm 阶段主程序 AI 已超时/异常则直接跳过避免双重等待）
-            pick_target = max(cfg.daily_limit, min(5, len(shortlist))) if dry_run else remaining
+            # 4. 终选（复用主程序 AI，或强多样性规则排序；预览默认取 4 部刚好铺满 4 列卡片行不落单）
+            pick_target = max(cfg.daily_limit, min(4, len(shortlist))) if dry_run else remaining
             selected = self._curate_with_host_llm(
                 shortlist,
                 pick_target,
@@ -2720,8 +2720,7 @@ class SmartDiscover(_PluginBase):
         status = str(item.get("status") or "").strip()
         is_hidden_gem = bool(item.get("is_hidden_gem"))
 
-        # 1. 紧凑单行标题（避免 VCardTitle 默认大行高导致换行割裂）
-        title_text = f"{title} ({year})" if year and f"({year})" not in title else title
+        # 1. 紧凑单行片名（不把年份挤进标题，避免长片名把年份截成 "(20..."）
         if tmdb_id:
             tmdb_path = "tv" if mtype == "tv" else "movie"
             title_inner: dict = {
@@ -2731,35 +2730,16 @@ class SmartDiscover(_PluginBase):
                     "target": "_blank",
                     "rel": "noopener noreferrer",
                     "class": "text-decoration-none",
-                    "title": title_text,
+                    "title": f"{title} ({year})" if year else title,
                 },
-                "text": title_text,
+                "text": title,
             }
         else:
-            title_inner = {"component": "span", "props": {"title": title_text}, "text": title_text}
+            title_inner = {"component": "span", "props": {"title": title}, "text": title}
 
-        # 2. 精简单行徽章（控制数量，避免多行堆砌）
+        # 2. 严格 2 枚精简徽章，绝不换行挤高卡片
         chips: List[dict] = []
-        type_text = f"剧集 · {ep_count}集" if (mtype == "tv" and ep_count) else ("剧集" if mtype == "tv" else "电影")
-        if rating:
-            score_part = f"豆瓣 {douban_rating}" if douban_rating else f"{rating}分"
-            type_text = f"{type_text} · {score_part}"
-        chips.append(
-            {
-                "component": "VChip",
-                "props": {"size": "x-small", "variant": "tonal", "color": "indigo"},
-                "text": type_text,
-            }
-        )
-        if channel_short:
-            chips.append(
-                {
-                    "component": "VChip",
-                    "props": {"size": "x-small", "variant": "tonal", "color": "teal"},
-                    "text": channel_short,
-                }
-            )
-        if not is_preview and status:
+        if not is_preview and status and status != "subscribed":
             st_label, st_color = status_meta.get(status, (status, "default"))
             chips.append(
                 {
@@ -2768,12 +2748,36 @@ class SmartDiscover(_PluginBase):
                     "text": st_label,
                 }
             )
-        elif is_preview and is_hidden_gem:
+        else:
+            if mtype == "tv" and ep_count:
+                first_chip = f"剧集·{ep_count}集"
+            elif year:
+                first_chip = f"{'剧集' if mtype == 'tv' else '电影'}·{year}"
+            else:
+                first_chip = "剧集" if mtype == "tv" else "电影"
             chips.append(
                 {
                     "component": "VChip",
-                    "props": {"size": "x-small", "variant": "tonal", "color": "amber-darken-2"},
-                    "text": "遗珠",
+                    "props": {"size": "x-small", "variant": "tonal", "color": "indigo"},
+                    "text": first_chip,
+                }
+            )
+
+        if rating:
+            score_text = f"豆瓣 {douban_rating}" if douban_rating else f"评分 {rating}"
+            chips.append(
+                {
+                    "component": "VChip",
+                    "props": {"size": "x-small", "variant": "tonal", "color": "teal"},
+                    "text": score_text,
+                }
+            )
+        elif channel_short:
+            chips.append(
+                {
+                    "component": "VChip",
+                    "props": {"size": "x-small", "variant": "tonal", "color": "teal"},
+                    "text": channel_short,
                 }
             )
 
@@ -2785,7 +2789,7 @@ class SmartDiscover(_PluginBase):
             },
             {
                 "component": "div",
-                "props": {"class": "d-flex flex-wrap ga-1 mb-2"},
+                "props": {"class": "d-flex flex-nowrap ga-1 mb-2 overflow-hidden"},
                 "content": chips,
             },
         ]
@@ -2796,17 +2800,26 @@ class SmartDiscover(_PluginBase):
                     "props": {
                         "class": "text-caption text-medium-emphasis mb-1",
                         "title": reason,
-                        "style": "display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;",
+                        "style": "display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;line-height:1.4;",
                     },
                     "text": reason,
                 }
             )
 
+        # 底部单行轻信息（控制长度，避免截断日期）
         footer_parts: List[str] = []
-        if genres:
-            footer_parts.append(" / ".join(genres[:3]))
-        if not is_preview and time_str:
-            footer_parts.append(time_str[:16])
+        if channel_short:
+            footer_parts.append(channel_short)
+        if is_preview:
+            if is_hidden_gem:
+                footer_parts.append("遗珠")
+            elif genres:
+                footer_parts.append("/".join(genres[:2]))
+        else:
+            if time_str:
+                # 2026-12-19 18:26:28 -> 12-19 18:26
+                short_ts = time_str[5:16] if len(time_str) >= 16 else time_str
+                footer_parts.append(short_ts)
         if footer_parts:
             body_items.append(
                 {
@@ -2890,7 +2903,7 @@ class SmartDiscover(_PluginBase):
                     self._build_stat_card("推荐曝光中", f"{len(tag_ledger)} 部", "indigo"),
                     self._build_stat_card(
                         "最新预览" if preview_items else "不再推荐",
-                        f"{len(preview_items)} 部" if preview_items else f"{len(ignored_keys)} 部",
+                        f"{min(4, len(preview_items))} 部" if preview_items else f"{len(ignored_keys)} 部",
                         "teal",
                     ),
                 ],
@@ -2979,27 +2992,26 @@ class SmartDiscover(_PluginBase):
             }
         )
 
-        # 3. 状态提示条（紧凑单行）
+        # 3. 状态提示条：仅在出错/警告时高亮 VAlert，正常成功信息不占大横幅破坏卡片节奏
         if last_status.get("message"):
             alert_type = str(last_status.get("level") or "info")
-            if alert_type not in ("success", "info", "warning", "error"):
-                alert_type = "info"
-            pages.append(
-                {
-                    "component": "VAlert",
-                    "props": {
-                        "type": alert_type,
-                        "variant": "tonal",
-                        "density": "compact",
-                        "class": "mb-3",
-                        "text": f"[{last_status.get('time', '')}] {last_status.get('message', '')}",
-                    },
-                }
-            )
+            if alert_type in ("warning", "error"):
+                pages.append(
+                    {
+                        "component": "VAlert",
+                        "props": {
+                            "type": alert_type,
+                            "variant": "tonal",
+                            "density": "compact",
+                            "class": "mb-3",
+                            "text": f"[{last_status.get('time', '')}] {last_status.get('message', '')}",
+                        },
+                    }
+                )
 
-        # 4. 最近一次试跑预览（扁平无嵌套外框）
+        # 4. 最近一次试跑预览（扁平无嵌套外框，默认 4 部正好铺满一行）
         if preview.get("time"):
-            preview_cards = [self._build_media_card(it, is_preview=True) for it in preview_items]
+            preview_cards = [self._build_media_card(it, is_preview=True) for it in preview_items[:4]]
             pages.append(
                 {
                     "component": "div",

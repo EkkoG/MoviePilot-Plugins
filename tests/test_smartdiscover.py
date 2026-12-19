@@ -845,7 +845,7 @@ def test_smartdiscover_e2e_dry_run_subscribe_backfill_stale_cleanup_and_clone_ui
         assert second_res["added"] == 0
         assert "达到每日上限" in (plugin.get_data("last_status") or {}).get("message", "")
 
-    # 5. 验证 get_page() 展示顶部统计卡片、动态 plugin_id 按钮、状态 VAlert 与无嵌套白底影视卡片网格
+    # 5. 验证 get_page() 展示顶部统计卡片、动态 plugin_id 按钮与无嵌套白底影视卡片网格（异常时显示 VAlert）
     class SmartDiscoverClone(plugin_mod.SmartDiscover):
         pass
 
@@ -855,7 +855,11 @@ def test_smartdiscover_e2e_dry_run_subscribe_backfill_stale_cleanup_and_clone_ui
     assert page_nodes[0]["component"] == "VRow"  # 顶部 4 格统计卡片
     toolbar_btns = page_nodes[1]["content"]
     assert toolbar_btns[0]["events"]["click"]["api"] == "plugin/SmartDiscoverClone/dry_run"
-    assert page_nodes[2]["component"] == "VAlert"
+    # 正常状态不显示冗余绿色 VAlert；错误状态才显示 VAlert
+    assert not any(n.get("component") == "VAlert" for n in page_nodes)
+    clone._store["last_status"] = {"time": "2026-06-01 02:00:00", "level": "error", "message": "测试错误"}
+    assert any(n.get("component") == "VAlert" for n in clone.get_page())
+    clone._store["last_status"] = dict(plugin._store["last_status"])
     # 预览与历史卡片网格（扁平无嵌套）
     grids = [
         n for n in page_nodes if n.get("component") == "div" and "grid-info-card" in str(n.get("props", {}).get("class", ""))
