@@ -10,6 +10,7 @@ from typing import Any, Coroutine, Dict, List, Optional, Sequence, Set, Tuple, T
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 
 from app.application.subscription.delete import SubscribeDeletionActor
 from app.chain.douban import DoubanChain
@@ -51,8 +52,10 @@ from .discovery import (
     merge_mp_wanted_seeds,
     normalize_mp_media_type,
     parse_iso_date,
+    parse_iso_datetime,
     parse_llm_selection,
     parse_tmdb_id,
+    plan_tag_sync_actions,
     resolve_tmdb_genres,
     sanitize_secret_text,
     score_candidate,
@@ -242,7 +245,7 @@ class SmartDiscover(_PluginBase):
         "自动发现并订阅库外高分电影、已完结单季短剧、已看剧集下一季和系列续集（支持复用主程序 AI 终选）。"
     )
     plugin_icon = "Youtube_A.png"
-    plugin_version = "1.0.0"
+    plugin_version = "1.1.0"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "smartdiscover_"
@@ -253,6 +256,7 @@ class SmartDiscover(_PluginBase):
         super().__init__()
         self._config_lock = threading.Lock()
         self._run_lock = threading.Lock()
+        self._tag_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._reset_defaults()
 
@@ -277,6 +281,8 @@ class SmartDiscover(_PluginBase):
         self._stale_days: int = 7
         self._excluded_genres: str = "纪录,真人秀,脱口秀,新闻"
         self._subscribe_username: str = "智能淘片"
+        self._discovery_tag: str = "智能淘片"
+        self._tag_ttl_days: int = 14
         self._llm_enabled: bool = False
 
     def init_plugin(self, config: Optional[Dict[str, Any]] = None) -> None:
@@ -309,6 +315,10 @@ class SmartDiscover(_PluginBase):
                 else "纪录,真人秀,脱口秀,新闻"
             ).strip()
             self._subscribe_username = str(config.get("subscribe_username") or "智能淘片").strip() or "智能淘片"
+            self._discovery_tag = str(
+                config.get("discovery_tag") if config.get("discovery_tag") is not None else "智能淘片"
+            ).strip()
+            self._tag_ttl_days = _safe_int(config.get("tag_ttl_days"), 14, 0, 90)
             self._llm_enabled = bool(config.get("llm_enabled", False))
 
     def _snapshot_config(self) -> DiscoveryConfig:
@@ -333,6 +343,8 @@ class SmartDiscover(_PluginBase):
                 excluded_users=_split_csv(self._excluded_users),
                 skip_adult_providers=self._skip_adult_providers,
                 subscribe_username=self._subscribe_username,
+                discovery_tag=self._discovery_tag,
+                tag_ttl_days=self._tag_ttl_days,
             )
 
     def get_state(self) -> bool:
@@ -406,27 +418,143 @@ class SmartDiscover(_PluginBase):
             post_kwargs["source"] = str(source)
         self.post_message(**post_kwargs)
 
+    @staticmethod
+    def _field_of(obj: Any, key: str) -> Any:
+        if obj is None:
+            return None
+        if isinstance(obj, dict):
+            return obj.get(key)
+        return getattr(obj, key, None)
+
+    @eventmanager.register(EventType.TransferComplete)
+    def handle_transfer_complete(self, event: Event) -> None:
+        """
+        监听 MoviePilot 整理入库完成事件：
+        若入库影片是本插件近期淘片订阅的，立即登记待打标队列并尝试为媒体服务器条目打上推广标签，
+        使下游推荐插件（如 Emby.DailyPicks）第一时间豁免新片降权并优先曝光。
+        """
+        if not self._enabled or not event or not event.event_data:
+            return
+        cfg = self._snapshot_config()
+        if not cfg.discovery_tag:
+            return
+
+        data = event.event_data
+        mediainfo = self._field_of(data, "mediainfo")
+        if mediainfo is None:
+            return
+        meta = self._field_of(data, "meta")
+
+        mtype = normalize_mp_media_type(self._field_of(mediainfo, "type"))
+        tmdb_id = parse_tmdb_id(self._field_of(mediainfo, "tmdb_id"))
+        if not tmdb_id:
+            # 仅在 media_source 明确为 TMDB 时才回退读取 media_id，防止豆瓣/Bangumi 数字 ID 撞车
+            raw_src = self._field_of(mediainfo, "media_source")
+            src_str = str(getattr(raw_src, "value", raw_src) or "").strip().lower()
+            if src_str in ("themoviedb", "tmdb"):
+                tmdb_id = parse_tmdb_id(self._field_of(mediainfo, "media_id"))
+        if not mtype or not tmdb_id:
+            return
+
+        transferred_season = parse_tmdb_id(
+            self._field_of(meta, "begin_season") or self._field_of(mediainfo, "season")
+        )
+        title = str(self._field_of(mediainfo, "title") or "").strip()
+        local_tz = _resolve_host_tz()
+        now_dt = datetime.now(local_tz)
+        now_utc = now_dt.astimezone(timezone.utc)
+        now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+        active_ttl = max(1, cfg.tag_ttl_days) if cfg.tag_ttl_days > 0 else 30
+        cutoff_ts = now_utc.timestamp() - active_ttl * 86400
+
+        history: List[Dict[str, Any]] = list(self.get_data("history") or [])
+
+        # 只匹配近期有效期内的本插件淘片记录（防止过期摘标后，日后洗版/重刮削再次误打标）
+        matched = False
+        for rec in history:
+            if str(rec.get("status") or "").strip().lower() != "subscribed":
+                continue
+            if normalize_mp_media_type(rec.get("media_type")) != mtype or parse_tmdb_id(rec.get("tmdb_id")) != tmdb_id:
+                continue
+            rec_dt = parse_iso_datetime(rec.get("time"), default_tz=local_tz)
+            if rec_dt is not None and rec_dt.timestamp() < cutoff_ts:
+                continue
+            if mtype == "tv":
+                rec_season = parse_tmdb_id(rec.get("season"))
+                if rec_season and transferred_season and rec_season != transferred_season:
+                    continue
+            matched = True
+            if not title:
+                title = str(rec.get("title") or "").strip()
+            break
+        if not matched:
+            return
+
+        newly_enqueued = False
+        with self._tag_lock:
+            tag_ledger: List[Dict[str, Any]] = list(self.get_data("tag_ledger") or [])
+            already_tagged = any(
+                normalize_mp_media_type(e.get("media_type")) == mtype and parse_tmdb_id(e.get("tmdb_id")) == tmdb_id
+                for e in tag_ledger
+            )
+            if already_tagged:
+                return
+            pending: List[Dict[str, Any]] = list(self.get_data("pending_tags") or [])
+            exists = any(
+                normalize_mp_media_type(p.get("media_type")) == mtype and parse_tmdb_id(p.get("tmdb_id")) == tmdb_id
+                for p in pending
+            )
+            if not exists:
+                pending.append(
+                    {
+                        "media_type": mtype,
+                        "tmdb_id": tmdb_id,
+                        "title": title,
+                        "queued_at": now_str,
+                    }
+                )
+                self.save_data("pending_tags", pending[-100:])
+                newly_enqueued = True
+
+        # 仅当新入队时立即同步一次（避免整季 12 集连续触发 12 次同步风暴）；若 Emby 尚未扫入由 15 分钟轮询补打
+        if newly_enqueued:
+            self.sync_pending_tags()
+
     def get_service(self) -> List[Dict[str, Any]]:
-        """注册定时淘片任务（使用 MoviePilot 时区配置）。"""
+        """注册定时淘片任务与轻量标签同步任务（使用 MoviePilot 时区配置）。"""
         with self._config_lock:
             enabled = self._enabled
             cron_expr = self._cron
-        if not enabled or not cron_expr:
+            discovery_tag = self._discovery_tag
+            tag_ttl_days = self._tag_ttl_days
+        if not enabled:
             return []
-        try:
-            trigger = CronTrigger.from_crontab(cron_expr, timezone=settings.TZ)
-        except Exception as exc:  # noqa: BLE001
-            logger.error(f"[SmartDiscover] 定时表达式无效 ({cron_expr}): {exc}")
-            return []
-        return [
-            {
-                "id": f"{self.__class__.__name__}_schedule",
-                "name": "智能淘片",
-                "trigger": trigger,
-                "func": self.run_scheduled_discovery,
-                "kwargs": {},
-            }
-        ]
+        services: List[Dict[str, Any]] = []
+        if cron_expr:
+            try:
+                trigger = CronTrigger.from_crontab(cron_expr, timezone=settings.TZ)
+                services.append(
+                    {
+                        "id": f"{self.__class__.__name__}_schedule",
+                        "name": "智能淘片",
+                        "trigger": trigger,
+                        "func": self.run_scheduled_discovery,
+                        "kwargs": {},
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.error(f"[SmartDiscover] 定时表达式无效 ({cron_expr}): {exc}")
+        if discovery_tag or tag_ttl_days > 0:
+            services.append(
+                {
+                    "id": f"{self.__class__.__name__}_tag_sync",
+                    "name": "智能淘片入库标签同步",
+                    "trigger": IntervalTrigger(minutes=15, timezone=settings.TZ),
+                    "func": self.sync_pending_tags,
+                    "kwargs": {},
+                }
+            )
+        return services
 
     def get_api(self) -> List[Dict[str, Any]]:
         """注册前端按钮与外部自动化共用的接口（auth=bear 同时支持 Web 登录态与 X-API-KEY）。"""
@@ -462,6 +590,14 @@ class SmartDiscover(_PluginBase):
                 "methods": ["POST"],
                 "summary": "重置忽略名单",
                 "description": "清空长期忽略名单，允许之前超时或被删除的影片重新参与候选",
+            },
+            {
+                "path": "/sync_tags",
+                "endpoint": self.api_sync_tags,
+                "auth": "bear",
+                "methods": ["POST"],
+                "summary": "立即同步推广标签",
+                "description": "为已入库的近期淘片补打推广标签，并摘除已过期的旧标签",
             },
         ]
 
@@ -515,6 +651,170 @@ class SmartDiscover(_PluginBase):
             return {"code": 0, "msg": "已重置长期忽略名单"}
         finally:
             self._run_lock.release()
+
+    def api_sync_tags(self) -> Dict[str, Any]:
+        """手动触发一次推广标签补打与过期清理。"""
+        res = self.sync_pending_tags(force_scan_history=True)
+        self._save_status(
+            level="success" if res.get("code") == 0 else "error",
+            mode="sync_tags",
+            message=str(res.get("msg") or "标签同步完成"),
+        )
+        return res
+
+    def sync_pending_tags(
+        self,
+        *,
+        library_snap: Optional[MediaLibrarySnapshot] = None,
+        force_scan_history: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        同步媒体服务器推广标签：
+        - 为已入库的近期淘片打上 discovery_tag 并写入 tag_ledger（可回滚台账）；
+        - 对超过 tag_ttl_days 的已打标条目自动摘除标签；
+        - 无待打标且无过期条目时零网络开销直接返回。
+        """
+        if not self._tag_lock.acquire(blocking=False):
+            return {"code": 0, "msg": "标签同步正在进行中", "tagged": 0, "untagged": 0}
+        try:
+            cfg = self._snapshot_config()
+            local_tz = _resolve_host_tz()
+            now_dt = datetime.now(local_tz)
+            now_utc = now_dt.astimezone(timezone.utc)
+            now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+
+            history: List[Dict[str, Any]] = list(self.get_data("history") or [])
+            pending: List[Dict[str, Any]] = list(self.get_data("pending_tags") or [])
+            tag_ledger: List[Dict[str, Any]] = list(self.get_data("tag_ledger") or [])
+
+            # 若手动触发且没有传入 library_snap，把近期 subscribed 条目直接纳入尝试打标队列
+            if force_scan_history and library_snap is None and cfg.discovery_tag:
+                active_ttl = max(1, cfg.tag_ttl_days) if cfg.tag_ttl_days > 0 else 30
+                cutoff_ts = (now_dt.timestamp() - active_ttl * 86400)
+                existing_pairs = {
+                    (normalize_mp_media_type(p.get("media_type")), parse_tmdb_id(p.get("tmdb_id"))) for p in pending
+                }
+                for rec in history:
+                    if str(rec.get("status") or "").strip().lower() != "subscribed":
+                        continue
+                    rec_dt = parse_iso_datetime(rec.get("time"), default_tz=local_tz)
+                    if rec_dt is not None and rec_dt.timestamp() < cutoff_ts:
+                        continue
+                    mtype = normalize_mp_media_type(rec.get("media_type"))
+                    tid = parse_tmdb_id(rec.get("tmdb_id"))
+                    if mtype and tid and (mtype, tid) not in existing_pairs:
+                        existing_pairs.add((mtype, tid))
+                        pending.append(
+                            {
+                                "media_type": mtype,
+                                "tmdb_id": tid,
+                                "title": str(rec.get("title") or "").strip(),
+                                "queued_at": now_str,
+                            }
+                        )
+
+            to_tag, to_untag, kept_pending = plan_tag_sync_actions(
+                history,
+                pending,
+                tag_ledger,
+                library_snap=library_snap,
+                discovery_tag=cfg.discovery_tag,
+                tag_ttl_days=cfg.tag_ttl_days,
+                now_utc=now_utc,
+                local_tz=local_tz,
+            )
+            if not to_tag and not to_untag:
+                if len(kept_pending) != len(pending):
+                    self.save_data("pending_tags", kept_pending)
+                return {"code": 0, "msg": "暂无需要同步或清理的推广标签", "tagged": 0, "untagged": 0}
+
+            server_name, service_info, provider, _sync_libs = self._resolve_media_server(cfg.media_server)
+            if not getattr(provider, "supports_tagging", False):
+                return {
+                    "code": 0,
+                    "msg": f"媒体服务器「{server_name}」适配器暂不支持自动打标签",
+                    "tagged": 0,
+                    "untagged": 0,
+                }
+
+            tagged_count = 0
+            still_pending: List[Dict[str, Any]] = []
+            for item in to_tag:
+                mtype = item["media_type"]
+                tid = item["tmdb_id"]
+                title = item.get("title") or str(tid)
+                try:
+                    item_id = provider.tag_item(
+                        server_name=server_name,
+                        service_info=service_info,
+                        media_type=mtype,
+                        tmdb_id=tid,
+                        tag=cfg.discovery_tag,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"[SmartDiscover] 为《{title}》打标签失败，下轮重试: {exc}")
+                    still_pending.append(item)
+                    continue
+                if item_id:
+                    tagged_count += 1
+                    tag_ledger.insert(
+                        0,
+                        {
+                            "server": server_name,
+                            "item_id": item_id,
+                            "media_type": mtype,
+                            "tmdb_id": tid,
+                            "title": title,
+                            "tag": cfg.discovery_tag,
+                            "tagged_at": now_str,
+                        },
+                    )
+                    logger.info(f"[SmartDiscover] 已为「{server_name}」入库影片《{title}》(ID:{item_id}) 打上标签「{cfg.discovery_tag}」")
+                else:
+                    # 媒体服务器尚未扫入该片，保留在 pending_tags 等待下次 15 分钟同步
+                    still_pending.append(item)
+
+            untagged_count = 0
+            removed_item_ids: Set[Tuple[str, str]] = set()
+            for entry in to_untag:
+                item_id = str(entry.get("item_id") or "").strip()
+                tag_name = str(entry.get("tag") or cfg.discovery_tag).strip()
+                title = str(entry.get("title") or item_id)
+                if not item_id or not tag_name:
+                    removed_item_ids.add((item_id, tag_name))
+                    continue
+                try:
+                    ok = provider.untag_item(
+                        server_name=server_name,
+                        service_info=service_info,
+                        item_id=item_id,
+                        tag=tag_name,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"[SmartDiscover] 摘除过期标签《{title}》(ID:{item_id}) 失败: {exc}")
+                    continue
+                if ok:
+                    untagged_count += 1
+                    removed_item_ids.add((item_id, tag_name))
+                    logger.info(f"[SmartDiscover] 已自动摘除到期标签：《{title}》(ID:{item_id}) -> 「{tag_name}」")
+
+            if removed_item_ids:
+                tag_ledger = [
+                    e
+                    for e in tag_ledger
+                    if (str(e.get("item_id") or "").strip(), str(e.get("tag") or cfg.discovery_tag).strip())
+                    not in removed_item_ids
+                ]
+
+            self.save_data("pending_tags", still_pending[-100:])
+            self.save_data("tag_ledger", tag_ledger[:300])
+            msg = f"标签同步完成：新打标 {tagged_count} 部，摘除过期 {untagged_count} 部，待入库 {len(still_pending)} 部"
+            return {"code": 0, "msg": msg, "tagged": tagged_count, "untagged": untagged_count, "pending": len(still_pending)}
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[SmartDiscover] 同步推广标签异常: {exc}")
+            return {"code": 1, "msg": f"标签同步失败: {exc}", "tagged": 0, "untagged": 0}
+        finally:
+            self._tag_lock.release()
 
     def run_scheduled_discovery(self) -> None:
         """定时任务入口。"""
@@ -1298,6 +1598,10 @@ class SmartDiscover(_PluginBase):
             )
             library_snap = provider.scan(server_name=server_name, service_info=service_info, options=scan_options)
 
+            # 1b. 正式运行时顺手同步已入库淘片的推广标签并摘除过期标签（确保下游 Emby 推荐插件第一时间识别）
+            if not dry_run and (cfg.discovery_tag or cfg.tag_ttl_days > 0):
+                self.sync_pending_tags(library_snap=library_snap)
+
             # 2. Fail-Closed 加载 MoviePilot 全量订阅 / 订阅历史 / 下载历史
             subs, sub_hist, dl_hist = self._load_mp_records()
 
@@ -1826,6 +2130,43 @@ class SmartDiscover(_PluginBase):
                         "content": [
                             {
                                 "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "discovery_tag",
+                                            "label": "入库推广标签（留空关闭自动打标）",
+                                            "placeholder": "智能淘片",
+                                            "hint": "淘片入库后自动写入媒体服务器标签，供 Emby.DailyPicks 等推荐插件优先推上「今日推荐 / 为你推荐」",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "tag_ttl_days",
+                                            "type": "number",
+                                            "label": "推广标签保留天数",
+                                            "hint": "超过此天数自动摘除标签保持媒体库整洁，0 表示不自动摘除",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
                                 "props": {"cols": 12},
                                 "content": [
                                     {
@@ -1833,7 +2174,7 @@ class SmartDiscover(_PluginBase):
                                         "props": {
                                             "type": "info",
                                             "variant": "tonal",
-                                            "text": "媒体服务器与 AI 模型均直接复用 MoviePilot 主程序设置，无需重复填写密钥。保存后可先到详情页点击「试跑预览（不下单）」查看候选，或在聊天工具发送 /taopian 预览。",
+                                            "text": "媒体服务器与 AI 模型均直接复用 MoviePilot 主程序设置，无需重复填写密钥。淘片下载整理入库后会自动打上推广标签，与 Emby 每日精选联动优先曝光。",
                                         },
                                     }
                                 ],
@@ -1852,6 +2193,8 @@ class SmartDiscover(_PluginBase):
             "daily_limit": 2,
             "stale_days": 7,
             "subscribe_username": "智能淘片",
+            "discovery_tag": "智能淘片",
+            "tag_ttl_days": 14,
             "media_server": "",
             "excluded_libraries": "",
             "excluded_users": "",
@@ -1875,6 +2218,7 @@ class SmartDiscover(_PluginBase):
         preview: Dict[str, Any] = dict(self.get_data("last_preview") or {})
         last_status: Dict[str, Any] = dict(self.get_data("last_status") or {})
         ignored_keys: List[str] = list(self.get_data("ignored_keys") or [])
+        tag_ledger: List[Dict[str, Any]] = list(self.get_data("tag_ledger") or [])
         today_str = datetime.now(_resolve_host_tz()).strftime("%Y-%m-%d")
         today_count = count_today_subscribed(history, today_str)
 
@@ -1946,6 +2290,21 @@ class SmartDiscover(_PluginBase):
                                 "events": {
                                     "click": {
                                         "api": f"plugin/{plugin_id}/clear_history",
+                                        "method": "post",
+                                    }
+                                },
+                            },
+                            {
+                                "component": "VBtn",
+                                "props": {
+                                    "color": "info",
+                                    "variant": "text",
+                                    "prepend-icon": "mdi-tag-outline",
+                                },
+                                "text": f"同步推广标签 ({len(tag_ledger)})",
+                                "events": {
+                                    "click": {
+                                        "api": f"plugin/{plugin_id}/sync_tags",
                                         "method": "post",
                                     }
                                 },

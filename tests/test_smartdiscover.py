@@ -568,6 +568,7 @@ def _load_smartdiscover_plugin_module():
 
     class EventType(Enum):
         PluginAction = "plugin.action"
+        TransferComplete = "transfer.complete"
 
     class _BasePlugin:
         def __init__(self):
@@ -603,6 +604,7 @@ def _load_smartdiscover_plugin_module():
     _add_mod("apscheduler")
     _add_mod("apscheduler.triggers")
     _add_mod("apscheduler.triggers.cron", CronTrigger=MagicMock())
+    _add_mod("apscheduler.triggers.interval", IntervalTrigger=MagicMock())
     _add_mod("app")
     _add_mod("app.application")
     _add_mod("app.application.subscription")
@@ -840,3 +842,117 @@ def test_smartdiscover_e2e_dry_run_subscribe_backfill_stale_cleanup_and_clone_ui
     assert page_nodes[0]["component"] == "VAlert"
     btn_card = page_nodes[1]["content"][0]["content"]
     assert btn_card[0]["events"]["click"]["api"] == "plugin/SmartDiscoverClone/dry_run"
+
+
+def test_tag_sync_transfer_complete_emby_tagging_and_ttl_expiry():
+    # 1. 测试 EmbyInventoryClient.find_item_by_tmdb + add_tag / remove_tag
+    client = prov_emby.EmbyInventoryClient("http://127.0.0.1:8090", "secret-key")
+    posts = []
+
+    def _fake_get(path, params=None):
+        assert path == "/emby/Items"
+        assert (params or {}).get("AnyProviderIdEquals") == "tmdb.438631"
+        return {"Items": [{"Id": "emby_42", "ProviderIds": {"Tmdb": "438631"}, "Tags": ["科幻"]}]}
+
+    def _fake_post(path, body, **_kw):
+        posts.append((path, body))
+        return 204
+
+    with (
+        patch.object(client, "_get_json", side_effect=_fake_get),
+        patch.object(client, "_post_json", side_effect=_fake_post),
+    ):
+        item = client.find_item_by_tmdb("movie", 438631)
+        assert item is not None and item["Id"] == "emby_42"
+        assert client.add_tag("emby_42", "智能淘片") is True
+        assert client.remove_tag("emby_42", "智能淘片") is True
+        assert posts == [
+            ("/emby/Items/emby_42/Tags/Add", {"Tags": [{"Name": "智能淘片"}]}),
+            ("/emby/Items/emby_42/Tags/Delete", {"Tags": [{"Name": "智能淘片"}]}),
+        ]
+
+    # 1b. 删除已不存在的 Emby 条目 (HTTP 404) 应返回 True，防止 tag_ledger 永久卡死重试
+    class _Resp404:
+        status_code = 404
+
+    with patch.object(client._session, "post", return_value=_Resp404()):
+        assert client.remove_tag("deleted_item_99", "智能淘片") is True
+
+    # 2. 测试 plan_tag_sync_actions（新入库补打 + 8~14天老订阅不误丢 + next_season 必须等目标季到达 + 超过 14 天过期摘除）
+    now = datetime(2026, 6, 20, 12, 0, tzinfo=timezone.utc)
+    history = [
+        {"time": "2026-06-10 02:00:00", "media_type": "movie", "tmdb_id": 501, "title": "十天前订阅刚入库", "status": "subscribed"},
+        {"time": "2026-06-01 02:00:00", "media_type": "movie", "tmdb_id": 502, "title": "老淘片", "status": "subscribed"},
+        {"time": "2026-06-19 02:00:00", "media_type": "tv", "tmdb_id": 701, "season": 2, "title": "追更第二季未到", "status": "subscribed"},
+        {"time": "2026-06-19 02:00:00", "media_type": "tv", "tmdb_id": 702, "season": 2, "title": "追更第二季已到", "status": "subscribed"},
+    ]
+    tag_ledger = [
+        {"server": "Emby", "item_id": "emby_old", "media_type": "movie", "tmdb_id": 502, "title": "老淘片", "tag": "智能淘片", "tagged_at": "2026-06-02 02:00:00"},
+    ]
+    lib_snap = discovery.MediaLibrarySnapshot(
+        movie_tmdb_ids={501, 502},
+        tv_tmdb_ids={701, 702},
+        series_seasons={701: {1}, 702: {1, 2}},
+        series_max_season={701: 1, 702: 2},
+    )
+    to_tag, to_untag, _kept = discovery.plan_tag_sync_actions(
+        history, [], tag_ledger, library_snap=lib_snap, discovery_tag="智能淘片", tag_ttl_days=14, now_utc=now
+    )
+    assert sorted(x["tmdb_id"] for x in to_tag) == [501, 702]  # 701 只有第1季绝不提前打标；501 10天前订阅用当前时间入队
+    assert all(x["queued_at"].startswith("2026-06-20") for x in to_tag)
+    assert [x["item_id"] for x in to_untag] == ["emby_old"]
+
+    # 3. 端到端测试 handle_transfer_complete -> 拒绝非 TMDB ID 撞车、拒绝过期记录、去重 12 集风暴
+    plugin_mod, _disc_mod, _stubs = _load_smartdiscover_plugin_module()
+    plugin = plugin_mod.SmartDiscover()
+    plugin.init_plugin({"enabled": True, "discovery_tag": "智能淘片", "tag_ttl_days": 14})
+    now_local_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    plugin.save_data(
+        "history",
+        [
+            {"time": now_local_str, "media_type": "movie", "tmdb_id": 601, "title": "新到影片", "status": "subscribed"},
+            {"time": "2025-01-01 02:00:00", "media_type": "movie", "tmdb_id": 602, "title": "很久前淘片", "status": "subscribed"},
+        ],
+    )
+    plugin.save_data(
+        "tag_ledger",
+        [{"server": "Emby", "item_id": "emby_exp", "media_type": "movie", "tmdb_id": 600, "title": "过期影片", "tag": "智能淘片", "tagged_at": "2026-01-01 02:00:00"}],
+    )
+
+    fake_provider = MagicMock()
+    fake_provider.supports_tagging = True
+    fake_provider.tag_item.return_value = "emby_601"
+    fake_provider.untag_item.return_value = True
+    fake_svc = SimpleNamespace(type="emby", config=SimpleNamespace(sync_libraries=[]))
+
+    ev_douban_collision = SimpleNamespace(
+        event_data=SimpleNamespace(
+            mediainfo=SimpleNamespace(type="电影", tmdb_id=None, media_source="douban", media_id="601", title="豆瓣撞号片")
+        )
+    )
+    ev_expired = SimpleNamespace(
+        event_data=SimpleNamespace(
+            mediainfo=SimpleNamespace(type="电影", tmdb_id=602, title="很久前淘片洗版")
+        )
+    )
+    ev_ok = SimpleNamespace(
+        event_data=SimpleNamespace(
+            mediainfo=SimpleNamespace(type="电影", tmdb_id=601, title="新到影片")
+        )
+    )
+    with patch.object(plugin, "_resolve_media_server", return_value=("Emby", fake_svc, fake_provider, ())):
+        plugin.handle_transfer_complete(ev_douban_collision)
+        plugin.handle_transfer_complete(ev_expired)
+        assert fake_provider.tag_item.call_count == 0
+
+        plugin.handle_transfer_complete(ev_ok)
+        # 重复触发（例如多集或重整理）应直接命中 tag_ledger 短路，不再重复请求 Emby
+        plugin.handle_transfer_complete(ev_ok)
+
+    fake_provider.tag_item.assert_called_once()
+    fake_provider.untag_item.assert_called_once_with(
+        server_name="Emby", service_info=fake_svc, item_id="emby_exp", tag="智能淘片"
+    )
+    ledger_after = plugin.get_data("tag_ledger") or []
+    assert [e["item_id"] for e in ledger_after] == ["emby_601"]
+    assert (plugin.get_data("pending_tags") or []) == []

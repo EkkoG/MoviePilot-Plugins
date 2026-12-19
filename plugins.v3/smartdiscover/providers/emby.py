@@ -104,6 +104,87 @@ class EmbyInventoryClient:
             )
         return results
 
+    def _post_json(
+        self,
+        path: str,
+        body: Dict[str, Any],
+        *,
+        ok_statuses: Tuple[int, ...] = (),
+    ) -> int:
+        url = f"{self._base_url}{path}"
+        headers = {
+            "X-Emby-Token": self._apikey,
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        }
+        try:
+            resp = self._session.post(
+                url,
+                json=body,
+                headers=headers,
+                timeout=self._timeout,
+                allow_redirects=False,
+            )
+            if resp.status_code >= 300 and resp.status_code not in ok_statuses:
+                raise ProviderScanError(f"Emby 写入接口 {path} 返回状态码 {resp.status_code}")
+            return int(resp.status_code)
+        except ProviderScanError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            safe_err = sanitize_secret_text(str(exc), [self._apikey])
+            raise ProviderScanError(f"请求 Emby 写入接口 {path} 失败: {safe_err}") from exc
+
+    def find_item_by_tmdb(self, media_type: str, tmdb_id: int) -> Optional[Dict[str, Any]]:
+        """按 TMDB ID 精确定位 Emby 中已入库的 Movie 或 Series 条目。"""
+        emby_type = "Movie" if media_type == "movie" else "Series"
+        payload = self._get_json(
+            "/emby/Items",
+            params={
+                "Recursive": "true",
+                "IncludeItemTypes": emby_type,
+                "AnyProviderIdEquals": f"tmdb.{tmdb_id}",
+                "Fields": "ProviderIds,Tags",
+                "Limit": 20,
+            },
+        )
+        items = payload.get("Items") if isinstance(payload, dict) else []
+        target_str = str(tmdb_id)
+        for item in items or []:
+            if not isinstance(item, dict):
+                continue
+            pids = item.get("ProviderIds") or {}
+            if not isinstance(pids, dict):
+                continue
+            matched = any(
+                str(k).strip().lower() in ("tmdb", "tmdbid", "tmdb_id") and str(v).strip() == target_str
+                for k, v in pids.items()
+            )
+            if matched and item.get("Id"):
+                return item
+        return None
+
+    def add_tag(self, item_id: str, tag: str) -> bool:
+        """通过 Emby 4.8+ 原子标签接口追加标签，不影响已有标签与元数据。"""
+        clean_tag = (tag or "").strip()
+        clean_id = (item_id or "").strip()
+        if not clean_id or not clean_tag:
+            return False
+        self._post_json(f"/emby/Items/{clean_id}/Tags/Add", {"Tags": [{"Name": clean_tag}]})
+        return True
+
+    def remove_tag(self, item_id: str, tag: str) -> bool:
+        """通过 Emby 4.8+ 原子标签接口摘除指定标签；若条目已被删除（404）则视作已清理成功。"""
+        clean_tag = (tag or "").strip()
+        clean_id = (item_id or "").strip()
+        if not clean_id or not clean_tag:
+            return False
+        self._post_json(
+            f"/emby/Items/{clean_id}/Tags/Delete",
+            {"Tags": [{"Name": clean_tag}]},
+            ok_statuses=(404,),
+        )
+        return True
+
     def list_libraries(self) -> List[Dict[str, str]]:
         """列出 Emby 顶层媒体库（id 与 name）。"""
         payload = self._get_json("/emby/Library/MediaFolders")
@@ -247,10 +328,23 @@ class EmbyInventoryClient:
 
 
 class EmbyProvider(MediaLibraryProvider):
-    """Emby 媒体服务器适配器实现。"""
+    """Emby 媒体服务器适配器实现（支持库存扫描与原子标签联动）。"""
 
     server_type = "emby"
     display_name = "Emby"
+    supports_tagging = True
+
+    @staticmethod
+    def _build_client(server_name: str, service_info: Any) -> EmbyInventoryClient:
+        conf_obj = getattr(service_info, "config", None)
+        conf_dict = getattr(conf_obj, "config", None) or {}
+        instance = getattr(service_info, "instance", None)
+
+        host = str(getattr(instance, "_host", "") or conf_dict.get("host") or "").strip()
+        apikey = str(getattr(instance, "_apikey", "") or conf_dict.get("apikey") or "").strip()
+        if not host or not apikey:
+            raise ProviderScanError(f"Emby 服务器「{server_name}」缺少地址或 API Key")
+        return EmbyInventoryClient(host=host, apikey=apikey)
 
     def scan(
         self,
@@ -259,18 +353,56 @@ class EmbyProvider(MediaLibraryProvider):
         service_info: Any,
         options: ProviderScanOptions,
     ) -> MediaLibrarySnapshot:
-        conf_obj = getattr(service_info, "config", None)
-        conf_dict = getattr(conf_obj, "config", None) or {}
-        instance = getattr(service_info, "instance", None)
-
-        # 优先使用已初始化实例规范化后的地址，回退到原始配置字典
-        host = str(getattr(instance, "_host", "") or conf_dict.get("host") or "").strip()
-        apikey = str(getattr(instance, "_apikey", "") or conf_dict.get("apikey") or "").strip()
-        if not host or not apikey:
-            raise ProviderScanError(f"Emby 服务器「{server_name}」缺少地址或 API Key")
-
-        client = EmbyInventoryClient(host=host, apikey=apikey)
+        client = self._build_client(server_name, service_info)
         try:
             return client.scan_snapshot(server_name=server_name, options=options)
+        finally:
+            client.close()
+
+    def tag_item(
+        self,
+        *,
+        server_name: str,
+        service_info: Any,
+        media_type: str,
+        tmdb_id: int,
+        tag: str,
+    ) -> Optional[str]:
+        clean_tag = (tag or "").strip()
+        if not clean_tag or tmdb_id <= 0:
+            return None
+        client = self._build_client(server_name, service_info)
+        try:
+            item = client.find_item_by_tmdb(media_type, tmdb_id)
+            if not item:
+                return None
+            item_id = str(item.get("Id") or "").strip()
+            if not item_id:
+                return None
+            existing_tags = {str(t).strip().casefold() for t in (item.get("Tags") or []) if str(t).strip()}
+            for ti in item.get("TagItems") or []:
+                if isinstance(ti, dict) and ti.get("Name"):
+                    existing_tags.add(str(ti["Name"]).strip().casefold())
+            if clean_tag.casefold() not in existing_tags:
+                client.add_tag(item_id, clean_tag)
+            return item_id
+        finally:
+            client.close()
+
+    def untag_item(
+        self,
+        *,
+        server_name: str,
+        service_info: Any,
+        item_id: str,
+        tag: str,
+    ) -> bool:
+        clean_tag = (tag or "").strip()
+        clean_id = (item_id or "").strip()
+        if not clean_tag or not clean_id:
+            return False
+        client = self._build_client(server_name, service_info)
+        try:
+            return client.remove_tag(clean_id, clean_tag)
         finally:
             client.close()

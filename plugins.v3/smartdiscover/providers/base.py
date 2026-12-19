@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any, Tuple
+from typing import Any, Optional, Tuple
 
 from ..discovery import MediaLibrarySnapshot
 
@@ -36,6 +36,7 @@ class MediaLibraryProvider(ABC):
 
     server_type: str = ""
     display_name: str = ""
+    supports_tagging: bool = False
 
     @abstractmethod
     def scan(
@@ -55,3 +56,34 @@ class MediaLibraryProvider(ABC):
         :raises ProviderScanError: 任一核心库存查询失败时抛出，阻止在库存不明时误下单
         """
         raise NotImplementedError
+
+    def tag_item(
+        self,
+        *,
+        server_name: str,
+        service_info: Any,
+        media_type: str,
+        tmdb_id: int,
+        tag: str,
+    ) -> Optional[str]:
+        """
+        可选能力：为媒体服务器中已入库的指定影片打上推广标签（供下游推荐插件识别优先曝光）。
+
+        :return: 成功打标（或标签已存在）时返回媒体服务器条目 ID；影片尚未被媒体服务器扫入库时返回 None
+        """
+        return None
+
+    def untag_item(
+        self,
+        *,
+        server_name: str,
+        service_info: Any,
+        item_id: str,
+        tag: str,
+    ) -> bool:
+        """
+        可选能力：摘除已到期的推广标签，保持媒体库整洁。
+
+        :return: 摘除成功返回 True，否则返回 False
+        """
+        return False

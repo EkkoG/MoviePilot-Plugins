@@ -97,6 +97,8 @@ class DiscoveryConfig:
     excluded_users: tuple[str, ...] = ()
     skip_adult_providers: bool = True
     subscribe_username: str = "智能淘片"
+    discovery_tag: str = "智能淘片"
+    tag_ttl_days: int = 14
 
 
 @dataclass
@@ -143,6 +145,7 @@ class MediaLibrarySnapshot:
     imdb_ids: set[str] = field(default_factory=set)
     title_keys: set[tuple[str, str, str]] = field(default_factory=set)
     series_max_season: dict[int, int] = field(default_factory=dict)
+    series_seasons: dict[int, set[int]] = field(default_factory=dict)
     watched_movies: list[MediaSeed] = field(default_factory=list)
     watched_series: list[MediaSeed] = field(default_factory=list)
     genre_positive_weights: dict[str, float] = field(default_factory=dict)
@@ -416,6 +419,7 @@ def build_library_snapshot(
             continue
         if season_num <= 0:
             continue
+        snap.series_seasons.setdefault(series_tmdb_id, set()).add(season_num)
         prev = snap.series_max_season.get(series_tmdb_id, 0)
         if season_num > prev:
             snap.series_max_season[series_tmdb_id] = season_num
@@ -1227,11 +1231,11 @@ def build_default_reason(candidate: DiscoveryCandidate) -> str:
         return f"已看过同系列{seed}，这部同系列高分作品尚未入库（{rating_text}）"
     if candidate.channel == "seed_short_series":
         seed = f"《{candidate.source_seed_title}》" if candidate.source_seed_title else "高分剧集"
-        return f"全季已完结共{candidate.episode_count}集，风格接近看过的{seed}（{rating_text}）"
+        return f"全季已完结共{candidate.episode_count}集，喜欢{seed}的观众常看（{rating_text}）"
     if candidate.channel == "seed_movie":
         seed = f"《{candidate.source_seed_title}》" if candidate.source_seed_title else "常看电影"
         people = f"，{candidate.matched_user_count}位成员口味重合" if candidate.matched_user_count >= 2 else ""
-        return f"与喜欢的{seed}风格相近{people}（{rating_text}）"
+        return f"喜欢{seed}的观众常看{people}（{rating_text}）"
     if candidate.channel == "douban":
         extra = f"，全季完结共{candidate.episode_count}集" if candidate.media_type == "tv" and candidate.episode_count else ""
         return f"豆瓣高分口碑榜入选{extra}，库里尚未收录（{rating_text}）"
@@ -1406,3 +1410,100 @@ def sanitize_secret_text(text: str, secrets: Iterable[Optional[str]]) -> str:
         if s and len(s) >= 4:
             result = result.replace(s, "***")
     return result
+
+
+def plan_tag_sync_actions(
+    history: Sequence[Mapping[str, Any]],
+    pending_tags: Sequence[Mapping[str, Any]],
+    tag_ledger: Sequence[Mapping[str, Any]],
+    *,
+    library_snap: Optional[MediaLibrarySnapshot] = None,
+    discovery_tag: str = "智能淘片",
+    tag_ttl_days: int = 14,
+    now_utc: Optional[datetime] = None,
+    local_tz: Any = timezone.utc,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """
+    计算本轮需要打标的待处理条目、需要摘除的过期标签记录以及过期失效的 pending 项。
+
+    :return: (to_tag_list, to_untag_list, kept_pending_list)
+    """
+    now = now_utc or datetime.now(timezone.utc)
+    clean_tag = (discovery_tag or "").strip()
+    active_ttl = max(1, tag_ttl_days) if tag_ttl_days > 0 else 30
+    sub_cutoff = now - timedelta(days=active_ttl)
+    pending_expire_cutoff = now - timedelta(days=7)
+
+    # 已打标集合：(media_type, tmdb_id)
+    already_tagged_pairs: set[tuple[str, int]] = set()
+    to_untag: list[dict[str, Any]] = []
+    for entry in tag_ledger:
+        mtype = normalize_mp_media_type(entry.get("media_type"))
+        tid = parse_tmdb_id(entry.get("tmdb_id"))
+        if mtype and tid:
+            already_tagged_pairs.add((mtype, tid))
+        if tag_ttl_days > 0:
+            tagged_dt = parse_iso_datetime(entry.get("tagged_at"), default_tz=local_tz)
+            if tagged_dt is not None and tagged_dt <= (now - timedelta(days=tag_ttl_days)):
+                to_untag.append(dict(entry))
+
+    if not clean_tag:
+        return [], to_untag, []
+
+    # 合并 pending_tags 与（若传入 library_snap）近期已入库但尚未打标的 subscribed 历史
+    to_tag_map: dict[tuple[str, int], dict[str, Any]] = {}
+    for p in pending_tags:
+        mtype = normalize_mp_media_type(p.get("media_type"))
+        tid = parse_tmdb_id(p.get("tmdb_id"))
+        if not mtype or not tid or (mtype, tid) in already_tagged_pairs:
+            continue
+        enq_dt = parse_iso_datetime(p.get("queued_at"), default_tz=local_tz)
+        if enq_dt is not None and enq_dt < pending_expire_cutoff:
+            continue
+        to_tag_map[(mtype, tid)] = {
+            "media_type": mtype,
+            "tmdb_id": tid,
+            "title": str(p.get("title") or "").strip(),
+            "queued_at": str(p.get("queued_at") or "").strip(),
+        }
+
+    if library_snap is not None:
+        now_local_str = now.astimezone(local_tz or timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        for rec in history:
+            if str(rec.get("status") or "").strip().lower() != "subscribed":
+                continue
+            rec_dt = parse_iso_datetime(rec.get("time"), default_tz=local_tz)
+            if rec_dt is not None and rec_dt < sub_cutoff:
+                continue
+            mtype = normalize_mp_media_type(rec.get("media_type"))
+            tid = parse_tmdb_id(rec.get("tmdb_id"))
+            if not mtype or not tid or (mtype, tid) in already_tagged_pairs or (mtype, tid) in to_tag_map:
+                continue
+            if mtype == "movie":
+                in_lib = tid in library_snap.movie_tmdb_ids
+            else:
+                raw_season = rec.get("season")
+                season_num = (
+                    int(raw_season)
+                    if isinstance(raw_season, int) and not isinstance(raw_season, bool) and raw_season > 0
+                    else parse_tmdb_id(raw_season)
+                )
+                if season_num:
+                    # 追更下一季（next_season）必须等该目标季真正扫入媒体库后才打标，避免仅凭第 1 季提前误标
+                    known_seasons = library_snap.series_seasons.get(tid)
+                    if known_seasons is not None:
+                        in_lib = season_num in known_seasons
+                    else:
+                        in_lib = library_snap.series_max_season.get(tid, 0) >= season_num
+                else:
+                    in_lib = tid in library_snap.tv_tmdb_ids
+            if in_lib:
+                to_tag_map[(mtype, tid)] = {
+                    "media_type": mtype,
+                    "tmdb_id": tid,
+                    "title": str(rec.get("title") or "").strip(),
+                    "queued_at": now_local_str,
+                }
+
+    to_tag = list(to_tag_map.values())
+    return to_tag, to_untag, list(to_tag)
