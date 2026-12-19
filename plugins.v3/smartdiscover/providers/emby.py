@@ -213,20 +213,20 @@ class EmbyInventoryClient:
             }
             played = self._get_paginated_items(
                 f"/emby/Users/{uid}/Items",
-                {**common_params, "IsPlayed": "true"},
+                {**common_params, "Filters": "IsPlayed"},
             )
             favorite = self._get_paginated_items(
                 f"/emby/Users/{uid}/Items",
-                {**common_params, "IsFavorite": "true"},
+                {**common_params, "Filters": "IsFavorite"},
             )
-            # Emby 仅在可播放条目 Movie / Episode 上记录 PlaybackPositionTicks 与 IsResumable
+            # Emby 4.8+ 必须使用 Filters=IsResumable（IsResumable=true 会被忽略导致全库遍历全部剧集）
             resumable = self._get_paginated_items(
                 f"/emby/Users/{uid}/Items",
                 {
                     "Recursive": "true",
                     "IncludeItemTypes": "Movie,Episode",
                     "Fields": "ProviderIds,Genres,ProductionYear,ParentId,SeriesId,UserData",
-                    "IsResumable": "true",
+                    "Filters": "IsResumable",
                 },
             )
             user_signals[uid] = {

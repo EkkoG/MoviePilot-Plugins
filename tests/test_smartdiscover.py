@@ -487,6 +487,8 @@ def test_emby_provider_url_norm_all_sync_and_fail_closed():
             client._get_paginated_items("/emby/Items", {}, page_size=1, max_pages=2)
 
     # sync_libraries 含 "all" 时不截断其他库；所有库被排除时必须 Fail-Closed 抛错
+    seen_user_filters = []
+
     def _fake_get_json(path, params=None):
         if path == "/emby/Library/MediaFolders":
             return {"Items": [{"Id": "lib1", "Name": "电影"}, {"Id": "lib2", "Name": "剧集"}]}
@@ -500,6 +502,10 @@ def test_emby_provider_url_norm_all_sync_and_fail_closed():
             if lib_id == "lib1":
                 return {"Items": [{"Id": "m1", "Type": "Movie", "Name": "电影A", "ProductionYear": 2024, "ProviderIds": {"Tmdb": "1001"}}], "TotalRecordCount": 1}
             return {"Items": [{"Id": "s1", "Type": "Series", "Name": "剧A", "ProductionYear": 2024, "ProviderIds": {"Tmdb": "2001"}}], "TotalRecordCount": 1}
+        if "/Users/" in path:
+            p = params or {}
+            assert "IsResumable" not in p  # Emby 4.8 会忽略裸 IsResumable=true，必须走 Filters=IsResumable
+            seen_user_filters.append(p.get("Filters"))
         return {"Items": [], "TotalRecordCount": 0}
 
     with patch.object(client, "_get_json", side_effect=_fake_get_json):
@@ -513,6 +519,7 @@ def test_emby_provider_url_norm_all_sync_and_fail_closed():
         assert snap.movie_tmdb_ids == {1001}
         assert snap.tv_tmdb_ids == {2001}
         assert snap.user_count == 1  # kids 被排除
+        assert set(seen_user_filters) == {"IsPlayed", "IsFavorite", "IsResumable"}
 
         with pytest.raises(prov_base.ProviderScanError, match="没有可用"):
             client.scan_snapshot(
