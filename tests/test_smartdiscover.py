@@ -624,9 +624,13 @@ def _load_smartdiscover_plugin_module():
         NotificationChannel=NotificationChannel,
     )
     _add_mod("app.sdk")
-    _add_mod("app.sdk.config", settings=SimpleNamespace(TZ="Asia/Shanghai"))
+    _add_mod("app.sdk.config", settings=SimpleNamespace(TZ="Asia/Shanghai", TMDB_IMAGE_DOMAIN="image.tmdb.org"))
     _add_mod("app.sdk.events", Event=SimpleNamespace, eventmanager=_EventManager())
     _add_mod("app.sdk.logging", logger=MagicMock())
+    _add_mod(
+        "app.sdk.media",
+        MetaInfo=lambda title, **kw: SimpleNamespace(title=title, type=kw.get("mtype"), year=None),
+    )
     _add_mod("app.sdk.plugin", _PluginBase=_BasePlugin)
     _add_mod(
         "app.sdk.queries",
@@ -693,6 +697,8 @@ def test_smartdiscover_e2e_dry_run_subscribe_backfill_stale_cleanup_and_clone_ui
             "stale_days": 7,
             "include_douban": False,
             "include_trending": False,
+            "include_creators": False,
+            "include_theatrical": False,
             "include_next_seasons": True,
             "include_sequels": False,
             "include_movies": True,
@@ -702,24 +708,27 @@ def test_smartdiscover_e2e_dry_run_subscribe_backfill_stale_cleanup_and_clone_ui
         }
     )
 
-    # 构造媒体库快照：有 1 部已看电影 + 1 部仅收藏未看剧集（绝不能触发 next_season）
+    # 构造媒体库快照：有 2 部已看电影 + 1 部仅收藏未看剧集（绝不能触发 next_season）
     snap = plugin_mod.MediaLibrarySnapshot(
         server_type="emby",
         server_name="EmbyMain",
-        movie_tmdb_ids={100},
+        movie_tmdb_ids={100, 101},
         tv_tmdb_ids={200},
         series_max_season={200: 1},
         watched_movies=[
             disc_mod.MediaSeed(
-                media_type="movie", tmdb_id=100, title="种子片", year="2022", watched_users={"u1", "u2"}
-            )
+                media_type="movie", tmdb_id=100, title="种子片A", year="2022", watched_users={"u1", "u2"}
+            ),
+            disc_mod.MediaSeed(
+                media_type="movie", tmdb_id=101, title="种子片B", year="2023", watched_users={"u1"}
+            ),
         ],
         watched_series=[
             disc_mod.MediaSeed(
                 media_type="tv", tmdb_id=200, title="未看只收藏剧", year="2023", favorited_users={"u1"}
             )
         ],
-        total_movies=1,
+        total_movies=2,
         total_series=1,
         user_count=2,
     )
@@ -777,7 +786,7 @@ def test_smartdiscover_e2e_dry_run_subscribe_backfill_stale_cleanup_and_clone_ui
     ]
 
     tmdb_inst = MagicMock()
-    tmdb_inst.movie_recommend.return_value = rec_movies
+    tmdb_inst.movie_recommend.side_effect = [rec_movies[:2], rec_movies[2:]]
     tmdb_inst.tmdb_seasons.return_value = [
         SimpleNamespace(season_number=2, episode_count=10, air_date="2025-01-01", vote_average=8.0, overview="")
     ]
@@ -816,7 +825,8 @@ def test_smartdiscover_e2e_dry_run_subscribe_backfill_stale_cleanup_and_clone_ui
         assert delete_cmd.execute.call_count == 0
         assert tmdb_inst.tmdb_seasons.call_count == 0  # 未看收藏剧被正确跳过！
 
-        # 3. 正式运行：清理 1 条僵尸订阅 + 第 1 部已存在不占额度，顺位补齐 302、303 共新增 2 部 + 带海报发通知
+        # 3. 正式运行：清理 1 条僵尸订阅 + 第 1 部已存在不占额度，顺位补齐其余 2 部 + 带海报发通知
+        tmdb_inst.movie_recommend.side_effect = [rec_movies[:2], rec_movies[2:]]
         live_res = plugin.api_run_now()
         assert live_res["code"] == 0
         assert live_res["added"] == 2
@@ -824,7 +834,10 @@ def test_smartdiscover_e2e_dry_run_subscribe_backfill_stale_cleanup_and_clone_ui
         assert delete_cmd.execute.call_count == 1
         assert "movie:888" in (plugin.get_data("ignored_keys") or [])
         assert len(plugin.posted_messages) == 1
-        assert plugin.posted_messages[0]["image"] == "https://image.tmdb.org/t/p/w500/p302.jpg"
+        assert plugin.posted_messages[0]["image"] in {
+            "https://image.tmdb.org/t/p/w500/p302.jpg",
+            "https://image.tmdb.org/t/p/w500/p303.jpg",
+        }
 
         # 4. 同日再次运行应命中每日上限，写入 last_status 提示
         second_res = plugin.api_run_now()
@@ -832,7 +845,7 @@ def test_smartdiscover_e2e_dry_run_subscribe_backfill_stale_cleanup_and_clone_ui
         assert second_res["added"] == 0
         assert "达到每日上限" in (plugin.get_data("last_status") or {}).get("message", "")
 
-    # 5. 验证 get_page() 展示状态 VAlert 且使用动态 plugin_id（兼容克隆实例）
+    # 5. 验证 get_page() 展示状态 VAlert、动态 plugin_id 与带海报封面的影视卡片网格
     class SmartDiscoverClone(plugin_mod.SmartDiscover):
         pass
 
@@ -842,6 +855,17 @@ def test_smartdiscover_e2e_dry_run_subscribe_backfill_stale_cleanup_and_clone_ui
     assert page_nodes[0]["component"] == "VAlert"
     btn_card = page_nodes[1]["content"][0]["content"]
     assert btn_card[0]["events"]["click"]["api"] == "plugin/SmartDiscoverClone/dry_run"
+    # 预览卡片网格含 VImg 海报与 TMDB 外链
+    preview_grid = page_nodes[2]["content"][2]["content"][0]
+    assert "grid-info-card" in preview_grid["props"]["class"]
+    first_card = preview_grid["content"][0]
+    poster_img = first_card["content"][0]["content"][0]["content"][0]
+    assert poster_img["component"] == "VImg"
+    assert poster_img["props"]["src"].startswith("https://image.tmdb.org/t/p/w500/")
+    # 历史记录同样使用卡片网格
+    history_grid = page_nodes[3]["content"][1]["content"][0]
+    assert "grid-info-card" in history_grid["props"]["class"]
+    assert len(history_grid["content"]) >= 2
 
 
 def test_tag_sync_transfer_complete_emby_tagging_and_ttl_expiry():
@@ -974,3 +998,355 @@ def test_tag_sync_transfer_complete_emby_tagging_and_ttl_expiry():
     assert [e["item_id"] for e in ledger_after] == ["emby_601"]
     assert ledger_after[0]["tag"] == "智能淘片：喜欢《仙逆》的观众常看（8.2分）"
     assert (plugin.get_data("pending_tags") or []) == []
+
+
+# ------------------------------------------------------------------
+# 6. v1.2.0 深度推荐维度测试（近因加权、周末节奏、遗珠多样性、影人/院线/AI跨圈层）
+# ------------------------------------------------------------------
+
+
+def test_v120_recency_calendar_hidden_gem_and_anti_domination():
+    now = datetime(2026, 6, 12, 12, 0, tzinfo=timezone.utc)  # 2026-06-12 周五
+    recent_seed = discovery.MediaSeed(
+        media_type="tv",
+        tmdb_id=1,
+        title="刚追完的悬疑剧",
+        year="2025",
+        watched_users={"u1", "u2"},
+        last_activity_utc=datetime(2026, 6, 10, 8, 0, tzinfo=timezone.utc),
+    )
+    old_popular_seed = discovery.MediaSeed(
+        media_type="tv",
+        tmdb_id=2,
+        title="一年前老热门",
+        year="2023",
+        watched_users={"u1", "u2", "u3", "u4"},
+        last_activity_utc=datetime(2025, 1, 1, 8, 0, tzinfo=timezone.utc),
+    )
+    # 近期看过 + log1p 饱和应让近期种子高于一年前的老热门（且兼容 naive datetime 不抛 TypeError）
+    assert recent_seed.recency_boost(now) == pytest.approx(2.0)
+    assert recent_seed.recency_boost(datetime(2026, 6, 12, 12, 0)) == pytest.approx(2.0)
+    assert old_popular_seed.recency_boost(now) == pytest.approx(0.0)
+    assert recent_seed.resonance_score_at(now) > old_popular_seed.resonance_score_at(now)
+
+    # 周末节奏：周五偏重 3~10 集完结短剧；周二偏重单部电影
+    fri_cal = discovery.build_calendar_rhythm(date(2026, 6, 12))  # Friday
+    tue_cal = discovery.build_calendar_rhythm(date(2026, 6, 9))   # Tuesday
+    oct_cal = discovery.build_calendar_rhythm(date(2026, 10, 1))
+    assert fri_cal.is_pre_weekend is True
+    assert tue_cal.is_pre_weekend is False
+    assert "国庆" in oct_cal.holiday_hint
+
+    cfg = discovery.DiscoveryConfig(min_rating=7.5, min_votes=150)
+    snap = discovery.MediaLibrarySnapshot()
+    short_tv = discovery.DiscoveryCandidate(
+        media_type="tv",
+        tmdb_id=501,
+        title="精品六集短剧",
+        year="2024",
+        season=1,
+        channel="seed_short_series",
+        vote_average=8.2,
+        vote_count=420,
+        episode_count=6,
+        release_date="2024-10-01",
+    )
+    fri_score = discovery.score_candidate(short_tv, snap, cfg, today=date(2026, 6, 12), calendar=fri_cal)
+    tue_score = discovery.score_candidate(short_tv, snap, cfg, today=date(2026, 6, 9), calendar=tue_cal)
+    assert short_tv.is_hidden_gem is True  # 8.2 分且 420 人评分 -> 命中冷门遗珠
+    assert fri_score > tue_score
+    # 幂等性验证：票数超过 2500 后再次评分必须复位 is_hidden_gem = False
+    short_tv.vote_count = 5000
+    discovery.score_candidate(short_tv, snap, cfg, today=date(2026, 6, 12), calendar=fri_cal)
+    assert short_tv.is_hidden_gem is False
+
+    # TBA（无上映日期）的院线前作和 AI 推荐必须被拦截
+    tba_prequel = discovery.DiscoveryCandidate(
+        media_type="movie", tmdb_id=990, title="未定档续集", year="", channel="theatrical_prequel",
+        vote_average=8.2, vote_count=100, release_date="",
+    )
+    tba_llm = discovery.DiscoveryCandidate(
+        media_type="movie", tmdb_id=991, title="未定档AI片", year="", channel="llm_pick",
+        vote_average=8.2, vote_count=100, release_date="",
+    )
+    assert discovery.validate_release_and_quality(tba_prequel, cfg, today=date(2026, 6, 12)) is False
+    assert discovery.validate_release_and_quality(tba_llm, cfg, today=date(2026, 6, 12)) is False
+
+    # 强多样性防单一种子刷屏：同一种子 4 部片在 shortlist 最多留 2 部，在 select_diverse_picks 最多留 1 部
+    cands = [
+        discovery.DiscoveryCandidate(
+            media_type="tv", tmdb_id=i, title=f"仙逆关联{i}", year="2024", season=1,
+            channel="seed_short_series", source_seed_title="仙逆", genres=("动画", "奇幻"), score=12.0 - i * 0.1
+        )
+        for i in range(1, 5)
+    ] + [
+        discovery.DiscoveryCandidate(
+            media_type="movie", tmdb_id=20, title="太空悬疑片", year="2024",
+            channel="seed_movie", source_seed_title="沙丘", genres=("科幻", "悬疑"), score=11.0
+        ),
+        discovery.DiscoveryCandidate(
+            media_type="movie", tmdb_id=21, title="温情喜剧片", year="2024",
+            channel="creator_gap", source_seed_title="是枝裕和", genres=("剧情", "喜剧"), score=10.5
+        ),
+    ]
+    shortlist = discovery.select_diverse_shortlist(cands, limit=4, max_per_seed=2)
+    assert sum(1 for c in shortlist if c.source_seed_title == "仙逆") == 2
+    assert {c.tmdb_id for c in shortlist} == {1, 2, 20, 21}
+    picks = discovery.select_diverse_picks(shortlist, pick_count=3)
+    assert len(picks) == 3
+    assert sum(1 for c in picks if c.source_seed_title == "仙逆") == 1
+    assert {c.tmdb_id for c in picks} == {1, 20, 21}
+
+    # parse_llm_selection 补齐不足名额时必须继承 AI 已选条目的来源种子，不再撞《仙逆》
+    backfilled = discovery.parse_llm_selection(
+        '{"picks": [{"key": "tv:1:s1", "reason": "AI选了一部"}]}',
+        shortlist,
+        daily_limit=2,
+    )
+    assert [c.tmdb_id for c in backfilled] == [1, 20]
+
+
+def test_v120_creators_theatrical_and_llm_brainstorm_verified_pipeline():
+    plugin_mod, disc_mod, _stubs = _load_smartdiscover_plugin_module()
+    plugin = plugin_mod.SmartDiscover()
+    plugin.init_plugin(
+        {
+            "enabled": True,
+            "llm_enabled": True,
+            "include_movies": True,
+            "include_short_series": True,
+            "include_creators": True,
+            "include_theatrical": True,
+            "include_sequels": False,
+            "include_next_seasons": False,
+            "include_douban": False,
+            "include_trending": False,
+            "min_rating": 7.5,
+            "min_votes": 150,
+            "max_short_episodes": 12,
+        }
+    )
+
+    # 1. 验证 LLM Brainstorm 文本解析器（抗代码块包裹、去重、丢弃非法条目）
+    parsed = discovery.parse_llm_brainstorm(
+        """```json
+        {"recommendations": [
+          {"title": "遗珠太空片", "original_title": "Hidden Space", "year": "2023", "media_type": "movie", "cluster": "硬科幻", "reason": "硬核设定直击《沙丘》爱好者"},
+          {"title": "遗珠太空片", "original_title": "Hidden Space", "year": "2023", "media_type": "movie", "cluster": "重复", "reason": "重复应去重"},
+          {"title": "短小精悍悬疑剧", "original_title": "Mini Mystery", "year": "2024", "media_type": "tv", "cluster": "悬疑短剧", "reason": "6集完结节奏凌厉"},
+          {"title": "注水长剧", "original_title": "Endless Show", "year": "2020", "media_type": "tv", "cluster": "长剧", "reason": "应被完结短剧门槛拦截"},
+          {"title": "", "media_type": "invalid"}
+        ]}
+        ```"""
+    )
+    assert len(parsed) == 3
+
+    # 2. 端到端验证：影人补完 + 院线前作 + AI 跨圈层（含年份错认回退原名 + 多季剧拦截）
+    snap = plugin_mod.MediaLibrarySnapshot(
+        server_type="emby",
+        server_name="EmbyMain",
+        movie_tmdb_ids={100, 101},
+        watched_movies=[
+            disc_mod.MediaSeed(media_type="movie", tmdb_id=100, title="种子一", year="2021", watched_users={"u1"}),
+            disc_mod.MediaSeed(media_type="movie", tmdb_id=101, title="种子二", year="2023", watched_users={"u1", "u2"}),
+        ],
+        genre_positive_weights={"科幻": 5.0, "悬疑": 4.0},
+        total_movies=2,
+        user_count=2,
+    )
+    mp_index = disc_mod.MpDedupIndex()
+    cfg = plugin._snapshot_config()
+
+    # 两部已看种子电影均由导演 Nolan 与主演 ActorX(id=77) 共同出演
+    def _fake_tmdb_info(tmdbid, mtype):
+        if tmdbid in (100, 101):
+            return {
+                "id": tmdbid,
+                "release_date": "2021-10-01",
+                "credits": {
+                    "crew": [{"job": "Director", "name": "Christopher Nolan"}],
+                    "cast": [{"id": 77, "name": "Timothee Chalamet"}],
+                },
+            }
+        if tmdbid == 900:  # 院线热映第 2 部
+            return {
+                "id": 900,
+                "title": "热映续集2",
+                "release_date": "2026-06-01",
+                "belongs_to_collection": {"id": 9000},
+            }
+        if tmdbid == 8002:  # AI 推荐的 6 集完结短剧 -> 放行
+            return {
+                "id": 8002,
+                "status": "Ended",
+                "number_of_seasons": 1,
+                "number_of_episodes": 6,
+                "last_air_date": "2024-11-01",
+                "genres": [{"name": "悬疑"}],
+                "external_ids": {"imdb_id": "tt8002"},
+            }
+        if tmdbid == 8003:  # AI 推荐的 4 季长剧 -> 拦截
+            return {
+                "id": 8003,
+                "status": "Returning Series",
+                "number_of_seasons": 4,
+                "number_of_episodes": 40,
+            }
+        return {"id": tmdbid, "adult": False, "external_ids": {"imdb_id": f"tt{tmdbid}"}}
+
+    tmdb_inst = MagicMock()
+    tmdb_inst.movie_recommend.return_value = []
+    tmdb_inst.tv_recommend.return_value = []
+    # 影人作品表：主演代表作 7001 应通过；龙套客串 (order=15) 与本人出镜 (Self) 应过滤
+    tmdb_inst.person_credits.return_value = [
+        {
+            "id": 7001,
+            "media_type": "movie",
+            "title": "主演代表作",
+            "release_date": "2019-09-01",
+            "vote_average": 8.1,
+            "vote_count": 900,
+            "genre_ids": [18],
+            "order": 1,
+            "character": "Lead",
+        },
+        {
+            "id": 7002,
+            "media_type": "movie",
+            "title": "龙套客串片",
+            "release_date": "2018-09-01",
+            "vote_average": 8.5,
+            "vote_count": 2000,
+            "genre_ids": [18],
+            "order": 15,
+            "character": "Cameo",
+        },
+        {
+            "id": 7003,
+            "media_type": "movie",
+            "title": "本人出镜访谈特辑",
+            "release_date": "2022-09-01",
+            "vote_average": 8.4,
+            "vote_count": 500,
+            "genre_ids": [18],
+            "order": 0,
+            "character": "Self",
+        },
+    ]
+    # 院线热映合集包含前作 9001（2020）、当前热映 900（2026）与未定档未来续集 9002（release_date=""）
+    tmdb_inst.tmdb_collection.return_value = [
+        {
+            "id": 9002,
+            "media_type": "movie",
+            "title": "未定档续集3",
+            "release_date": "",
+            "vote_average": 8.8,
+            "vote_count": 300,
+            "genre_ids": [28],
+        },
+        {
+            "id": 9001,
+            "media_type": "movie",
+            "title": "热映续集1",
+            "release_date": "2020-05-01",
+            "vote_average": 8.3,
+            "vote_count": 1500,
+            "genre_ids": [28],
+        },
+        {
+            "id": 900,
+            "media_type": "movie",
+            "title": "热映续集2",
+            "release_date": "2026-06-01",
+            "vote_average": 8.0,
+            "vote_count": 300,
+            "genre_ids": [28],
+        },
+    ]
+
+    douban_inst = MagicMock()
+    douban_inst.movie_showing.return_value = [SimpleNamespace(douban_id="db900", title="热映续集2")]
+
+    media_inst = MagicMock()
+    media_inst.convert_media_identity.return_value = {"id": 900, "title": "热映续集2"}
+
+    # 模拟中文名错认成 1990 年老片，触发自动回退原名 "Hidden Space" 正确识别 8001 (2023)
+    def _fake_recognize(meta, **_kw):
+        q = meta.title
+        if "遗珠太空片" in q:
+            return {"id": 9999, "media_type": "movie", "title": "同名老片", "release_date": "1990-01-01", "vote_average": 8.0, "vote_count": 500}
+        if "Hidden Space" in q:
+            return {"id": 8001, "media_type": "movie", "title": "遗珠太空片", "release_date": "2023-08-01", "vote_average": 8.4, "vote_count": 600, "genre_ids": [878]}
+        if "短小精悍悬疑剧" in q:
+            return {"id": 8002, "media_type": "tv", "name": "短小精悍悬疑剧", "first_air_date": "2024-10-01", "vote_average": 8.5, "vote_count": 400, "genre_ids": [9648]}
+        if "注水长剧" in q:
+            return {"id": 8003, "media_type": "tv", "name": "注水长剧", "first_air_date": "2020-01-01", "vote_average": 8.2, "vote_count": 2000, "genre_ids": [18]}
+        return None
+
+    media_inst.recognize_by_meta.side_effect = _fake_recognize
+    plugin.chain.tmdb_info.side_effect = _fake_tmdb_info
+
+    llm_brainstorm_json = (
+        '{"recommendations": ['
+        '{"title": "遗珠太空片", "original_title": "Hidden Space", "year": "2023", "media_type": "movie", "cluster": "硬科幻", "reason": "硬核太空设定直击喜好"},'
+        '{"title": "短小精悍悬疑剧", "original_title": "Mini Mystery", "year": "2024", "media_type": "tv", "cluster": "悬疑短剧", "reason": "6集完结高能反转"},'
+        '{"title": "注水长剧", "original_title": "Endless Show", "year": "2020", "media_type": "tv", "cluster": "长剧", "reason": "测试拦截"}'
+        "]}"
+    )
+
+    with (
+        patch.object(plugin_mod, "TmdbChain", return_value=tmdb_inst),
+        patch.object(plugin_mod, "DoubanChain", return_value=douban_inst),
+        patch.object(plugin_mod, "MediaChain", return_value=media_inst),
+        patch.object(plugin_mod, "_run_coro_sync", side_effect=lambda coro, **_kw: (coro.close(), llm_brainstorm_json)[1]),
+    ):
+        shortlist, top_directors, cal, llm_failed = plugin._collect_candidates(snap, mp_index, cfg, date(2026, 6, 12))
+
+    assert llm_failed is False
+    assert "Christopher Nolan" in top_directors
+    assert cal.is_pre_weekend is True
+    by_id = {c.tmdb_id: c for c in shortlist}
+    assert 7001 in by_id and by_id[7001].channel == "creator_gap"
+    assert 7002 not in by_id and 7003 not in by_id  # 龙套客串与 Self 出镜已过滤
+    assert 9001 in by_id and by_id[9001].channel == "theatrical_prequel"
+    assert 9002 not in by_id  # TBA 未定档续集已被拦截
+    assert 8001 in by_id and by_id[8001].channel == "llm_pick"  # 中文错认年份后成功回退原名！
+    assert 8002 in by_id and by_id[8002].channel == "llm_pick" and by_id[8002].episode_count == 6
+    assert 8003 not in by_id  # 4 季长剧已被完结短剧门槛拦截！
+    assert 9999 not in by_id  # 年份不符的同名老片已被拦截！
+
+    # 验证当主程序 AI 异常/超时时，brainstorm 标记 llm_failed=True，且终选阶段跳过第二次 LLM 请求
+    def _fail_llm(coro, **_kw):
+        coro.close()
+        raise TimeoutError("mock llm timeout")
+
+    with (
+        patch.object(plugin_mod, "TmdbChain", return_value=tmdb_inst),
+        patch.object(plugin_mod, "DoubanChain", return_value=douban_inst),
+        patch.object(plugin_mod, "MediaChain", return_value=media_inst),
+        patch.object(plugin_mod, "_run_coro_sync", side_effect=_fail_llm) as mock_run_llm,
+    ):
+        sl2, _dirs2, _cal2, failed2 = plugin._collect_candidates(snap, mp_index, cfg, date(2026, 6, 12))
+        assert failed2 is True
+        assert mock_run_llm.call_count == 1
+        curated = plugin._curate_with_host_llm(sl2, 2, snap, cfg, skip_llm=failed2)
+        assert len(curated) == 2
+        assert mock_run_llm.call_count == 1  # 未发起第二次超时请求！
+
+    # 验证自定义 TMDB_IMAGE_DOMAIN 重写封面链接与无封面占位卡片
+    old_domain = plugin_mod.settings.TMDB_IMAGE_DOMAIN
+    try:
+        plugin_mod.settings.TMDB_IMAGE_DOMAIN = "img.example.com"
+        assert (
+            plugin_mod._build_tmdb_poster_url("https://image.tmdb.org/t/p/w500/abc.jpg")
+            == "https://img.example.com/t/p/w500/abc.jpg"
+        )
+        card_no_poster = plugin._build_media_card(
+            {"title": "无封面测试", "year": "2024", "media_type": "tv", "tmdb_id": 123, "status": "subscribed"},
+            is_preview=False,
+        )
+        placeholder = card_no_poster["content"][0]["content"][0]["content"][0]
+        assert placeholder["component"] == "div"
+        assert placeholder["content"][0]["component"] == "VIcon"
+    finally:
+        plugin_mod.settings.TMDB_IMAGE_DOMAIN = old_domain

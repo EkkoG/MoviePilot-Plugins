@@ -21,6 +21,7 @@ from app.schemas.types import EventType, MediaSource, MediaType, MessageType, No
 from app.sdk.config import settings
 from app.sdk.events import Event, eventmanager
 from app.sdk.logging import logger
+from app.sdk.media import MetaInfo
 from app.sdk.plugin import _PluginBase
 from app.sdk.queries import (
     DownloadHistoryFilter,
@@ -36,11 +37,14 @@ from app.sdk.services import MediaServerHelper
 
 from .discovery import (
     CHANNEL_LABELS,
+    CalendarRhythm,
     DiscoveryCandidate,
     DiscoveryConfig,
     MediaLibrarySnapshot,
     MpDedupIndex,
+    build_calendar_rhythm,
     build_default_reason,
+    build_llm_brainstorm_prompt,
     build_llm_prompt,
     build_mp_dedup_index,
     count_today_subscribed,
@@ -54,12 +58,14 @@ from .discovery import (
     normalize_mp_media_type,
     parse_iso_date,
     parse_iso_datetime,
+    parse_llm_brainstorm,
     parse_llm_selection,
     parse_tmdb_id,
     plan_tag_sync_actions,
     resolve_tmdb_genres,
     sanitize_secret_text,
     score_candidate,
+    select_diverse_picks,
     select_diverse_shortlist,
     validate_ended_short_series,
     validate_release_and_quality,
@@ -151,6 +157,30 @@ def _run_coro_sync(coro: Coroutine[Any, Any, _T], *, timeout: float = 60.0) -> _
         return pool.submit(asyncio.run, coro).result(timeout=timeout)
 
 
+def _build_tmdb_poster_url(poster_path: str) -> str:
+    """结合 MoviePilot 主程序 TMDB_IMAGE_DOMAIN 拼装或重写海报链接（兼容自定义反代域名）。"""
+    raw = str(poster_path or "").strip()
+    if not raw:
+        return ""
+    domain = (
+        str(getattr(settings, "TMDB_IMAGE_DOMAIN", None) or "image.tmdb.org")
+        .strip()
+        .removeprefix("https://")
+        .removeprefix("http://")
+        .strip("/")
+        or "image.tmdb.org"
+    )
+    if raw.startswith("/"):
+        return f"https://{domain}/t/p/w500{raw}"
+    if raw.startswith(("http://", "https://")):
+        if domain != "image.tmdb.org":
+            for prefix in ("https://image.tmdb.org/t/p/", "http://image.tmdb.org/t/p/"):
+                if raw.startswith(prefix):
+                    return f"https://{domain}/t/p/{raw[len(prefix):]}"
+        return raw
+    return ""
+
+
 def _extract_media_info_fields(media: Any) -> Dict[str, Any]:
     """兼容 MoviePilot MediaInfo 对象与原始 TMDB dict，提取标准字段。"""
     if isinstance(media, dict):
@@ -169,12 +199,7 @@ def _extract_media_info_fields(media: Any) -> Dict[str, Any]:
         adult = bool(raw.get("adult") is True)
         genres = resolve_tmdb_genres(raw.get("genre_ids"), raw.get("genres"))
         imdb_id = extract_detail_imdb_id(raw)
-        poster_path = str(raw.get("poster_path") or "").strip()
-        poster_url = (
-            poster_path
-            if poster_path.startswith(("http://", "https://"))
-            else (f"https://image.tmdb.org/t/p/w500{poster_path}" if poster_path.startswith("/") else "")
-        )
+        poster_url = _build_tmdb_poster_url(str(raw.get("poster_path") or ""))
     else:
         raw = getattr(media, "tmdb_info", None) or {}
         if not isinstance(raw, dict):
@@ -200,12 +225,7 @@ def _extract_media_info_fields(media: Any) -> Dict[str, Any]:
             raw.get("genres"),
         )
         imdb_id = str(getattr(media, "imdb_id", None) or extract_detail_imdb_id(raw) or "").strip().lower()
-        poster_path = str(getattr(media, "poster_path", None) or raw.get("poster_path") or "").strip()
-        poster_url = (
-            poster_path
-            if poster_path.startswith(("http://", "https://"))
-            else (f"https://image.tmdb.org/t/p/w500{poster_path}" if poster_path.startswith("/") else "")
-        )
+        poster_url = _build_tmdb_poster_url(str(getattr(media, "poster_path", None) or raw.get("poster_path") or ""))
 
     return {
         "tmdb_id": tmdb_id,
@@ -246,7 +266,7 @@ class SmartDiscover(_PluginBase):
         "自动发现并订阅库外高分电影、已完结单季短剧、已看剧集下一季和系列续集（支持复用主程序 AI 终选）。"
     )
     plugin_icon = "Youtube_A.png"
-    plugin_version = "1.1.1"
+    plugin_version = "1.2.0"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "smartdiscover_"
@@ -277,6 +297,8 @@ class SmartDiscover(_PluginBase):
         self._max_short_episodes: int = 16
         self._include_next_seasons: bool = True
         self._include_sequels: bool = True
+        self._include_creators: bool = True
+        self._include_theatrical: bool = True
         self._include_douban: bool = True
         self._include_trending: bool = True
         self._stale_days: int = 7
@@ -307,6 +329,8 @@ class SmartDiscover(_PluginBase):
             self._max_short_episodes = _safe_int(config.get("max_short_episodes"), 16, 3, 50)
             self._include_next_seasons = bool(config.get("include_next_seasons", True))
             self._include_sequels = bool(config.get("include_sequels", True))
+            self._include_creators = bool(config.get("include_creators", True))
+            self._include_theatrical = bool(config.get("include_theatrical", True))
             self._include_douban = bool(config.get("include_douban", True))
             self._include_trending = bool(config.get("include_trending", True))
             self._stale_days = _safe_int(config.get("stale_days"), 7, 0, 90)
@@ -336,6 +360,8 @@ class SmartDiscover(_PluginBase):
                 max_short_episodes=self._max_short_episodes,
                 include_next_seasons=self._include_next_seasons,
                 include_sequels=self._include_sequels,
+                include_creators=self._include_creators,
+                include_theatrical=self._include_theatrical,
                 include_douban=self._include_douban,
                 include_trending=self._include_trending,
                 stale_days=self._stale_days,
@@ -1121,17 +1147,343 @@ class SmartDiscover(_PluginBase):
                 else:
                     prev.douban_rating = max(prev.douban_rating, douban_rating)
 
+    def _collect_creator_candidates(
+        self,
+        favorite_actors: Dict[int, Tuple[str, int, Set[str]]],
+        library_snap: MediaLibrarySnapshot,
+        mp_index: MpDedupIndex,
+        cfg: DiscoveryConfig,
+        today: date,
+        raw_movie_recs: Dict[int, DiscoveryCandidate],
+        raw_tv_recs: Dict[int, DiscoveryCandidate],
+    ) -> None:
+        """从常看高分影人（主演）的 TMDB 作品表中挖掘库外高分代表作。"""
+        if not favorite_actors:
+            return
+        tmdb_chain = TmdbChain()
+        ranked_actors = sorted(
+            favorite_actors.items(),
+            key=lambda kv: (-kv[1][1], -len(kv[1][2]), kv[0]),
+        )
+        # 优先选择出现在 >= 2 部种子片中的影人；若库较小则回退取前 2 位
+        repeat_actors = [item for item in ranked_actors if item[1][1] >= 2][:4]
+        chosen_actors = repeat_actors if repeat_actors else ranked_actors[:2]
+
+        for person_id, (actor_name, _count, users) in chosen_actors:
+            if self._stop_event.is_set():
+                break
+            try:
+                credits_list = tmdb_chain.person_credits(person_id, page=1) or []
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[SmartDiscover] 查询影人《{actor_name}》作品失败: {exc}")
+                continue
+            for media in credits_list:
+                item = _extract_media_info_fields(media)
+                raw_credit = item.get("raw") or {}
+                # 过滤龙套客串（番位 > 8）以及访谈/纪录特辑中的本人出镜
+                cast_order = raw_credit.get("order")
+                if isinstance(cast_order, int) and not isinstance(cast_order, bool) and cast_order > 8:
+                    continue
+                character_l = str(raw_credit.get("character") or "").strip().lower()
+                if character_l in ("self", "himself", "herself") or character_l.startswith(("self -", "self (", "himself -", "herself -")):
+                    continue
+                tid = item["tmdb_id"]
+                mtype = item["media_type"]
+                if not tid or not item["title"] or mtype not in ("movie", "tv"):
+                    continue
+                if mtype == "movie" and not cfg.include_movies:
+                    continue
+                if mtype == "tv" and not cfg.include_short_series:
+                    continue
+                cand = DiscoveryCandidate(
+                    media_type=mtype,
+                    tmdb_id=tid,
+                    imdb_id=item["imdb_id"],
+                    title=item["title"],
+                    original_title=item["original_title"],
+                    year=item["year"],
+                    season=1 if mtype == "tv" else None,
+                    channel="creator_gap",
+                    vote_average=item["vote_average"],
+                    vote_count=item["vote_count"],
+                    release_date=item["release_date"],
+                    genres=item["genres"],
+                    overview=item["overview"],
+                    poster_url=item["poster_url"],
+                    source_seed_title=actor_name,
+                    matched_users=set(users),
+                    adult=item["adult"],
+                )
+                if is_already_known(cand, library_snap, mp_index):
+                    continue
+                if not validate_release_and_quality(cand, cfg, today=today):
+                    continue
+                if mtype == "movie":
+                    prev = raw_movie_recs.get(tid)
+                    if prev is None:
+                        raw_movie_recs[tid] = cand
+                    else:
+                        prev.matched_users |= users
+                else:
+                    prev = raw_tv_recs.get(tid)
+                    if prev is None:
+                        raw_tv_recs[tid] = cand
+                    else:
+                        prev.matched_users |= users
+
+    def _collect_theatrical_prequels(
+        self,
+        library_snap: MediaLibrarySnapshot,
+        mp_index: MpDedupIndex,
+        cfg: DiscoveryConfig,
+        today: date,
+        seen_collections: Set[int],
+        candidates: List[DiscoveryCandidate],
+    ) -> None:
+        """院线热映联动：检查豆瓣正在热映影片所属系列，若库里连高分前作都没有则顺手淘回来预热。"""
+        if not cfg.include_movies:
+            return
+        douban_chain = DoubanChain()
+        media_chain = MediaChain()
+        tmdb_chain = TmdbChain()
+        try:
+            showing = douban_chain.movie_showing(page=1, count=15) or []
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[SmartDiscover] 查询豆瓣院线热映失败: {exc}")
+            return
+
+        checked = 0
+        for media in showing:
+            if self._stop_event.is_set() or checked >= 6:
+                break
+            douban_id = _extract_douban_id(media)
+            showing_title = str(getattr(media, "title", None) or "").strip()
+            if not douban_id:
+                continue
+            checked += 1
+            try:
+                tmdb_dict = media_chain.convert_media_identity(
+                    target_source=MediaSource.TMDB,
+                    media_source=MediaSource.Douban,
+                    media_id=douban_id,
+                    mtype=MediaType.MOVIE,
+                )
+            except Exception:  # noqa: BLE001
+                continue
+            if not isinstance(tmdb_dict, dict):
+                continue
+            showing_tid = parse_tmdb_id(tmdb_dict.get("id"))
+            if not showing_tid:
+                continue
+            try:
+                detail = self.chain.tmdb_info(tmdbid=showing_tid, mtype=MediaType.MOVIE)
+            except Exception:  # noqa: BLE001
+                continue
+            if not isinstance(detail, dict):
+                continue
+            showing_rel = str(detail.get("release_date") or "").strip()
+            col_obj = detail.get("belongs_to_collection")
+            col_id = parse_tmdb_id(
+                (col_obj.get("id") if isinstance(col_obj, dict) else None) or detail.get("collection_id")
+            )
+            if not col_id or col_id in seen_collections:
+                continue
+            seen_collections.add(col_id)
+            try:
+                parts = tmdb_chain.tmdb_collection(col_id) or []
+            except Exception:  # noqa: BLE001
+                continue
+
+            extracted = [_extract_media_info_fields(p) for p in parts]
+            extracted.sort(key=lambda x: x["release_date"] or "9999-99-99")
+            cutoff_rel = showing_rel or today.isoformat()
+            for item in extracted:
+                tid = item["tmdb_id"]
+                if not tid or tid == showing_tid or not item["title"]:
+                    continue
+                # 仅补全已有明确上映日期且早于热映新作的前作（拦截 TBA / 未来续集）
+                if not item["release_date"] or item["release_date"] >= cutoff_rel:
+                    continue
+                cand = DiscoveryCandidate(
+                    media_type="movie",
+                    tmdb_id=tid,
+                    imdb_id=item["imdb_id"],
+                    title=item["title"],
+                    original_title=item["original_title"],
+                    year=item["year"],
+                    season=None,
+                    channel="theatrical_prequel",
+                    vote_average=item["vote_average"],
+                    vote_count=item["vote_count"],
+                    release_date=item["release_date"],
+                    genres=item["genres"],
+                    overview=item["overview"],
+                    poster_url=item["poster_url"],
+                    source_seed_title=showing_title or str(detail.get("title") or ""),
+                    adult=item["adult"],
+                )
+                if is_already_known(cand, library_snap, mp_index):
+                    continue
+                if not validate_release_and_quality(cand, cfg, today=today):
+                    continue
+                candidates.append(cand)
+                break  # 每个热映系列只补第一部缺失的高分前作
+
+    def _collect_llm_brainstorm_candidates(
+        self,
+        library_snap: MediaLibrarySnapshot,
+        mp_index: MpDedupIndex,
+        cfg: DiscoveryConfig,
+        today: date,
+        favorite_directors: Sequence[str],
+        favorite_actors: Sequence[str],
+        calendar: CalendarRhythm,
+        raw_movie_recs: Dict[int, DiscoveryCandidate],
+        raw_tv_recs: Dict[int, DiscoveryCandidate],
+    ) -> Tuple[int, bool]:
+        """
+        AI 跨圈层主动荐片（Candidate Generation）：
+        结合观影记录、豆瓣想看、常看导演/影人与周末/季节氛围直接发掘跨圈层佳作，
+        每条建议强制经过 TMDB 实名识别、年份校验、全库去重与质量/完结短剧门槛，彻底杜绝幻觉。
+        返回 `(verified_count, llm_failed)`；若主程序 LLM 调用异常/超时，供终选阶段直接跳过避免双重等待。
+        """
+        if not cfg.llm_enabled or self._stop_event.is_set():
+            return 0, False
+        sys_prompt, user_prompt = build_llm_brainstorm_prompt(
+            library_snap,
+            cfg,
+            favorite_directors=favorite_directors,
+            favorite_actors=favorite_actors,
+            calendar=calendar,
+            count=12,
+        )
+        try:
+            raw_reply = _run_coro_sync(
+                self._invoke_host_llm(sys_prompt, user_prompt, timeout=30.0),
+                timeout=35.0,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[SmartDiscover] AI 跨圈层荐片调用失败，跳过此频道并降级终选: {exc}")
+            return 0, True
+
+        proposals = parse_llm_brainstorm(raw_reply, max_items=12)
+        if not proposals:
+            return 0, False
+
+        media_chain = MediaChain()
+        verified_count = 0
+        for prop in proposals:
+            if self._stop_event.is_set():
+                break
+            mtype = prop["media_type"]
+            if mtype == "movie" and not cfg.include_movies:
+                continue
+            if mtype == "tv" and not cfg.include_short_series:
+                continue
+
+            title = prop["title"]
+            orig_title = prop.get("original_title") or ""
+            year = prop.get("year") or ""
+            mp_mtype = MediaType.MOVIE if mtype == "movie" else MediaType.TV
+
+            # 优先按中文名 + 年份识别；若无结果、类型不符或年份偏差 > 1 年，则去重回退尝试原名
+            query_titles: List[str] = []
+            seen_q: Set[str] = set()
+            for q in (title, orig_title):
+                q_clean = q.strip()
+                if q_clean and q_clean.casefold() not in seen_q:
+                    seen_q.add(q_clean.casefold())
+                    query_titles.append(q_clean)
+
+            matched_item: Optional[Dict[str, Any]] = None
+            for query_title in query_titles:
+                try:
+                    meta = MetaInfo(f"{query_title} {year}".strip(), force_video=True, mtype=mp_mtype)
+                    meta.type = mp_mtype
+                    if year:
+                        meta.year = year
+                    recognized = media_chain.recognize_by_meta(
+                        meta,
+                        media_source=MediaSource.TMDB,
+                        mtype=mp_mtype,
+                        obtain_images=False,
+                    )
+                except Exception:  # noqa: BLE001
+                    recognized = None
+                if recognized is None:
+                    continue
+                item = _extract_media_info_fields(recognized)
+                if not item["tmdb_id"] or not item["title"]:
+                    continue
+                if item["media_type"] and item["media_type"] != mtype:
+                    continue
+                if year and item["year"] and year.isdigit() and item["year"].isdigit():
+                    if abs(int(year) - int(item["year"])) > 1:
+                        continue
+                matched_item = item
+                break
+
+            if matched_item is None:
+                continue
+            item = matched_item
+            tid = item["tmdb_id"]
+
+            cand = DiscoveryCandidate(
+                media_type=mtype,
+                tmdb_id=tid,
+                imdb_id=item["imdb_id"],
+                title=item["title"],
+                original_title=item["original_title"],
+                year=item["year"],
+                season=1 if mtype == "tv" else None,
+                channel="llm_pick",
+                vote_average=item["vote_average"],
+                vote_count=item["vote_count"],
+                release_date=item["release_date"],
+                genres=item["genres"],
+                overview=item["overview"],
+                poster_url=item["poster_url"],
+                source_seed_title=prop.get("cluster") or "AI跨圈层",
+                taste_cluster=prop.get("cluster") or "",
+                adult=item["adult"],
+                reason=prop.get("reason") or "",
+            )
+            if is_already_known(cand, library_snap, mp_index):
+                continue
+            if not validate_release_and_quality(cand, cfg, today=today):
+                continue
+
+            if mtype == "movie":
+                prev = raw_movie_recs.get(tid)
+                if prev is not None:
+                    cand.matched_users |= prev.matched_users
+                    cand.douban_rating = max(cand.douban_rating, prev.douban_rating)
+                raw_movie_recs[tid] = cand
+            else:
+                prev = raw_tv_recs.get(tid)
+                if prev is not None:
+                    cand.matched_users |= prev.matched_users
+                    cand.douban_rating = max(cand.douban_rating, prev.douban_rating)
+                raw_tv_recs[tid] = cand
+            verified_count += 1
+
+        logger.info(f"[SmartDiscover] AI 跨圈层主动荐片：提出 {len(proposals)} 部，通过 TMDB 核验与全库去重 {verified_count} 部")
+        return verified_count, False
+
     def _collect_candidates(
         self,
         library_snap: MediaLibrarySnapshot,
         mp_index: MpDedupIndex,
         cfg: DiscoveryConfig,
         today: date,
-    ) -> List[DiscoveryCandidate]:
-        """从多频道召回候选并通过质量、完结短剧与全库查重过滤。"""
+    ) -> Tuple[List[DiscoveryCandidate], List[str], CalendarRhythm, bool]:
+        """从多频道召回候选并通过质量、完结短剧、影人补完、院线前作、AI 跨圈层与全库查重过滤。"""
         tmdb_chain = TmdbChain()
+        calendar = build_calendar_rhythm(today)
         candidates: List[DiscoveryCandidate] = []
         seen_collections: set[int] = set()
+        favorite_directors: Dict[str, int] = {}
+        favorite_actors: Dict[int, Tuple[str, int, Set[str]]] = {}
 
         # 1. 追更已看剧集下一季（必须真正看过 watched_users 非空，且本地已验证存在最高季）
         if cfg.include_next_seasons and not self._stop_event.is_set():
@@ -1160,12 +1512,7 @@ class SmartDiscover(_PluginBase):
                     ep_cnt = int(getattr(sea, "episode_count", None) or 0)
                     air_date = str(getattr(sea, "air_date", None) or "").strip()
                     vote_avg = float(getattr(sea, "vote_average", None) or 0.0)
-                    poster_path = str(getattr(sea, "poster_path", None) or "").strip()
-                    poster_url = (
-                        poster_path
-                        if poster_path.startswith(("http://", "https://"))
-                        else (f"https://image.tmdb.org/t/p/w500{poster_path}" if poster_path.startswith("/") else "")
-                    )
+                    poster_url = _build_tmdb_poster_url(str(getattr(sea, "poster_path", None) or ""))
                     cand = DiscoveryCandidate(
                         media_type="tv",
                         tmdb_id=seed.tmdb_id,
@@ -1190,8 +1537,8 @@ class SmartDiscover(_PluginBase):
                         candidates.append(cand)
                     break
 
-        # 2. 补全已看电影系列续集（仅用真正看过的电影，优先补上映时间在种子之后的续作）
-        if cfg.include_sequels and not self._stop_event.is_set():
+        # 2. 补全已看电影系列续集 + 零额外请求顺手提取常看导演与核心主演
+        if (cfg.include_sequels or cfg.include_creators or cfg.llm_enabled) and not self._stop_event.is_set():
             actually_watched_movies = [s for s in library_snap.watched_movies if s.watched_users][:12]
             for seed in actually_watched_movies:
                 if self._stop_event.is_set():
@@ -1202,6 +1549,29 @@ class SmartDiscover(_PluginBase):
                     logger.warning(f"[SmartDiscover] 查询电影《{seed.title}》详情失败: {exc}")
                     continue
                 if not isinstance(detail, dict):
+                    continue
+
+                # 从 tmdb_info 附带的 credits 中提取最爱导演和前 4 位主演
+                credits_obj = detail.get("credits")
+                if isinstance(credits_obj, dict):
+                    for crew in credits_obj.get("crew") or []:
+                        if isinstance(crew, dict) and crew.get("job") == "Director":
+                            d_name = str(crew.get("name") or "").strip()
+                            if d_name:
+                                favorite_directors[d_name] = favorite_directors.get(d_name, 0) + 1
+                    for cast in (credits_obj.get("cast") or [])[:4]:
+                        if not isinstance(cast, dict):
+                            continue
+                        pid = parse_tmdb_id(cast.get("id"))
+                        a_name = str(cast.get("name") or "").strip()
+                        if pid and a_name:
+                            prev = favorite_actors.get(pid)
+                            if prev is None:
+                                favorite_actors[pid] = (a_name, 1, set(seed.positive_users))
+                            else:
+                                favorite_actors[pid] = (prev[0], prev[1] + 1, prev[2] | seed.positive_users)
+
+                if not cfg.include_sequels:
                     continue
                 seed_rel_date = str(detail.get("release_date") or "").strip()
                 col_obj = detail.get("belongs_to_collection")
@@ -1363,6 +1733,37 @@ class SmartDiscover(_PluginBase):
         if cfg.include_douban and not self._stop_event.is_set():
             self._collect_douban_candidates(library_snap, mp_index, cfg, today, raw_movie_recs, raw_tv_recs)
 
+        # 4b. 常看影人库外代表作补完（Filmography Gap）
+        if cfg.include_creators and not self._stop_event.is_set():
+            self._collect_creator_candidates(
+                favorite_actors, library_snap, mp_index, cfg, today, raw_movie_recs, raw_tv_recs
+            )
+
+        # 4c. 院线热映联动补全缺失前作（Theatrical Prequel Links）
+        if cfg.include_theatrical and not self._stop_event.is_set():
+            self._collect_theatrical_prequels(library_snap, mp_index, cfg, today, seen_collections, candidates)
+
+        # 4d. AI 跨圈层主动发掘（仅在开启 AI 时启用，强制经 TMDB 实名核验 + 全库去重）
+        top_director_names = [
+            name for name, _cnt in sorted(favorite_directors.items(), key=lambda kv: (-kv[1], kv[0]))[:6]
+        ]
+        top_actor_names = [
+            info[0] for _pid, info in sorted(favorite_actors.items(), key=lambda kv: (-kv[1][1], kv[0]))[:6]
+        ]
+        llm_failed = False
+        if cfg.llm_enabled and not self._stop_event.is_set():
+            _verified_llm, llm_failed = self._collect_llm_brainstorm_candidates(
+                library_snap,
+                mp_index,
+                cfg,
+                today,
+                top_director_names,
+                top_actor_names,
+                calendar,
+                raw_movie_recs,
+                raw_tv_recs,
+            )
+
         # 5. TMDB 近期口碑热门补充
         if cfg.include_trending and not self._stop_event.is_set():
             for page in (1, 2):
@@ -1414,7 +1815,7 @@ class SmartDiscover(_PluginBase):
         # 对新发现剧集按预评分排序后拉取完整 TMDB 详情（最多 16 次），严格校验已完结单季短剧 + imdb_id 复查
         tv_prelim = sorted(
             raw_tv_recs.values(),
-            key=lambda c: (-score_candidate(c, library_snap, cfg, today=today), -c.vote_count),
+            key=lambda c: (-score_candidate(c, library_snap, cfg, today=today, calendar=calendar), -c.vote_count),
         )[:16]
         for cand in tv_prelim:
             if self._stop_event.is_set():
@@ -1436,9 +1837,7 @@ class SmartDiscover(_PluginBase):
                 if last_air and last_air > today:
                     continue
                 if not cand.poster_url and detail.get("poster_path"):
-                    pp = str(detail["poster_path"]).strip()
-                    if pp.startswith("/"):
-                        cand.poster_url = f"https://image.tmdb.org/t/p/w500{pp}"
+                    cand.poster_url = _build_tmdb_poster_url(str(detail["poster_path"]))
             if is_already_known(cand, library_snap, mp_index):
                 continue
             if not validate_release_and_quality(cand, cfg, today=today):
@@ -1446,11 +1845,11 @@ class SmartDiscover(_PluginBase):
             candidates.append(cand)
 
         for cand in candidates:
-            cand.score = score_candidate(cand, library_snap, cfg, today=today)
+            cand.score = score_candidate(cand, library_snap, cfg, today=today, calendar=calendar)
             if not cand.reason:
                 cand.reason = build_default_reason(cand)
 
-        shortlist = select_diverse_shortlist(candidates, limit=18)
+        shortlist = select_diverse_shortlist(candidates, limit=18, max_per_seed=2)
 
         # 对进入候选池的电影补查详情复核 imdb_id 与 adult（防同片不同 TMDB ID 撞库）
         verified: List[DiscoveryCandidate] = []
@@ -1469,16 +1868,14 @@ class SmartDiscover(_PluginBase):
                     if det_imdb:
                         cand.imdb_id = det_imdb
                     if not cand.poster_url and detail.get("poster_path"):
-                        pp = str(detail["poster_path"]).strip()
-                        if pp.startswith("/"):
-                            cand.poster_url = f"https://image.tmdb.org/t/p/w500{pp}"
+                        cand.poster_url = _build_tmdb_poster_url(str(detail["poster_path"]))
                     if is_already_known(cand, library_snap, mp_index):
                         continue
             verified.append(cand)
             if len(verified) >= 15:
                 break
 
-        return verified
+        return verified, top_director_names, calendar, llm_failed
 
     # ------------------------------------------------------------------
     # AI 终选（直接复用 MoviePilot 主程序 LLMHelper）
@@ -1511,26 +1908,36 @@ class SmartDiscover(_PluginBase):
         pick_count: int,
         library_snap: MediaLibrarySnapshot,
         cfg: DiscoveryConfig,
+        *,
+        favorite_directors: Sequence[str] = (),
+        calendar: Optional[CalendarRhythm] = None,
+        skip_llm: bool = False,
     ) -> List[DiscoveryCandidate]:
-        """复用 MoviePilot 主程序配置的大模型做终选并写推荐语；未配置或失败时自动降级到规则排序。"""
+        """复用 MoviePilot 主程序配置的大模型做终选并写推荐语；未配置或本轮 AI 已异常时秒级降级到强多样性规则终选。"""
         if not shortlist or pick_count <= 0:
             return []
-        if not cfg.llm_enabled:
-            return list(shortlist[:pick_count])
+        if not cfg.llm_enabled or skip_llm:
+            return select_diverse_picks(shortlist, pick_count)
 
         top_genres = [
             g for g, _w in sorted(library_snap.genre_positive_weights.items(), key=lambda kv: -kv[1])[:6]
         ]
-        sys_prompt, user_prompt = build_llm_prompt(shortlist, pick_count, top_genres)
+        sys_prompt, user_prompt = build_llm_prompt(
+            shortlist,
+            pick_count,
+            top_genres,
+            favorite_directors=favorite_directors,
+            calendar=calendar,
+        )
         try:
             content = _run_coro_sync(self._invoke_host_llm(sys_prompt, user_prompt, timeout=45.0))
             if not content:
-                logger.warning("[SmartDiscover] 主程序 AI 返回为空，已降级为规则排序")
-                return list(shortlist[:pick_count])
+                logger.warning("[SmartDiscover] 主程序 AI 返回为空，已降级为多样性规则排序")
+                return select_diverse_picks(shortlist, pick_count)
             return parse_llm_selection(content, shortlist, pick_count)
         except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[SmartDiscover] 调用 MoviePilot 主程序 AI 失败，已降级为规则排序: {exc}")
-            return list(shortlist[:pick_count])
+            logger.warning(f"[SmartDiscover] 调用 MoviePilot 主程序 AI 失败，已降级为多样性规则排序: {exc}")
+            return select_diverse_picks(shortlist, pick_count)
 
     # ------------------------------------------------------------------
     # 主编排执行入口
@@ -1561,7 +1968,11 @@ class SmartDiscover(_PluginBase):
             "douban_rating": round(cand.douban_rating, 1) if cand.douban_rating > 0 else None,
             "votes": cand.vote_count,
             "score": round(cand.score, 2),
-            "poster_url": cand.poster_url,
+            "genres": list(cand.genres[:3]),
+            "episode_count": cand.episode_count if cand.media_type == "tv" and cand.episode_count > 0 else None,
+            "is_hidden_gem": bool(cand.is_hidden_gem),
+            "overview": (cand.overview or "").strip()[:120],
+            "poster_url": _build_tmdb_poster_url(cand.poster_url),
             "reason": cand.reason or build_default_reason(cand),
             "status": status,
             "message": message,
@@ -1673,8 +2084,10 @@ class SmartDiscover(_PluginBase):
                 ignored_reset_at=ignored_reset_at,
             )
 
-            # 3. 多频道召回 + 质量门槛 + 完结短剧核验 + 多样性截断
-            shortlist = self._collect_candidates(library_snap, mp_index, cfg, today)
+            # 3. 多频道召回 + 影人/院线/AI跨圈层发掘 + 质量与短剧核验 + 多样性截断
+            shortlist, top_director_names, calendar, llm_failed = self._collect_candidates(
+                library_snap, mp_index, cfg, today
+            )
             if not shortlist:
                 msg = "本次未发现满足评分与去重条件的新片"
                 logger.info(f"[SmartDiscover] {msg}")
@@ -1686,9 +2099,17 @@ class SmartDiscover(_PluginBase):
                     )
                 return {"code": 0, "msg": msg, "added": 0, "items": []}
 
-            # 4. 终选（复用主程序 AI，或确定性规则排序）
+            # 4. 终选（复用主程序 AI，或强多样性规则排序；若 brainstorm 阶段主程序 AI 已超时/异常则直接跳过避免双重等待）
             pick_target = max(cfg.daily_limit, min(5, len(shortlist))) if dry_run else remaining
-            selected = self._curate_with_host_llm(shortlist, pick_target, library_snap, cfg)
+            selected = self._curate_with_host_llm(
+                shortlist,
+                pick_target,
+                library_snap,
+                cfg,
+                favorite_directors=top_director_names,
+                calendar=calendar,
+                skip_llm=llm_failed,
+            )
 
             if dry_run:
                 preview_items = [
@@ -1864,7 +2285,7 @@ class SmartDiscover(_PluginBase):
                                 "content": [
                                     {
                                         "component": "VSwitch",
-                                        "props": {"model": "llm_enabled", "label": "启用 AI 终选与写推荐语"},
+                                        "props": {"model": "llm_enabled", "label": "启用 AI 跨圈层淘片与终选"},
                                     }
                                 ],
                             },
@@ -2090,6 +2511,31 @@ class SmartDiscover(_PluginBase):
                         "content": [
                             {
                                 "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {"model": "include_creators", "label": "补完常看影人代表作"},
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {"model": "include_theatrical", "label": "院线热映补全前作"},
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
                                 "props": {"cols": 12, "md": 4},
                                 "content": [
                                     {
@@ -2213,14 +2659,202 @@ class SmartDiscover(_PluginBase):
             "include_sequels": True,
             "include_douban": True,
             "include_trending": True,
+            "include_creators": True,
+            "include_theatrical": True,
             "min_rating": 7.5,
             "min_votes": 150,
             "excluded_genres": "纪录,真人秀,脱口秀,新闻",
         }
         return form, defaults
 
+    @staticmethod
+    def _build_media_card(item: Dict[str, Any], *, is_preview: bool = False) -> dict:
+        """参照 MoviePilot 影视记录插件风格构造带海报封面、元信息标签与推荐理由的卡片。"""
+        status_meta = {
+            "subscribed": ("已订阅", "success"),
+            "already_exists": ("已存在", "info"),
+            "expired": ("超时撤订", "warning"),
+            "failed": ("失败", "error"),
+        }
+        title = str(item.get("display_title") or item.get("title") or "未命名影片").strip()
+        year = str(item.get("year") or "").strip()
+        mtype = str(item.get("media_type") or "movie").strip().lower()
+        tmdb_id = parse_tmdb_id(item.get("tmdb_id"))
+        poster_url = _build_tmdb_poster_url(str(item.get("poster_url") or ""))
+        channel_label = str(item.get("channel_label") or "").strip()
+        rating = item.get("rating")
+        douban_rating = item.get("douban_rating")
+        ep_count = item.get("episode_count")
+        genres = [str(g).strip() for g in (item.get("genres") or []) if str(g).strip()]
+        overview = str(item.get("overview") or "").strip()
+        reason = str(item.get("reason") or item.get("message") or "").strip()
+        time_str = str(item.get("time") or "").strip()
+        status = str(item.get("status") or "").strip()
+        is_hidden_gem = bool(item.get("is_hidden_gem"))
+
+        # 标题节点（带 TMDB 详情外链）
+        title_text = f"{title} ({year})" if year and f"({year})" not in title else title
+        if tmdb_id:
+            tmdb_path = "tv" if mtype == "tv" else "movie"
+            title_content: Any = [
+                {
+                    "component": "a",
+                    "props": {
+                        "href": f"https://www.themoviedb.org/{tmdb_path}/{tmdb_id}",
+                        "target": "_blank",
+                        "rel": "noopener noreferrer",
+                        "class": "text-decoration-none",
+                    },
+                    "text": title_text,
+                }
+            ]
+            title_node = {
+                "component": "VCardTitle",
+                "props": {"class": "pa-0 text-subtitle-1 font-weight-bold break-words whitespace-break-spaces"},
+                "content": title_content,
+            }
+        else:
+            title_node = {
+                "component": "VCardTitle",
+                "props": {"class": "pa-0 text-subtitle-1 font-weight-bold break-words whitespace-break-spaces"},
+                "text": title_text,
+            }
+
+        # 元信息徽章行
+        chips: List[dict] = []
+        if not is_preview and status:
+            st_label, st_color = status_meta.get(status, (status, "default"))
+            chips.append(
+                {
+                    "component": "VChip",
+                    "props": {"size": "x-small", "color": st_color, "variant": "flat"},
+                    "text": st_label,
+                }
+            )
+        type_label = "剧集" if mtype == "tv" else "电影"
+        if mtype == "tv" and ep_count:
+            type_label = f"剧集 · {ep_count}集"
+        chips.append(
+            {
+                "component": "VChip",
+                "props": {"size": "x-small", "variant": "tonal"},
+                "text": type_label,
+            }
+        )
+        if rating:
+            score_label = f"豆瓣 {douban_rating}" if douban_rating else f"评分 {rating}"
+            chips.append(
+                {
+                    "component": "VChip",
+                    "props": {"size": "x-small", "color": "amber-darken-2", "variant": "tonal"},
+                    "text": score_label,
+                }
+            )
+        if channel_label:
+            chips.append(
+                {
+                    "component": "VChip",
+                    "props": {"size": "x-small", "color": "primary", "variant": "tonal"},
+                    "text": channel_label,
+                }
+            )
+        if is_hidden_gem:
+            chips.append(
+                {
+                    "component": "VChip",
+                    "props": {"size": "x-small", "color": "teal", "variant": "tonal"},
+                    "text": "小众遗珠",
+                }
+            )
+
+        body_items: List[dict] = [
+            title_node,
+            {
+                "component": "div",
+                "props": {"class": "d-flex flex-wrap align-center ga-1 my-1"},
+                "content": chips,
+            },
+        ]
+        if genres:
+            body_items.append(
+                {
+                    "component": "div",
+                    "props": {"class": "text-caption text-medium-emphasis"},
+                    "text": f"类型：{' / '.join(genres[:3])}",
+                }
+            )
+        if reason:
+            body_items.append(
+                {
+                    "component": "div",
+                    "props": {"class": "text-body-2 mt-1 break-words whitespace-break-spaces"},
+                    "text": reason,
+                }
+            )
+        if overview:
+            short_ov = overview if len(overview) <= 68 else f"{overview[:68]}..."
+            body_items.append(
+                {
+                    "component": "div",
+                    "props": {"class": "text-caption text-medium-emphasis mt-1 break-words whitespace-break-spaces"},
+                    "text": short_ov,
+                }
+            )
+        if not is_preview and time_str:
+            body_items.append(
+                {
+                    "component": "div",
+                    "props": {"class": "text-caption text-disabled mt-1"},
+                    "text": time_str,
+                }
+            )
+
+        # 左侧海报封面（无海报时展示简洁占位框）
+        if poster_url:
+            poster_box: dict = {
+                "component": "VImg",
+                "props": {
+                    "src": poster_url,
+                    "height": 156,
+                    "width": 104,
+                    "aspect-ratio": "2/3",
+                    "class": "object-cover shadow rounded-s flex-shrink-0",
+                    "cover": True,
+                },
+            }
+        else:
+            poster_box = {
+                "component": "div",
+                "props": {
+                    "class": "d-flex align-center justify-center bg-surface-variant rounded-s flex-shrink-0",
+                    "style": "width: 104px; height: 156px;",
+                },
+                "content": [
+                    {
+                        "component": "VIcon",
+                        "props": {"size": "32", "color": "medium-emphasis"},
+                        "text": "mdi-television-classic" if mtype == "tv" else "mdi-movie-open-outline",
+                    }
+                ],
+            }
+
+        return {
+            "component": "VCard",
+            "props": {"variant": "tonal", "class": "h-100"},
+            "content": [
+                {
+                    "component": "div",
+                    "props": {"class": "d-flex justify-space-start flex-nowrap flex-row h-100"},
+                    "content": [
+                        {"component": "div", "props": {"class": "flex-shrink-0"}, "content": [poster_box]},
+                        {"component": "div", "props": {"class": "flex-grow-1 min-w-0 pa-3"}, "content": body_items},
+                    ],
+                }
+            ],
+        }
+
     def get_page(self) -> List[dict]:
-        """返回插件详情页：状态提示、手动操作按钮、最近试跑预览与历史台账。"""
+        """返回插件详情页：状态提示、手动操作按钮、带封面的试跑预览卡片与历史淘片卡片。"""
         plugin_id = self.__class__.__name__
         history: List[Dict[str, Any]] = list(self.get_data("history") or [])
         preview: Dict[str, Any] = dict(self.get_data("last_preview") or {})
@@ -2345,19 +2979,7 @@ class SmartDiscover(_PluginBase):
 
         preview_items = preview.get("items") or []
         if preview.get("time"):
-            preview_rows = [
-                {
-                    "component": "tr",
-                    "content": [
-                        {"component": "td", "text": str(it.get("display_title") or it.get("title") or "")},
-                        {"component": "td", "text": str(it.get("year") or "-")},
-                        {"component": "td", "text": str(it.get("channel_label") or "")},
-                        {"component": "td", "text": str(it.get("rating") or "-")},
-                        {"component": "td", "text": str(it.get("reason") or "")},
-                    ],
-                }
-                for it in preview_items
-            ]
+            preview_cards = [self._build_media_card(it, is_preview=True) for it in preview_items]
             pages.append(
                 {
                     "component": "VCard",
@@ -2369,28 +2991,11 @@ class SmartDiscover(_PluginBase):
                             "component": "VCardText",
                             "content": [
                                 {
-                                    "component": "VTable",
-                                    "props": {"density": "compact"},
-                                    "content": [
-                                        {
-                                            "component": "thead",
-                                            "content": [
-                                                {
-                                                    "component": "tr",
-                                                    "content": [
-                                                        {"component": "th", "text": "片名"},
-                                                        {"component": "th", "text": "年份"},
-                                                        {"component": "th", "text": "来源"},
-                                                        {"component": "th", "text": "评分"},
-                                                        {"component": "th", "text": "推荐理由"},
-                                                    ],
-                                                }
-                                            ],
-                                        },
-                                        {"component": "tbody", "content": preview_rows},
-                                    ],
+                                    "component": "div",
+                                    "props": {"class": "grid gap-3 grid-info-card"},
+                                    "content": preview_cards,
                                 }
-                                if preview_rows
+                                if preview_cards
                                 else {
                                     "component": "div",
                                     "props": {"class": "text-body-2 text-medium-emphasis"},
@@ -2402,63 +3007,22 @@ class SmartDiscover(_PluginBase):
                 }
             )
 
-        status_labels = {
-            "subscribed": "已订阅",
-            "already_exists": "已存在",
-            "expired": "超时撤订",
-            "failed": "失败",
-        }
-        history_rows = [
-            {
-                "component": "tr",
-                "content": [
-                    {"component": "td", "text": str(it.get("time") or "")},
-                    {"component": "td", "text": str(it.get("display_title") or it.get("title") or "")},
-                    {"component": "td", "text": str(it.get("channel_label") or "")},
-                    {"component": "td", "text": str(it.get("rating") or "-")},
-                    {
-                        "component": "td",
-                        "text": status_labels.get(str(it.get("status") or ""), str(it.get("status") or "")),
-                    },
-                    {"component": "td", "text": str(it.get("reason") or it.get("message") or "")},
-                ],
-            }
-            for it in history[:50]
-        ]
-
+        history_cards = [self._build_media_card(it, is_preview=False) for it in history[:50]]
         pages.append(
             {
                 "component": "VCard",
                 "props": {"variant": "outlined"},
                 "content": [
-                    {"component": "VCardTitle", "text": f"淘片订阅记录（最近 {len(history_rows)} 条）"},
+                    {"component": "VCardTitle", "text": f"淘片订阅记录（最近 {len(history_cards)} 条）"},
                     {
                         "component": "VCardText",
                         "content": [
                             {
-                                "component": "VTable",
-                                "props": {"density": "compact"},
-                                "content": [
-                                    {
-                                        "component": "thead",
-                                        "content": [
-                                            {
-                                                "component": "tr",
-                                                "content": [
-                                                    {"component": "th", "text": "时间"},
-                                                    {"component": "th", "text": "片名"},
-                                                    {"component": "th", "text": "来源"},
-                                                    {"component": "th", "text": "评分"},
-                                                    {"component": "th", "text": "状态"},
-                                                    {"component": "th", "text": "说明"},
-                                                ],
-                                            }
-                                        ],
-                                    },
-                                    {"component": "tbody", "content": history_rows},
-                                ],
+                                "component": "div",
+                                "props": {"class": "grid gap-3 grid-info-card"},
+                                "content": history_cards,
                             }
-                            if history_rows
+                            if history_cards
                             else {
                                 "component": "div",
                                 "props": {"class": "text-body-2 text-medium-emphasis"},

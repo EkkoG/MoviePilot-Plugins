@@ -44,6 +44,9 @@ TMDB_GENRE_MAP: dict[int, str] = {
 CHANNEL_LABELS: dict[str, str] = {
     "next_season": "追更下一季",
     "sequel": "系列作品补全",
+    "theatrical_prequel": "院线热映补前作",
+    "creator_gap": "最爱影人补完",
+    "llm_pick": "AI 跨圈层发掘",
     "seed_movie": "猜你喜欢电影",
     "seed_short_series": "完结短剧精选",
     "douban": "豆瓣口碑精选",
@@ -89,6 +92,8 @@ class DiscoveryConfig:
     max_short_episodes: int = 16
     include_next_seasons: bool = True
     include_sequels: bool = True
+    include_creators: bool = True
+    include_theatrical: bool = True
     include_douban: bool = True
     include_trending: bool = True
     stale_days: int = 7
@@ -99,6 +104,59 @@ class DiscoveryConfig:
     subscribe_username: str = "智能淘片"
     discovery_tag: str = "智能淘片"
     tag_ttl_days: int = 14
+
+
+@dataclass(frozen=True)
+class CalendarRhythm:
+    """日历与观影节奏上下文（星期、周末倾向、季节与节日氛围）。"""
+
+    date_str: str
+    weekday_label: str
+    is_pre_weekend: bool  # 周四/周五/周六：适合一口气刷完的 6~10 集短剧或大片
+    season_label: str
+    holiday_hint: str = ""
+
+
+def build_calendar_rhythm(today: Optional[date] = None) -> CalendarRhythm:
+    """根据当前日期生成观影节奏与季节/节日提示。"""
+    d = today or date.today()
+    weekday_names = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+    wd = d.weekday()
+    # 周四/周五/周六凌晨淘片，正好赶上周末看片高峰
+    is_pre_weekend = wd in (3, 4, 5)
+    if d.month in (3, 4, 5):
+        season = "春季"
+    elif d.month in (6, 7, 8):
+        season = "夏季"
+    elif d.month in (9, 10, 11):
+        season = "秋季"
+    else:
+        season = "冬季"
+
+    holiday = ""
+    md = (d.month, d.day)
+    if md in ((1, 1), (1, 2), (1, 3), (12, 31)):
+        holiday = "元旦跨年假期"
+    elif (d.month == 2 and 10 <= d.day <= 16):
+        holiday = "情人节氛围"
+    elif (d.month == 4 and 3 <= d.day <= 6):
+        holiday = "清明小长假"
+    elif (d.month == 5 and 1 <= d.day <= 5):
+        holiday = "五一假期"
+    elif (d.month == 10 and 1 <= d.day <= 7):
+        holiday = "国庆长假"
+    elif (d.month == 10 and 29 <= d.day <= 31):
+        holiday = "万圣节悬疑氛围"
+    elif (d.month == 12 and 23 <= d.day <= 26):
+        holiday = "圣诞冬日氛围"
+
+    return CalendarRhythm(
+        date_str=d.isoformat(),
+        weekday_label=weekday_names[wd],
+        is_pre_weekend=is_pre_weekend,
+        season_label=season,
+        holiday_hint=holiday,
+    )
 
 
 @dataclass
@@ -114,16 +172,45 @@ class MediaSeed:
     favorited_users: set[str] = field(default_factory=set)
     wanted_users: set[str] = field(default_factory=set)
     abandoned_users: set[str] = field(default_factory=set)
+    last_activity_utc: Optional[datetime] = None
+
+    def recency_boost(self, now_utc: Optional[datetime] = None) -> float:
+        """近期刚看完/刚收藏/刚在豆瓣想看的作品加权，防止历史老热门永远霸榜。"""
+        if self.last_activity_utc is None:
+            return 0.0
+        ref = now_utc or datetime.now(timezone.utc)
+        if ref.tzinfo is None:
+            ref = ref.replace(tzinfo=timezone.utc)
+        act = self.last_activity_utc
+        if act.tzinfo is None:
+            act = act.replace(tzinfo=timezone.utc)
+        age_days = max(0.0, (ref - act).total_seconds() / 86400.0)
+        if age_days <= 14.0:
+            return 2.0
+        if age_days <= 45.0:
+            return 1.1
+        if age_days <= 120.0:
+            return 0.4
+        return 0.0
+
+    def resonance_score_at(self, now_utc: Optional[datetime] = None) -> float:
+        """
+        多人共振 + 近期热度权重：
+        - watched_users 采用 log1p 饱和，防止单部大众片因观看人数多永远垄断种子位；
+        - 收藏与近期豆瓣想看权重更高；
+        - 叠加近期观影/想看时间加权（Post-Binge 趁热打铁）。
+        """
+        return (
+            len(self.favorited_users) * 2.0
+            + len(self.wanted_users) * 1.4
+            + math.log1p(len(self.watched_users)) * 1.6
+            + self.recency_boost(now_utc)
+            - len(self.abandoned_users) * 0.8
+        )
 
     @property
     def resonance_score(self) -> float:
-        """多人共振权重：收藏 > 豆瓣想看 > 已看，弃剧扣分。"""
-        return (
-            len(self.favorited_users) * 2.2
-            + len(self.wanted_users) * 1.5
-            + len(self.watched_users) * 1.0
-            - len(self.abandoned_users) * 0.8
-        )
+        return self.resonance_score_at(None)
 
     @property
     def positive_users(self) -> set[str]:
@@ -190,6 +277,8 @@ class DiscoveryCandidate:
     episode_count: int = 0
     adult: bool = False
     is_later_sequel: bool = True
+    is_hidden_gem: bool = False
+    taste_cluster: str = ""
     score: float = 0.0
     reason: str = ""
 
@@ -473,12 +562,25 @@ def build_library_snapshot(
             seeds_by_key[key] = seed
         return seed
 
+    def _touch_activity(seed: MediaSeed, dt: Optional[datetime]) -> None:
+        if dt is None:
+            return
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        cur = seed.last_activity_utc
+        if cur is not None and cur.tzinfo is None:
+            cur = cur.replace(tzinfo=timezone.utc)
+        if cur is None or dt > cur:
+            seed.last_activity_utc = dt
+
     for user_id, buckets in user_signals.items():
         uid = str(user_id)
         for raw_item in buckets.get("played") or ():
             seed = _get_or_create_seed(raw_item)
             if seed is not None:
                 seed.watched_users.add(uid)
+                ud = raw_item.get("UserData") or {}
+                _touch_activity(seed, parse_iso_datetime(ud.get("LastPlayedDate")))
                 for g in seed.genres:
                     snap.genre_positive_weights[g] = snap.genre_positive_weights.get(g, 0.0) + 1.0
 
@@ -486,6 +588,8 @@ def build_library_snapshot(
             seed = _get_or_create_seed(raw_item)
             if seed is not None:
                 seed.favorited_users.add(uid)
+                ud = raw_item.get("UserData") or {}
+                _touch_activity(seed, parse_iso_datetime(ud.get("LastPlayedDate")))
                 for g in seed.genres:
                     snap.genre_positive_weights[g] = snap.genre_positive_weights.get(g, 0.0) + 1.8
 
@@ -511,22 +615,31 @@ def build_library_snapshot(
             for g in seed.genres:
                 snap.genre_abandoned_weights[g] = snap.genre_abandoned_weights.get(g, 0.0) + 0.6
 
-    _finalize_seed_lists(snap, seeds_by_key)
+    _finalize_seed_lists(snap, seeds_by_key, now_utc=now)
     return snap
 
 
-def _finalize_seed_lists(snap: MediaLibrarySnapshot, seeds_by_key: Mapping[tuple[str, int], MediaSeed]) -> None:
+def _finalize_seed_lists(
+    snap: MediaLibrarySnapshot,
+    seeds_by_key: Mapping[tuple[str, int], MediaSeed],
+    *,
+    now_utc: Optional[datetime] = None,
+) -> None:
     movies: list[MediaSeed] = []
     series: list[MediaSeed] = []
     for seed in seeds_by_key.values():
-        if seed.positive_user_count <= 0 or seed.resonance_score <= 0:
+        if seed.positive_user_count <= 0 or seed.resonance_score_at(now_utc) <= 0:
             continue
         if seed.media_type == "movie":
             movies.append(seed)
         else:
             series.append(seed)
-    movies.sort(key=lambda s: (-s.resonance_score, -len(s.favorited_users), -len(s.wanted_users), s.tmdb_id))
-    series.sort(key=lambda s: (-s.resonance_score, -len(s.favorited_users), -len(s.wanted_users), s.tmdb_id))
+    movies.sort(
+        key=lambda s: (-s.resonance_score_at(now_utc), -len(s.favorited_users), -len(s.wanted_users), s.tmdb_id)
+    )
+    series.sort(
+        key=lambda s: (-s.resonance_score_at(now_utc), -len(s.favorited_users), -len(s.wanted_users), s.tmdb_id)
+    )
     snap.watched_movies = movies
     snap.watched_series = series
 
@@ -592,8 +705,8 @@ def merge_mp_wanted_seeds(
             tmdb_id = parse_tmdb_id(getattr(item, "media_id", None))
             if not tmdb_id:
                 continue
+            rec_dt = parse_iso_datetime(getattr(item, "date", None), default_tz=local_tz)
             if check_date:
-                rec_dt = parse_iso_datetime(getattr(item, "date", None), default_tz=local_tz)
                 if rec_dt is not None and rec_dt < cutoff:
                     continue
             title = str(getattr(item, title_attr, None) or "").strip()
@@ -603,6 +716,8 @@ def merge_mp_wanted_seeds(
             if seed is None:
                 seed = MediaSeed(media_type=mtype, tmdb_id=tmdb_id, title=title, year=year)
                 seeds_by_key[key] = seed
+            if rec_dt is not None and (seed.last_activity_utc is None or rec_dt > seed.last_activity_utc):
+                seed.last_activity_utc = rec_dt
             if real_user not in seed.wanted_users:
                 seed.wanted_users.add(real_user)
                 touched.add(key)
@@ -611,7 +726,7 @@ def merge_mp_wanted_seeds(
     _consume(subscription_history, title_attr="name", check_date=True)
     _consume(download_history, title_attr="title", check_date=True)
 
-    _finalize_seed_lists(snap, seeds_by_key)
+    _finalize_seed_lists(snap, seeds_by_key, now_utc=now)
     return len(touched)
 
 
@@ -1117,7 +1232,7 @@ def validate_release_and_quality(
 
     rel_date = parse_iso_date(candidate.release_date)
     if rel_date is None:
-        if candidate.channel in ("sequel", "next_season"):
+        if candidate.channel in ("sequel", "next_season", "theatrical_prequel", "llm_pick"):
             return False
     else:
         if rel_date > ref_today:
@@ -1133,10 +1248,18 @@ def validate_release_and_quality(
             return False
         return True
 
-    if candidate.channel == "sequel":
+    if candidate.channel in ("sequel", "theatrical_prequel"):
         if candidate.vote_count < max(20, min(50, cfg.min_votes // 3)):
             return False
-        if candidate.vote_average < max(6.2, cfg.min_rating - 0.8):
+        if candidate.vote_average < max(6.5, cfg.min_rating - 0.6):
+            return False
+        return True
+
+    if candidate.channel == "llm_pick":
+        # AI 跨圈层发掘允许小众冷门佳作，但仍须通过严格 TMDB 评分与最低票数核验（防冷门刷分）
+        if candidate.vote_average < max(7.2, cfg.min_rating - 0.2):
+            return False
+        if candidate.vote_count < max(40, min(80, cfg.min_votes // 2)):
             return False
         return True
 
@@ -1166,9 +1289,11 @@ def score_candidate(
     cfg: DiscoveryConfig,
     *,
     today: Optional[date] = None,
+    calendar: Optional[CalendarRhythm] = None,
 ) -> float:
-    """计算候选项的综合推荐分（贝叶斯口碑 + 多人共振 + 频道优先级 + 口味匹配）。"""
+    """计算候选项综合推荐分（贝叶斯口碑 + 频道优先级 + 多人共振 + 口味匹配 + 小众遗珠 + 周末节奏）。"""
     ref_today = today or date.today()
+    rhythm = calendar or build_calendar_rhythm(ref_today)
 
     prior_votes = 120.0
     prior_mean = 7.2
@@ -1182,13 +1307,16 @@ def score_candidate(
     channel_bonus = {
         "next_season": 1.8,
         "sequel": 1.5 if candidate.is_later_sequel else 1.25,
+        "theatrical_prequel": 1.45,
+        "llm_pick": 1.35,
+        "creator_gap": 1.25,
         "seed_short_series": 1.05,
         "seed_movie": 1.0,
-        "douban": 0.9,
+        "douban": 0.95,
         "trending": 0.45,
     }.get(candidate.channel, 0.5)
 
-    resonance_bonus = min(1.8, math.log1p(max(0, candidate.matched_user_count)) * 0.9)
+    resonance_bonus = min(1.5, math.log1p(max(0, candidate.matched_user_count)) * 0.75)
 
     genre_bonus = 0.0
     if candidate.genres and (library_snap.genre_positive_weights or library_snap.genre_abandoned_weights):
@@ -1197,6 +1325,24 @@ def score_candidate(
         neg_sum = sum(library_snap.genre_abandoned_weights.get(g, 0.0) / max_pos for g in candidate.genres)
         avg_affinity = (pos_sum - neg_sum * 0.8) / len(candidate.genres)
         genre_bonus = max(-0.8, min(1.0, avg_affinity * 1.1))
+
+    # 小众遗珠加权：高分且投票数处于非流量爆款区间（150~2500 票），避免只淘烂大街热门（幂等赋值）
+    is_gem = (
+        candidate.channel not in ("next_season", "trending")
+        and candidate.vote_average >= max(7.8, cfg.min_rating + 0.3)
+        and 150 <= candidate.vote_count <= 2500
+    )
+    candidate.is_hidden_gem = is_gem
+    hidden_gem_bonus = 0.45 if is_gem else 0.0
+
+    # 日历/周末观影节奏加权：临近周末优先 6~10 集可一口气刷完的完结短剧；工作日微幅倾向电影
+    rhythm_bonus = 0.0
+    if rhythm.is_pre_weekend:
+        if candidate.media_type == "tv" and 3 <= candidate.episode_count <= 10:
+            rhythm_bonus = 0.35
+    else:
+        if candidate.media_type == "movie":
+            rhythm_bonus = 0.15
 
     recency_bonus = 0.0
     rel_date = parse_iso_date(candidate.release_date)
@@ -1207,7 +1353,15 @@ def score_candidate(
         elif age_years <= 5.0:
             recency_bonus = 0.2
 
-    total = bayesian_rating + channel_bonus + resonance_bonus + genre_bonus + recency_bonus
+    total = (
+        bayesian_rating
+        + channel_bonus
+        + resonance_bonus
+        + genre_bonus
+        + hidden_gem_bonus
+        + rhythm_bonus
+        + recency_bonus
+    )
     return round(total, 4)
 
 
@@ -1222,6 +1376,7 @@ def build_default_reason(candidate: DiscoveryCandidate) -> str:
     else:
         rating_text = "口碑不错"
 
+    gem_tag = "小众遗珠，" if candidate.is_hidden_gem else ""
     if candidate.channel == "next_season":
         return f"库里已追完前作，第{candidate.season}季已开播（共{candidate.episode_count}集），自动补齐续季"
     if candidate.channel == "sequel":
@@ -1229,6 +1384,14 @@ def build_default_reason(candidate: DiscoveryCandidate) -> str:
         if candidate.is_later_sequel:
             return f"已看过同系列{seed}，这部续作已上线且评分达标（{rating_text}）"
         return f"已看过同系列{seed}，这部同系列高分作品尚未入库（{rating_text}）"
+    if candidate.channel == "theatrical_prequel":
+        showing = f"《{candidate.source_seed_title}》" if candidate.source_seed_title else "同系列新作"
+        return f"院线热映{showing}，补全库里缺失的同系列高分前作（{rating_text}）"
+    if candidate.channel == "creator_gap":
+        creator = candidate.source_seed_title or "常看影人"
+        return f"常看影人{creator}库外高分代表作，{gem_tag}尚未入库（{rating_text}）"
+    if candidate.channel == "llm_pick":
+        return f"跨圈层高分宝藏，{gem_tag}符合近期观影口味（{rating_text}）"
     if candidate.channel == "seed_short_series":
         seed = f"《{candidate.source_seed_title}》" if candidate.source_seed_title else "高分剧集"
         return f"全季已完结共{candidate.episode_count}集，喜欢{seed}的观众常看（{rating_text}）"
@@ -1238,15 +1401,17 @@ def build_default_reason(candidate: DiscoveryCandidate) -> str:
         return f"喜欢{seed}的观众常看{people}（{rating_text}）"
     if candidate.channel == "douban":
         extra = f"，全季完结共{candidate.episode_count}集" if candidate.media_type == "tv" and candidate.episode_count else ""
-        return f"豆瓣高分口碑榜入选{extra}，库里尚未收录（{rating_text}）"
+        return f"豆瓣高分口碑榜入选{extra}，{gem_tag}库里尚未收录（{rating_text}）"
     return f"近期高分口碑新作，库里尚未收录（{rating_text}）"
 
 
 def select_diverse_shortlist(
     candidates: Sequence[DiscoveryCandidate],
     limit: int = 15,
+    *,
+    max_per_seed: int = 2,
 ) -> list[DiscoveryCandidate]:
-    """按 candidate_key 去重（保留更高分并合并 matched_users），控制单种子集中度，产出最终候选池。"""
+    """按 candidate_key 去重（保留更高分并合并 matched_users），严格限制单种子与单频道过度集中。"""
     merged: dict[str, DiscoveryCandidate] = {}
     for cand in candidates:
         key = cand.candidate_key
@@ -1270,7 +1435,7 @@ def select_diverse_shortlist(
 
     for cand in ranked:
         seed_key = cand.source_seed_title.strip() if cand.source_seed_title else ""
-        if seed_key and seed_counts.get(seed_key, 0) >= 3:
+        if seed_key and seed_counts.get(seed_key, 0) >= max_per_seed:
             overflow.append(cand)
             continue
         shortlist.append(cand)
@@ -1288,17 +1453,218 @@ def select_diverse_shortlist(
     return shortlist
 
 
+def select_diverse_picks(
+    shortlist: Sequence[DiscoveryCandidate],
+    pick_count: int,
+    *,
+    existing_picks: Sequence[DiscoveryCandidate] = (),
+) -> list[DiscoveryCandidate]:
+    """
+    无 AI 时的确定性终选（及 AI 补齐）：强制同一来源种子最多占 1 席、主类型尽量不重复，
+    彻底避免单部热门种子垄断当天全部名额。
+    """
+    if pick_count <= 0 or not shortlist:
+        return []
+    picked: list[DiscoveryCandidate] = []
+    used_keys: set[str] = set()
+    used_seeds: set[str] = set()
+    used_primary_genres: set[str] = set()
+
+    for prev in existing_picks:
+        used_keys.add(prev.candidate_key)
+        prev_seed = prev.source_seed_title.strip()
+        if prev_seed:
+            used_seeds.add(prev_seed)
+        if prev.genres:
+            used_primary_genres.add(prev.genres[0])
+
+    # 第一轮：严格不重复来源种子 & 不重复主类型
+    for cand in shortlist:
+        if len(picked) >= pick_count:
+            break
+        if cand.candidate_key in used_keys:
+            continue
+        seed_k = cand.source_seed_title.strip()
+        pg = cand.genres[0] if cand.genres else ""
+        if seed_k and seed_k in used_seeds:
+            continue
+        if pg and pg in used_primary_genres:
+            continue
+        picked.append(cand)
+        used_keys.add(cand.candidate_key)
+        if seed_k:
+            used_seeds.add(seed_k)
+        if pg:
+            used_primary_genres.add(pg)
+
+    # 第二轮：放宽主类型限制，但仍不重复来源种子
+    if len(picked) < pick_count:
+        for cand in shortlist:
+            if len(picked) >= pick_count:
+                break
+            if cand.candidate_key in used_keys:
+                continue
+            seed_k = cand.source_seed_title.strip()
+            if seed_k and seed_k in used_seeds:
+                continue
+            picked.append(cand)
+            used_keys.add(cand.candidate_key)
+            if seed_k:
+                used_seeds.add(seed_k)
+
+    # 第三轮：仍不足则按顺序补齐
+    if len(picked) < pick_count:
+        for cand in shortlist:
+            if len(picked) >= pick_count:
+                break
+            if cand.candidate_key in used_keys:
+                continue
+            picked.append(cand)
+            used_keys.add(cand.candidate_key)
+
+    return picked
+
+
+def build_llm_brainstorm_prompt(
+    library_snap: MediaLibrarySnapshot,
+    cfg: DiscoveryConfig,
+    *,
+    favorite_directors: Sequence[str] = (),
+    favorite_actors: Sequence[str] = (),
+    calendar: Optional[CalendarRhythm] = None,
+    count: int = 12,
+) -> tuple[str, str]:
+    """构造 AI 跨圈层主动荐片（Candidate Generation）提示词，挖掘 TMDB 机械关联发现不了的宝藏片。"""
+    rhythm = calendar or build_calendar_rhythm()
+    top_genres = [g for g, _w in sorted(library_snap.genre_positive_weights.items(), key=lambda kv: -kv[1])[:6]]
+    avoid_genres = [g for g, _w in sorted(library_snap.genre_abandoned_weights.items(), key=lambda kv: -kv[1])[:4]]
+
+    recent_movies = [
+        f"{s.title}({s.year})" if s.year else s.title
+        for s in library_snap.watched_movies[:12]
+        if s.title
+    ]
+    recent_tv = [
+        f"{s.title}({s.year})" if s.year else s.title
+        for s in library_snap.watched_series[:10]
+        if s.title
+    ]
+    wanted_recent = [
+        f"{s.title}({s.year})" if s.year else s.title
+        for s in (library_snap.watched_movies + library_snap.watched_series)
+        if s.wanted_users and s.title
+    ][:12]
+
+    system_prompt = (
+        "你是资深家庭影音库策展人。请根据观影历史、豆瓣想看、常看导演/演员以及当前日期氛围，"
+        "先在心里归纳出 2~3 条不同的观影口味线，再跨圈层推荐真实存在、已经上映或全季完结的高分佳作"
+        "（包含电影和单季已完结短剧，短剧集数不超过上限）。"
+        "禁止推荐输入清单里已经看过或已在想看里的作品，不要只推荐最俗套的榜单前几名，多发掘高口碑宝藏或最爱导演的遗珠。"
+        "严格输出 JSON 对象，格式："
+        '{"recommendations": [{"title": "中文片名", "original_title": "原名(可选)", "year": "4位年份", '
+        '"media_type": "movie或tv", "cluster": "所属口味线", "reason": "不超过35字的中文推荐理由"}]}。'
+        "不要使用表情符号，不要输出 JSON 以外的说明文字。"
+    )
+    user_payload = {
+        "target_count": count,
+        "allow_movies": cfg.include_movies,
+        "allow_ended_short_series": cfg.include_short_series,
+        "max_short_episodes": cfg.max_short_episodes,
+        "min_rating": cfg.min_rating,
+        "excluded_genres": list(cfg.excluded_genres),
+        "calendar": {
+            "date": rhythm.date_str,
+            "weekday": rhythm.weekday_label,
+            "is_pre_weekend": rhythm.is_pre_weekend,
+            "season": rhythm.season_label,
+            "holiday": rhythm.holiday_hint,
+        },
+        "top_genres": top_genres,
+        "frequently_abandoned_genres": avoid_genres,
+        "favorite_directors": list(favorite_directors[:6]),
+        "favorite_actors": list(favorite_actors[:6]),
+        "recent_liked_movies": recent_movies,
+        "recent_liked_series": recent_tv,
+        "recent_douban_wanted": wanted_recent,
+    }
+    return system_prompt, json.dumps(user_payload, ensure_ascii=False)
+
+
+def parse_llm_brainstorm(raw_text: str, *, max_items: int = 12) -> list[dict[str, str]]:
+    """解析 AI 跨圈层主动荐片输出，严格清洗字段与类型，后续必须经 TMDB 实名核验与全库去重。"""
+    text = (raw_text or "").strip()
+    if not text:
+        return []
+    fence = re.search(r"```(?:json)?\s*(\{.*?\}|\[.*?\])\s*```", text, re.DOTALL)
+    if fence:
+        text = fence.group(1)
+    else:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end > start:
+            text = text[start : end + 1]
+    try:
+        data = json.loads(text)
+    except (ValueError, TypeError):
+        return []
+
+    if isinstance(data, dict):
+        raw_list = data.get("recommendations") or data.get("proposals") or data.get("items") or []
+    elif isinstance(data, list):
+        raw_list = data
+    else:
+        raw_list = []
+    if not isinstance(raw_list, list):
+        return []
+
+    results: list[dict[str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for entry in raw_list:
+        if not isinstance(entry, Mapping):
+            continue
+        title = str(entry.get("title") or "").strip()
+        if not title:
+            continue
+        mtype = normalize_mp_media_type(entry.get("media_type") or entry.get("type"))
+        if mtype not in ("movie", "tv"):
+            continue
+        year_raw = str(entry.get("year") or "").strip()
+        year = year_raw[:4] if len(year_raw) >= 4 and year_raw[:4].isdigit() else ""
+        dedup_k = (mtype, normalize_title(title), year)
+        if dedup_k in seen:
+            continue
+        seen.add(dedup_k)
+        results.append(
+            {
+                "title": title[:80],
+                "original_title": str(entry.get("original_title") or "").strip()[:80],
+                "year": year,
+                "media_type": mtype,
+                "cluster": str(entry.get("cluster") or "").strip()[:30],
+                "reason": str(entry.get("reason") or "").strip()[:80],
+            }
+        )
+        if len(results) >= max_items:
+            break
+    return results
+
+
 def build_llm_prompt(
     shortlist: Sequence[DiscoveryCandidate],
     daily_limit: int,
     top_genres: Sequence[str],
+    *,
+    favorite_directors: Sequence[str] = (),
+    calendar: Optional[CalendarRhythm] = None,
 ) -> tuple[str, str]:
-    """构造供 MoviePilot 主程序大模型使用的系统提示词与用户提示词。"""
+    """构造供 MoviePilot 主程序大模型使用的终选系统提示词与用户提示词。"""
+    rhythm = calendar or build_calendar_rhythm()
     system_prompt = (
         "你是家庭影音库的选片编辑。请从给定候选列表中挑选最值得今天加入下载订阅的作品，"
         "严格输出 JSON 对象，不要输出任何额外解释或代码块以外的文字。"
         '格式为：{"picks": [{"key": "候选key", "reason": "不超过35字的中文推荐理由"}]}。'
-        "只允许使用候选列表中存在的 key，理由简洁自然、说人话，不要使用表情符号。"
+        "只允许使用候选列表中存在的 key；同一来源种子或同一主类型尽量不要重复，优先平衡不同口味线与周末/工作日观影节奏；"
+        "理由简洁自然、说人话，点明为什么值得今天看，不要使用表情符号。"
     )
     items_payload = []
     for c in shortlist:
@@ -1312,8 +1678,10 @@ def build_llm_prompt(
                 "tmdb_rating": round(c.vote_average, 1),
                 "douban_rating": round(c.douban_rating, 1) if c.douban_rating > 0 else None,
                 "votes": c.vote_count,
+                "hidden_gem": c.is_hidden_gem,
                 "genres": list(c.genres[:4]),
                 "source_seed": c.source_seed_title,
+                "taste_cluster": c.taste_cluster or None,
                 "matched_users": c.matched_user_count,
                 "episodes": c.episode_count if c.media_type == "tv" else None,
                 "overview": (c.overview or "")[:120],
@@ -1322,8 +1690,16 @@ def build_llm_prompt(
     user_prompt = json.dumps(
         {
             "pick_count": daily_limit,
+            "calendar": {
+                "date": rhythm.date_str,
+                "weekday": rhythm.weekday_label,
+                "is_pre_weekend": rhythm.is_pre_weekend,
+                "season": rhythm.season_label,
+                "holiday": rhythm.holiday_hint,
+            },
             "household_top_genres": list(top_genres[:6]),
-            "preferences": "优先照顾多人想看或续集/下一季缺口，同时兼顾题材与华语/外语搭配不重复",
+            "favorite_directors": list(favorite_directors[:6]),
+            "preferences": "优先照顾续集/下一季/院线补前作和跨圈层宝藏，确保同一天选中作品来自不同口味线、不重复堆叠同一种子",
             "candidates": items_payload,
         },
         ensure_ascii=False,
@@ -1377,15 +1753,13 @@ def parse_llm_selection(
         except (ValueError, TypeError):
             pass
 
-    for cand in shortlist:
-        if len(selected) >= daily_limit:
-            break
-        if cand.candidate_key in used_keys:
-            continue
-        if not cand.reason:
-            cand.reason = build_default_reason(cand)
-        used_keys.add(cand.candidate_key)
-        selected.append(cand)
+    if len(selected) < daily_limit:
+        remaining_pool = [c for c in shortlist if c.candidate_key not in used_keys]
+        for cand in select_diverse_picks(remaining_pool, daily_limit - len(selected), existing_picks=selected):
+            if not cand.reason:
+                cand.reason = build_default_reason(cand)
+            used_keys.add(cand.candidate_key)
+            selected.append(cand)
 
     return selected
 
