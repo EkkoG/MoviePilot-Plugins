@@ -2686,7 +2686,6 @@ class SmartDiscover(_PluginBase):
         douban_rating = item.get("douban_rating")
         ep_count = item.get("episode_count")
         genres = [str(g).strip() for g in (item.get("genres") or []) if str(g).strip()]
-        overview = str(item.get("overview") or "").strip()
         reason = str(item.get("reason") or item.get("message") or "").strip()
         time_str = str(item.get("time") or "").strip()
         status = str(item.get("status") or "").strip()
@@ -2791,15 +2790,6 @@ class SmartDiscover(_PluginBase):
                     "text": reason,
                 }
             )
-        if overview:
-            short_ov = overview if len(overview) <= 68 else f"{overview[:68]}..."
-            body_items.append(
-                {
-                    "component": "div",
-                    "props": {"class": "text-caption text-medium-emphasis mt-1 break-words whitespace-break-spaces"},
-                    "text": short_ov,
-                }
-            )
         if not is_preview and time_str:
             body_items.append(
                 {
@@ -2815,8 +2805,8 @@ class SmartDiscover(_PluginBase):
                 "component": "VImg",
                 "props": {
                     "src": poster_url,
-                    "height": 156,
-                    "width": 104,
+                    "height": 132,
+                    "width": 88,
                     "aspect-ratio": "2/3",
                     "class": "object-cover shadow rounded-s flex-shrink-0",
                     "cover": True,
@@ -2827,7 +2817,7 @@ class SmartDiscover(_PluginBase):
                 "component": "div",
                 "props": {
                     "class": "d-flex align-center justify-center bg-surface-variant rounded-s flex-shrink-0",
-                    "style": "width: 104px; height: 156px;",
+                    "style": "width: 88px; height: 132px;",
                 },
                 "content": [
                     {
