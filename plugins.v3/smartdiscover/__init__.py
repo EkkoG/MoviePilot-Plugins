@@ -266,7 +266,7 @@ class SmartDiscover(_PluginBase):
         "自动发现并订阅库外高分电影、已完结单季短剧、已看剧集下一季和系列续集（支持复用主程序 AI 终选）。"
     )
     plugin_icon = "Youtube_A.png"
-    plugin_version = "1.2.2"
+    plugin_version = "1.2.3"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "smartdiscover_"
@@ -2667,20 +2667,50 @@ class SmartDiscover(_PluginBase):
         return form, defaults
 
     @staticmethod
+    def _build_stat_card(title: str, value: str, color: str) -> dict:
+        """顶部紧凑统计卡片，风格与 MoviePilot 主流卡片插件保持一致。"""
+        return {
+            "component": "VCol",
+            "props": {"cols": 6, "md": 3},
+            "content": [
+                {
+                    "component": "VCard",
+                    "props": {"variant": "tonal", "color": color, "class": "pa-2"},
+                    "content": [
+                        {"component": "VCardSubtitle", "props": {"class": "pb-0"}, "text": title},
+                        {"component": "VCardTitle", "props": {"class": "text-h6 pt-1"}, "text": value},
+                    ],
+                }
+            ],
+        }
+
+    @staticmethod
     def _build_media_card(item: Dict[str, Any], *, is_preview: bool = False) -> dict:
-        """参照 MoviePilot 影视记录插件风格构造带海报封面、元信息标签与推荐理由的卡片。"""
+        """紧凑白底描边影视卡片：内边距海报 + 单行标题 + 精简徽章 + 两行理由 + 底部元信息，高度与海报齐平。"""
         status_meta = {
             "subscribed": ("已订阅", "success"),
             "already_exists": ("已存在", "info"),
-            "expired": ("超时撤订", "warning"),
+            "expired": ("已撤订", "warning"),
             "failed": ("失败", "error"),
+        }
+        short_channels = {
+            "追更已看剧集下一季": "追更下一季",
+            "补全已看电影系列": "系列续集",
+            "院线热映补全前作": "院线补前作",
+            "常看影人代表作": "常看影人",
+            "AI 跨圈层发掘": "AI发掘",
+            "猜你喜欢电影": "猜你喜欢",
+            "已完结单季短剧": "完结短剧",
+            "豆瓣口碑精选": "豆瓣口碑",
+            "TMDB 近期热门": "TMDB热门",
         }
         title = str(item.get("display_title") or item.get("title") or "未命名影片").strip()
         year = str(item.get("year") or "").strip()
         mtype = str(item.get("media_type") or "movie").strip().lower()
         tmdb_id = parse_tmdb_id(item.get("tmdb_id"))
         poster_url = _build_tmdb_poster_url(str(item.get("poster_url") or ""))
-        channel_label = str(item.get("channel_label") or "").strip()
+        raw_channel = str(item.get("channel_label") or "").strip()
+        channel_short = short_channels.get(raw_channel, raw_channel)
         rating = item.get("rating")
         douban_rating = item.get("douban_rating")
         ep_count = item.get("episode_count")
@@ -2690,138 +2720,126 @@ class SmartDiscover(_PluginBase):
         status = str(item.get("status") or "").strip()
         is_hidden_gem = bool(item.get("is_hidden_gem"))
 
-        # 标题节点（带 TMDB 详情外链）
+        # 1. 紧凑单行标题（避免 VCardTitle 默认大行高导致换行割裂）
         title_text = f"{title} ({year})" if year and f"({year})" not in title else title
         if tmdb_id:
             tmdb_path = "tv" if mtype == "tv" else "movie"
-            title_content: Any = [
-                {
-                    "component": "a",
-                    "props": {
-                        "href": f"https://www.themoviedb.org/{tmdb_path}/{tmdb_id}",
-                        "target": "_blank",
-                        "rel": "noopener noreferrer",
-                        "class": "text-decoration-none",
-                    },
-                    "text": title_text,
-                }
-            ]
-            title_node = {
-                "component": "VCardTitle",
-                "props": {"class": "pa-0 text-subtitle-1 font-weight-bold break-words whitespace-break-spaces"},
-                "content": title_content,
-            }
-        else:
-            title_node = {
-                "component": "VCardTitle",
-                "props": {"class": "pa-0 text-subtitle-1 font-weight-bold break-words whitespace-break-spaces"},
+            title_inner: dict = {
+                "component": "a",
+                "props": {
+                    "href": f"https://www.themoviedb.org/{tmdb_path}/{tmdb_id}",
+                    "target": "_blank",
+                    "rel": "noopener noreferrer",
+                    "class": "text-decoration-none",
+                    "title": title_text,
+                },
                 "text": title_text,
             }
+        else:
+            title_inner = {"component": "span", "props": {"title": title_text}, "text": title_text}
 
-        # 元信息徽章行
+        # 2. 精简单行徽章（控制数量，避免多行堆砌）
         chips: List[dict] = []
+        type_text = f"剧集 · {ep_count}集" if (mtype == "tv" and ep_count) else ("剧集" if mtype == "tv" else "电影")
+        if rating:
+            score_part = f"豆瓣 {douban_rating}" if douban_rating else f"{rating}分"
+            type_text = f"{type_text} · {score_part}"
+        chips.append(
+            {
+                "component": "VChip",
+                "props": {"size": "x-small", "variant": "tonal", "color": "indigo"},
+                "text": type_text,
+            }
+        )
+        if channel_short:
+            chips.append(
+                {
+                    "component": "VChip",
+                    "props": {"size": "x-small", "variant": "tonal", "color": "teal"},
+                    "text": channel_short,
+                }
+            )
         if not is_preview and status:
             st_label, st_color = status_meta.get(status, (status, "default"))
             chips.append(
                 {
                     "component": "VChip",
-                    "props": {"size": "x-small", "color": st_color, "variant": "flat"},
+                    "props": {"size": "x-small", "variant": "tonal", "color": st_color},
                     "text": st_label,
                 }
             )
-        type_label = "剧集" if mtype == "tv" else "电影"
-        if mtype == "tv" and ep_count:
-            type_label = f"剧集 · {ep_count}集"
-        chips.append(
-            {
-                "component": "VChip",
-                "props": {"size": "x-small", "variant": "tonal"},
-                "text": type_label,
-            }
-        )
-        if rating:
-            score_label = f"豆瓣 {douban_rating}" if douban_rating else f"评分 {rating}"
+        elif is_preview and is_hidden_gem:
             chips.append(
                 {
                     "component": "VChip",
-                    "props": {"size": "x-small", "color": "amber-darken-2", "variant": "tonal"},
-                    "text": score_label,
-                }
-            )
-        if channel_label:
-            chips.append(
-                {
-                    "component": "VChip",
-                    "props": {"size": "x-small", "color": "primary", "variant": "tonal"},
-                    "text": channel_label,
-                }
-            )
-        if is_hidden_gem:
-            chips.append(
-                {
-                    "component": "VChip",
-                    "props": {"size": "x-small", "color": "teal", "variant": "tonal"},
-                    "text": "小众遗珠",
+                    "props": {"size": "x-small", "variant": "tonal", "color": "amber-darken-2"},
+                    "text": "遗珠",
                 }
             )
 
         body_items: List[dict] = [
-            title_node,
             {
                 "component": "div",
-                "props": {"class": "d-flex flex-wrap align-center ga-1 my-1"},
+                "props": {"class": "text-subtitle-2 font-weight-bold text-truncate mb-1"},
+                "content": [title_inner],
+            },
+            {
+                "component": "div",
+                "props": {"class": "d-flex flex-wrap ga-1 mb-2"},
                 "content": chips,
             },
         ]
-        if genres:
-            body_items.append(
-                {
-                    "component": "div",
-                    "props": {"class": "text-caption text-medium-emphasis"},
-                    "text": f"类型：{' / '.join(genres[:3])}",
-                }
-            )
         if reason:
             body_items.append(
                 {
                     "component": "div",
-                    "props": {"class": "text-body-2 mt-1 break-words whitespace-break-spaces"},
+                    "props": {
+                        "class": "text-caption text-medium-emphasis mb-1",
+                        "title": reason,
+                        "style": "display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;",
+                    },
                     "text": reason,
                 }
             )
+
+        footer_parts: List[str] = []
+        if genres:
+            footer_parts.append(" / ".join(genres[:3]))
         if not is_preview and time_str:
+            footer_parts.append(time_str[:16])
+        if footer_parts:
             body_items.append(
                 {
                     "component": "div",
-                    "props": {"class": "text-caption text-disabled mt-1"},
-                    "text": time_str,
+                    "props": {"class": "text-caption text-disabled text-truncate mt-auto"},
+                    "text": " · ".join(footer_parts),
                 }
             )
 
-        # 左侧海报封面（无海报时展示简洁占位框）
+        # 左侧圆角海报（在 pa-3 内边距容器内与文字区齐平）
         if poster_url:
-            poster_box: dict = {
+            poster_node: dict = {
                 "component": "VImg",
                 "props": {
                     "src": poster_url,
-                    "height": 132,
-                    "width": 88,
+                    "height": 120,
+                    "width": 80,
                     "aspect-ratio": "2/3",
-                    "class": "object-cover shadow rounded-s flex-shrink-0",
+                    "class": "rounded flex-shrink-0",
                     "cover": True,
                 },
             }
         else:
-            poster_box = {
+            poster_node = {
                 "component": "div",
                 "props": {
-                    "class": "d-flex align-center justify-center bg-surface-variant rounded-s flex-shrink-0",
-                    "style": "width: 88px; height: 132px;",
+                    "class": "d-flex align-center justify-center rounded bg-grey-lighten-3 text-caption text-medium-emphasis flex-shrink-0",
+                    "style": "width: 80px; height: 120px;",
                 },
                 "content": [
                     {
                         "component": "VIcon",
-                        "props": {"size": "32", "color": "medium-emphasis"},
+                        "props": {"size": "28", "color": "medium-emphasis"},
                         "text": "mdi-television-classic" if mtype == "tv" else "mdi-movie-open-outline",
                     }
                 ],
@@ -2829,21 +2847,25 @@ class SmartDiscover(_PluginBase):
 
         return {
             "component": "VCard",
-            "props": {"variant": "tonal", "class": "h-100"},
+            "props": {"variant": "outlined", "class": "h-100"},
             "content": [
                 {
                     "component": "div",
-                    "props": {"class": "d-flex justify-space-start flex-nowrap flex-row h-100"},
+                    "props": {"class": "d-flex flex-nowrap ga-3 pa-3 h-100"},
                     "content": [
-                        {"component": "div", "props": {"class": "flex-shrink-0"}, "content": [poster_box]},
-                        {"component": "div", "props": {"class": "flex-grow-1 min-w-0 pa-3"}, "content": body_items},
+                        poster_node,
+                        {
+                            "component": "div",
+                            "props": {"class": "min-w-0 flex-grow-1 d-flex flex-column"},
+                            "content": body_items,
+                        },
                     ],
                 }
             ],
         }
 
     def get_page(self) -> List[dict]:
-        """返回插件详情页：状态提示、手动操作按钮、带封面的试跑预览卡片与历史淘片卡片。"""
+        """返回插件详情页：顶部统计卡片、轻量操作栏、无嵌套白底影视卡片网格。"""
         plugin_id = self.__class__.__name__
         history: List[Dict[str, Any]] = list(self.get_data("history") or [])
         preview: Dict[str, Any] = dict(self.get_data("last_preview") or {})
@@ -2852,31 +2874,37 @@ class SmartDiscover(_PluginBase):
         tag_ledger: List[Dict[str, Any]] = list(self.get_data("tag_ledger") or [])
         today_str = datetime.now(_resolve_host_tz()).strftime("%Y-%m-%d")
         today_count = count_today_subscribed(history, today_str)
+        subscribed_total = sum(1 for h in history if str(h.get("status") or "") == "subscribed")
+        preview_items = preview.get("items") or []
 
         pages: List[dict] = []
 
-        if last_status.get("message"):
-            alert_type = str(last_status.get("level") or "info")
-            if alert_type not in ("success", "info", "warning", "error"):
-                alert_type = "info"
-            pages.append(
-                {
-                    "component": "VAlert",
-                    "props": {
-                        "type": alert_type,
-                        "variant": "tonal",
-                        "class": "mb-4",
-                        "text": f"[{last_status.get('time', '')}] {last_status.get('message', '')}",
-                    },
-                }
-            )
+        # 1. 顶部 4 格统计卡片（参照猫眼榜单订阅等主流卡片插件）
+        pages.append(
+            {
+                "component": "VRow",
+                "props": {"class": "mb-2"},
+                "content": [
+                    self._build_stat_card("今日已订阅", f"{today_count} / {self._daily_limit}", "primary"),
+                    self._build_stat_card("累计淘片", f"{subscribed_total} 部", "deep-orange"),
+                    self._build_stat_card("推荐曝光中", f"{len(tag_ledger)} 部", "indigo"),
+                    self._build_stat_card(
+                        "最新预览" if preview_items else "不再推荐",
+                        f"{len(preview_items)} 部" if preview_items else f"{len(ignored_keys)} 部",
+                        "teal",
+                    ),
+                ],
+            }
+        )
 
+        # 2. 轻量操作栏（去掉嵌套外框，只常驻两个核心操作）
         toolbar_items: List[dict] = [
             {
                 "component": "VBtn",
                 "props": {
                     "color": "primary",
-                    "variant": "elevated",
+                    "variant": "flat",
+                    "size": "small",
                     "prepend-icon": "mdi-eye-outline",
                 },
                 "text": "预览推荐（不订阅）",
@@ -2892,6 +2920,7 @@ class SmartDiscover(_PluginBase):
                 "props": {
                     "color": "success",
                     "variant": "tonal",
+                    "size": "small",
                     "prepend-icon": "mdi-play",
                 },
                 "text": "立即淘片订阅",
@@ -2910,6 +2939,7 @@ class SmartDiscover(_PluginBase):
                     "props": {
                         "color": "secondary",
                         "variant": "text",
+                        "size": "small",
                         "prepend-icon": "mdi-broom",
                     },
                     "text": "清空预览",
@@ -2928,6 +2958,7 @@ class SmartDiscover(_PluginBase):
                     "props": {
                         "color": "warning",
                         "variant": "text",
+                        "size": "small",
                         "prepend-icon": "mdi-restore",
                     },
                     "text": f"恢复不再推荐 ({len(ignored_keys)})",
@@ -2939,85 +2970,122 @@ class SmartDiscover(_PluginBase):
                     },
                 }
             )
-        status_summary = f"今日已订阅：{today_count} / {self._daily_limit}"
-        if tag_ledger:
-            status_summary += f" · 推荐曝光中 {len(tag_ledger)} 部"
-        toolbar_items.append(
-            {
-                "component": "div",
-                "props": {"class": "text-body-2 text-medium-emphasis ml-auto"},
-                "text": status_summary,
-            }
-        )
 
         pages.append(
             {
-                "component": "VCard",
-                "props": {"variant": "outlined", "class": "mb-4"},
-                "content": [
-                    {
-                        "component": "VCardText",
-                        "props": {"class": "pa-4 d-flex flex-wrap align-center ga-3"},
-                        "content": toolbar_items,
-                    }
-                ],
+                "component": "div",
+                "props": {"class": "d-flex flex-wrap align-center ga-2 mb-3"},
+                "content": toolbar_items,
             }
         )
 
-        preview_items = preview.get("items") or []
+        # 3. 状态提示条（紧凑单行）
+        if last_status.get("message"):
+            alert_type = str(last_status.get("level") or "info")
+            if alert_type not in ("success", "info", "warning", "error"):
+                alert_type = "info"
+            pages.append(
+                {
+                    "component": "VAlert",
+                    "props": {
+                        "type": alert_type,
+                        "variant": "tonal",
+                        "density": "compact",
+                        "class": "mb-3",
+                        "text": f"[{last_status.get('time', '')}] {last_status.get('message', '')}",
+                    },
+                }
+            )
+
+        # 4. 最近一次试跑预览（扁平无嵌套外框）
         if preview.get("time"):
             preview_cards = [self._build_media_card(it, is_preview=True) for it in preview_items]
             pages.append(
                 {
-                    "component": "VCard",
-                    "props": {"variant": "outlined", "class": "mb-4"},
+                    "component": "div",
+                    "props": {"class": "d-flex justify-space-between align-center mb-2 text-caption text-medium-emphasis"},
                     "content": [
-                        {"component": "VCardTitle", "text": f"最近一次试跑预览（{preview.get('time')}）"},
-                        {"component": "VCardSubtitle", "text": str(preview.get("summary") or "")},
-                        {
-                            "component": "VCardText",
-                            "content": [
-                                {
-                                    "component": "div",
-                                    "props": {"class": "grid gap-3 grid-info-card"},
-                                    "content": preview_cards,
-                                }
-                                if preview_cards
-                                else {
-                                    "component": "div",
-                                    "props": {"class": "text-body-2 text-medium-emphasis"},
-                                    "text": "本次试跑没有筛出可推荐的新片。",
-                                }
-                            ],
-                        },
+                        {"component": "span", "text": f"最近一次试跑预览（{preview.get('time')}）"},
+                        {"component": "span", "text": f"共 {len(preview_cards)} 部"},
                     ],
                 }
             )
+            pages.append(
+                {
+                    "component": "div",
+                    "props": {"class": "grid gap-3 grid-info-card mb-4"},
+                    "content": preview_cards,
+                }
+                if preview_cards
+                else {
+                    "component": "div",
+                    "props": {"class": "text-body-2 text-medium-emphasis text-center pa-4 mb-4"},
+                    "text": "本次试跑没有筛出可推荐的新片。",
+                }
+            )
 
-        history_cards = [self._build_media_card(it, is_preview=False) for it in history[:50]]
-        pages.append(
-            {
-                "component": "VCard",
-                "props": {"variant": "outlined"},
-                "content": [
-                    {"component": "VCardTitle", "text": f"淘片订阅记录（最近 {len(history_cards)} 条）"},
+        # 5. 淘片订阅记录（无嵌套外框；超过 8 条自动按 8 条/页分窗翻页）
+        recent_history = history[:48]
+        if not recent_history:
+            pages.append(
+                {
+                    "component": "div",
+                    "props": {"class": "text-center pa-6 text-body-2 text-medium-emphasis"},
+                    "text": "暂无淘片订阅记录",
+                }
+            )
+        elif len(recent_history) <= 8:
+            history_cards = [self._build_media_card(it, is_preview=False) for it in recent_history]
+            pages.append(
+                {
+                    "component": "div",
+                    "props": {"class": "d-flex justify-space-between align-center mb-2 text-caption text-medium-emphasis"},
+                    "content": [
+                        {"component": "span", "text": "淘片订阅记录"},
+                        {"component": "span", "text": f"共 {len(history_cards)} 条"},
+                    ],
+                }
+            )
+            pages.append(
+                {
+                    "component": "div",
+                    "props": {"class": "grid gap-3 grid-info-card"},
+                    "content": history_cards,
+                }
+            )
+        else:
+            page_size = 8
+            chunks = [recent_history[i : i + page_size] for i in range(0, len(recent_history), page_size)]
+            window_items = []
+            for p_idx, chunk in enumerate(chunks, start=1):
+                window_items.append(
                     {
-                        "component": "VCardText",
+                        "component": "VWindowItem",
                         "content": [
                             {
                                 "component": "div",
-                                "props": {"class": "grid gap-3 grid-info-card"},
-                                "content": history_cards,
-                            }
-                            if history_cards
-                            else {
+                                "props": {
+                                    "class": "d-flex justify-space-between align-center mb-2 text-caption text-medium-emphasis"
+                                },
+                                "content": [
+                                    {"component": "span", "text": f"淘片订阅记录 · 第 {p_idx} / {len(chunks)} 页"},
+                                    {"component": "span", "text": f"本页 {len(chunk)} 条"},
+                                ],
+                            },
+                            {
                                 "component": "div",
-                                "props": {"class": "text-body-2 text-medium-emphasis"},
-                                "text": "暂无淘片订阅记录。",
-                            }
+                                "props": {"class": "grid gap-3 grid-info-card"},
+                                "content": [self._build_media_card(it, is_preview=False) for it in chunk],
+                            },
                         ],
-                    },
-                ],
-            }
-        )
+                    }
+                )
+            pages.append(
+                {
+                    "component": "VWindow",
+                    "props": {"show-arrows": "hover"},
+                    "content": window_items,
+                }
+            )
+
         return pages

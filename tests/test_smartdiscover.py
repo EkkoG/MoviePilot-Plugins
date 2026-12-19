@@ -845,27 +845,28 @@ def test_smartdiscover_e2e_dry_run_subscribe_backfill_stale_cleanup_and_clone_ui
         assert second_res["added"] == 0
         assert "达到每日上限" in (plugin.get_data("last_status") or {}).get("message", "")
 
-    # 5. 验证 get_page() 展示状态 VAlert、动态 plugin_id 与带海报封面的影视卡片网格
+    # 5. 验证 get_page() 展示顶部统计卡片、动态 plugin_id 按钮、状态 VAlert 与无嵌套白底影视卡片网格
     class SmartDiscoverClone(plugin_mod.SmartDiscover):
         pass
 
     clone = SmartDiscoverClone()
     clone._store = dict(plugin._store)
     page_nodes = clone.get_page()
-    assert page_nodes[0]["component"] == "VAlert"
-    btn_card = page_nodes[1]["content"][0]["content"]
-    assert btn_card[0]["events"]["click"]["api"] == "plugin/SmartDiscoverClone/dry_run"
-    # 预览卡片网格含 VImg 海报与 TMDB 外链
-    preview_grid = page_nodes[2]["content"][2]["content"][0]
-    assert "grid-info-card" in preview_grid["props"]["class"]
-    first_card = preview_grid["content"][0]
-    poster_img = first_card["content"][0]["content"][0]["content"][0]
+    assert page_nodes[0]["component"] == "VRow"  # 顶部 4 格统计卡片
+    toolbar_btns = page_nodes[1]["content"]
+    assert toolbar_btns[0]["events"]["click"]["api"] == "plugin/SmartDiscoverClone/dry_run"
+    assert page_nodes[2]["component"] == "VAlert"
+    # 预览与历史卡片网格（扁平无嵌套）
+    grids = [
+        n for n in page_nodes if n.get("component") == "div" and "grid-info-card" in str(n.get("props", {}).get("class", ""))
+    ]
+    assert len(grids) == 2
+    first_card = grids[0]["content"][0]
+    assert first_card["props"]["variant"] == "outlined"
+    poster_img = first_card["content"][0]["content"][0]
     assert poster_img["component"] == "VImg"
     assert poster_img["props"]["src"].startswith("https://image.tmdb.org/t/p/w500/")
-    # 历史记录同样使用卡片网格
-    history_grid = page_nodes[3]["content"][1]["content"][0]
-    assert "grid-info-card" in history_grid["props"]["class"]
-    assert len(history_grid["content"]) >= 2
+    assert len(grids[1]["content"]) >= 2
 
     # 6. 验证 api_clear_history 只清预览、绝不清空订阅记录
     before_hist_len = len(plugin.get_data("history") or [])
@@ -1353,7 +1354,7 @@ def test_v120_creators_theatrical_and_llm_brainstorm_verified_pipeline():
             {"title": "无封面测试", "year": "2024", "media_type": "tv", "tmdb_id": 123, "status": "subscribed"},
             is_preview=False,
         )
-        placeholder = card_no_poster["content"][0]["content"][0]["content"][0]
+        placeholder = card_no_poster["content"][0]["content"][0]
         assert placeholder["component"] == "div"
         assert placeholder["content"][0]["component"] == "VIcon"
     finally:
