@@ -2872,6 +2872,85 @@ class SmartDiscover(_PluginBase):
                 }
             )
 
+        toolbar_items: List[dict] = [
+            {
+                "component": "VBtn",
+                "props": {
+                    "color": "primary",
+                    "variant": "elevated",
+                    "prepend-icon": "mdi-eye-outline",
+                },
+                "text": "预览推荐（不订阅）",
+                "events": {
+                    "click": {
+                        "api": f"plugin/{plugin_id}/dry_run",
+                        "method": "post",
+                    }
+                },
+            },
+            {
+                "component": "VBtn",
+                "props": {
+                    "color": "success",
+                    "variant": "tonal",
+                    "prepend-icon": "mdi-play",
+                },
+                "text": "立即淘片订阅",
+                "events": {
+                    "click": {
+                        "api": f"plugin/{plugin_id}/run_now",
+                        "method": "post",
+                    }
+                },
+            },
+        ]
+        if history or preview.get("time"):
+            toolbar_items.append(
+                {
+                    "component": "VBtn",
+                    "props": {
+                        "color": "error",
+                        "variant": "text",
+                        "prepend-icon": "mdi-delete-outline",
+                    },
+                    "text": "清空记录",
+                    "events": {
+                        "click": {
+                            "api": f"plugin/{plugin_id}/clear_history",
+                            "method": "post",
+                        }
+                    },
+                }
+            )
+        if ignored_keys:
+            toolbar_items.append(
+                {
+                    "component": "VBtn",
+                    "props": {
+                        "color": "warning",
+                        "variant": "text",
+                        "prepend-icon": "mdi-restore",
+                    },
+                    "text": f"恢复不再推荐 ({len(ignored_keys)})",
+                    "events": {
+                        "click": {
+                            "api": f"plugin/{plugin_id}/reset_ignored",
+                            "method": "post",
+                        }
+                    },
+                }
+            )
+        status_summary = f"今日已订阅：{today_count} / {self._daily_limit}"
+        if tag_ledger:
+            status_summary += f" · 推荐曝光中 {len(tag_ledger)} 部"
+        toolbar_items.append(
+            {
+                "component": "div",
+                "props": {"class": "text-body-2 text-medium-emphasis ml-auto"},
+                "text": status_summary,
+            }
+        )
+
         pages.append(
             {
                 "component": "VCard",
@@ -2880,88 +2959,7 @@ class SmartDiscover(_PluginBase):
                     {
                         "component": "VCardText",
                         "props": {"class": "pa-4 d-flex flex-wrap align-center ga-3"},
-                        "content": [
-                            {
-                                "component": "VBtn",
-                                "props": {
-                                    "color": "primary",
-                                    "variant": "elevated",
-                                    "prepend-icon": "mdi-eye-outline",
-                                },
-                                "text": "试跑预览（不下单）",
-                                "events": {
-                                    "click": {
-                                        "api": f"plugin/{plugin_id}/dry_run",
-                                        "method": "post",
-                                    }
-                                },
-                            },
-                            {
-                                "component": "VBtn",
-                                "props": {
-                                    "color": "success",
-                                    "variant": "tonal",
-                                    "prepend-icon": "mdi-play",
-                                },
-                                "text": "立即执行一次",
-                                "events": {
-                                    "click": {
-                                        "api": f"plugin/{plugin_id}/run_now",
-                                        "method": "post",
-                                    }
-                                },
-                            },
-                            {
-                                "component": "VBtn",
-                                "props": {
-                                    "color": "error",
-                                    "variant": "text",
-                                    "prepend-icon": "mdi-delete-outline",
-                                },
-                                "text": "清空展示记录",
-                                "events": {
-                                    "click": {
-                                        "api": f"plugin/{plugin_id}/clear_history",
-                                        "method": "post",
-                                    }
-                                },
-                            },
-                            {
-                                "component": "VBtn",
-                                "props": {
-                                    "color": "info",
-                                    "variant": "text",
-                                    "prepend-icon": "mdi-tag-outline",
-                                },
-                                "text": f"同步推广标签 ({len(tag_ledger)})",
-                                "events": {
-                                    "click": {
-                                        "api": f"plugin/{plugin_id}/sync_tags",
-                                        "method": "post",
-                                    }
-                                },
-                            },
-                            {
-                                "component": "VBtn",
-                                "props": {
-                                    "color": "warning",
-                                    "variant": "text",
-                                    "prepend-icon": "mdi-restore",
-                                },
-                                "text": f"重置忽略名单 ({len(ignored_keys)})",
-                                "events": {
-                                    "click": {
-                                        "api": f"plugin/{plugin_id}/reset_ignored",
-                                        "method": "post",
-                                    }
-                                },
-                            },
-                            {
-                                "component": "div",
-                                "props": {"class": "text-body-2 text-medium-emphasis ml-auto"},
-                                "text": f"今日已新增订阅：{today_count} / {self._daily_limit}",
-                            },
-                        ],
+                        "content": toolbar_items,
                     }
                 ],
             }
