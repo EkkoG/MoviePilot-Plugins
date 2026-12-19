@@ -266,7 +266,7 @@ class SmartDiscover(_PluginBase):
         "自动发现并订阅库外高分电影、已完结单季短剧、已看剧集下一季和系列续集（支持复用主程序 AI 终选）。"
     )
     plugin_icon = "Youtube_A.png"
-    plugin_version = "1.2.5"
+    plugin_version = "1.3.0"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "smartdiscover_"
@@ -1484,12 +1484,12 @@ class SmartDiscover(_PluginBase):
         favorite_directors: Dict[str, int] = {}
         favorite_actors: Dict[int, Tuple[str, int, Set[str]]] = {}
 
-        # 1. 追更已看剧集下一季（必须真正看过 watched_users 非空，且本地已验证存在最高季）
+        # 1. 追更已看剧集下一季（必须已看过 has_watched，且本地已验证存在最高季）
         if cfg.include_next_seasons and not self._stop_event.is_set():
             tv_seeds = [
                 s
                 for s in library_snap.watched_series
-                if s.watched_users and library_snap.series_max_season.get(s.tmdb_id, 0) >= 1
+                if s.has_watched and library_snap.series_max_season.get(s.tmdb_id, 0) >= 1
             ][:15]
             for seed in tv_seeds:
                 if self._stop_event.is_set():
@@ -1538,7 +1538,7 @@ class SmartDiscover(_PluginBase):
 
         # 2. 补全已看电影系列续集 + 零额外请求顺手提取常看导演与核心主演
         if (cfg.include_sequels or cfg.include_creators or cfg.llm_enabled) and not self._stop_event.is_set():
-            actually_watched_movies = [s for s in library_snap.watched_movies if s.watched_users][:12]
+            actually_watched_movies = [s for s in library_snap.watched_movies if s.has_watched][:12]
             for seed in actually_watched_movies:
                 if self._stop_event.is_set():
                     break

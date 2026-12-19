@@ -505,6 +505,8 @@ def test_emby_provider_url_norm_all_sync_and_fail_closed():
         if "/Users/" in path:
             p = params or {}
             assert "IsResumable" not in p  # Emby 4.8 会忽略裸 IsResumable=true，必须走 Filters=IsResumable
+            assert "UserDataLastPlayedDate" in str(p.get("Fields") or "")
+            assert "UserDataPlayCount" in str(p.get("Fields") or "")
             seen_user_filters.append(p.get("Filters"))
         return {"Items": [], "TotalRecordCount": 0}
 
@@ -1365,3 +1367,123 @@ def test_v120_creators_theatrical_and_llm_brainstorm_verified_pipeline():
         assert placeholder["content"][0]["component"] == "VIcon"
     finally:
         plugin_mod.settings.TMDB_IMAGE_DOMAIN = old_domain
+
+
+# ------------------------------------------------------------------
+# 7. v1.3.0 区分 Emby 真实播放与手动标记已看（ActivityLog + Emby 4.8 Fields）
+# ------------------------------------------------------------------
+
+
+def test_v130_activity_log_parser_and_manual_marked_vs_real_watch():
+    # 1. 中英文 Emby ActivityLog 播放日志解析
+    assert prov_emby.parse_emby_activity_playback(
+        {"Type": "VideoPlaybackStopped", "Name": "ciel 在 iPad 上停止播放 武林外传 - 邢捕头勇破杀鸡案"}
+    ) == ("ciel", "武林外传 - 邢捕头勇破杀鸡案")
+    assert prov_emby.parse_emby_activity_playback(
+        {"Type": "VideoPlayback", "Name": "Alice is playing Murder on the Orient Express on Apple TV"}
+    ) == ("Alice", "Murder on the Orient Express")
+    assert prov_emby.parse_emby_activity_playback(
+        {"Type": "AuthenticationSucceeded", "Name": "ciel 已在 Emby 上被验证"}
+    ) is None
+
+    # 1b. fetch_recent_playback_titles：多连字符剧名全前缀 + ItemId 直接命中 + 短日志保留期收窄 window_start
+    client = prov_emby.EmbyInventoryClient("http://127.0.0.1:8090", "secret-key")
+    with patch.object(
+        client,
+        "_get_json",
+        return_value={
+            "TotalRecordCount": 2,
+            "Items": [
+                {
+                    "Type": "VideoPlaybackStopped",
+                    "UserId": "u1",
+                    "ItemId": "999",
+                    "Name": "Alice 在 iPad 上停止播放 星际迷航 - 发现号 - S1, Ep1",
+                    "Date": "2026-12-10T10:00:00Z",
+                },
+                {
+                    "Type": "AuthenticationSucceeded",
+                    "UserId": "u1",
+                    "Name": "Alice 已验证",
+                    "Date": "2026-11-20T00:00:00Z",
+                },
+            ],
+        },
+    ):
+        pb_map, win_start = client.fetch_recent_playback_titles(
+            [("u1", "Alice")], days=120, now_utc=datetime(2026, 12, 19, 14, 0, tzinfo=timezone.utc)
+        )
+    assert pb_map is not None
+    assert "id:999" in pb_map["u1"]
+    assert discovery.normalize_title("星际迷航 - 发现号") in pb_map["u1"]
+    # 即使日志不足 1 页，window_start 也不应早于实际最早日志时间 (2026-11-20)
+    assert win_start == datetime(2026, 11, 20, 0, 0, tzinfo=timezone.utc)
+
+    # 2. 真实播放 vs 手动标记已看 vs 窗口前老观影记录
+    now = datetime(2026, 12, 19, 14, 0, tzinfo=timezone.utc)
+    window_start = datetime(2026, 8, 20, 0, 0, tzinfo=timezone.utc)
+    library_items = [
+        {
+            "Id": "m_real",
+            "Type": "Movie",
+            "Name": "真正看完的新片",
+            "ProductionYear": 2025,
+            "ProviderIds": {"Tmdb": "1001"},
+            "Genres": ["科幻"],
+        },
+        {
+            "Id": "m_manual",
+            "Type": "Movie",
+            "Name": "爱在午夜降临前",
+            "ProductionYear": 2013,
+            "ProviderIds": {"Tmdb": "1002"},
+            "Genres": ["爱情"],
+        },
+        {
+            "Id": "m_old",
+            "Type": "Movie",
+            "Name": "去年真实看过的老片",
+            "ProductionYear": 2020,
+            "ProviderIds": {"Tmdb": "1003"},
+            "Genres": ["悬疑"],
+        },
+    ]
+    user_signals = {
+        "u1": {
+            "played": [
+                {**library_items[0], "UserData": {"Played": True, "PlayCount": 1, "LastPlayedDate": "2026-12-18T12:00:00Z"}},
+                {**library_items[1], "UserData": {"Played": True, "PlayCount": 1, "LastPlayedDate": "2026-12-19T13:30:00Z"}},
+                {**library_items[2], "UserData": {"Played": True, "PlayCount": 1, "LastPlayedDate": "2025-10-01T12:00:00Z"}},
+            ],
+            "favorite": [],
+            "resumable": [],
+        }
+    }
+    # ActivityLog 窗口内只有「真正看完的新片」，没有「爱在午夜降临前」
+    real_pb = {"u1": {discovery.normalize_title("真正看完的新片")}}
+    snap = discovery.build_library_snapshot(
+        library_items,
+        user_signals,
+        now_utc=now,
+        real_playback_by_user=real_pb,
+        playback_window_start_utc=window_start,
+    )
+
+    # 三部片全部进入去重库存，绝不重复推荐
+    assert snap.movie_tmdb_ids == {1001, 1002, 1003}
+    by_id = {s.tmdb_id: s for s in snap.watched_movies}
+    # 1001 真实观看：进 watched_users、拿到 14 天近因时间戳、科幻权重 +1.0
+    assert by_id[1001].watched_users == {"u1"}
+    assert by_id[1001].manual_watched_users == set()
+    assert by_id[1001].last_activity_utc is not None
+    assert snap.genre_positive_weights["科幻"] == pytest.approx(1.0)
+    # 1002 手动标记：进 manual_watched_users、不写入近因时间戳、爱情权重降为 +0.45，且排名低于真实观看
+    assert by_id[1002].watched_users == set()
+    assert by_id[1002].manual_watched_users == {"u1"}
+    assert by_id[1002].has_watched is True
+    assert by_id[1002].last_activity_utc is None
+    assert snap.genre_positive_weights["爱情"] == pytest.approx(0.45)
+    assert by_id[1001].resonance_score_at(now) > by_id[1002].resonance_score_at(now)
+    # 1003 早于 ActivityLog 窗口：不被误判为手动标记
+    assert by_id[1003].watched_users == {"u1"}
+    assert by_id[1003].manual_watched_users == set()

@@ -2,11 +2,44 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Tuple
+from datetime import datetime, timedelta, timezone
+import re
+from typing import Any, Dict, List, Optional, Set, Tuple
 import requests
 
-from ..discovery import MediaLibrarySnapshot, build_library_snapshot, sanitize_secret_text
+from ..discovery import (
+    MediaLibrarySnapshot,
+    build_library_snapshot,
+    normalize_title,
+    parse_iso_datetime,
+    sanitize_secret_text,
+)
 from .base import MediaLibraryProvider, ProviderScanError, ProviderScanOptions
+
+# 解析 Emby ActivityLog 中的真实视频播放事件（兼容中文与英文服务端语言；英文贪婪匹配防截断片名里的 " on "）
+_EMBY_PB_CN_RE = re.compile(r"^(?P<user>.+?)\s+在\s+.+?\s+上(?:开始播放|停止播放|正在播放|已完成播放|已停止播放)\s+(?P<title>.+)$")
+_EMBY_PB_EN_RE = re.compile(
+    r"^(?P<user>.+?)\s+(?:is playing|has finished playing|has stopped playing)\s+(?P<title>.+)\s+on\s+.+$",
+    re.IGNORECASE,
+)
+
+
+def parse_emby_activity_playback(entry: Dict[str, Any]) -> Optional[Tuple[str, str]]:
+    """从 Emby ActivityLog 的 VideoPlayback/VideoPlaybackStopped 条目提取 (username, raw_title)。"""
+    etype = str(entry.get("Type") or "")
+    if etype not in ("VideoPlayback", "VideoPlaybackStopped"):
+        return None
+    name = str(entry.get("Name") or "").strip()
+    if not name:
+        return None
+    m = _EMBY_PB_CN_RE.match(name) or _EMBY_PB_EN_RE.match(name)
+    if not m:
+        return None
+    user = m.group("user").strip()
+    title = m.group("title").strip()
+    if not user or not title:
+        return None
+    return user, title
 
 
 def normalize_emby_base_url(host: str) -> str:
@@ -221,6 +254,108 @@ class EmbyInventoryClient:
             users.append((uid, uname))
         return users
 
+    def fetch_recent_playback_titles(
+        self,
+        users: List[Tuple[str, str]],
+        *,
+        days: int = 120,
+        now_utc: Optional[datetime] = None,
+    ) -> Tuple[Optional[Dict[str, Set[str]]], Optional[datetime]]:
+        """
+        读取近 N 天 Emby ActivityLog 中的真实播放记录，用于区分「真正播放过」与「仅手动点击标记已看」。
+        - 失败或服务端无播放日志时返回 (None, None)，平滑回退到普通 UserData，不影响 Fail-Closed 主流程。
+        - 若触发分页上限，将有效窗口起点收窄到实际拉到的最早时间，避免误伤更早期的真实观看记录。
+        """
+        ref_now = now_utc or datetime.now(timezone.utc)
+        if ref_now.tzinfo is None:
+            ref_now = ref_now.replace(tzinfo=timezone.utc)
+        else:
+            ref_now = ref_now.astimezone(timezone.utc)
+        min_date = ref_now - timedelta(days=max(1, days))
+        min_date_str = min_date.strftime("%Y-%m-%dT%H:%M:%SZ")
+        uid_by_norm_id = {uid.replace("-", "").strip().casefold(): uid for uid, _uname in users if uid}
+        name_to_uid = {uname.strip().casefold(): uid for uid, uname in users if uname and uid}
+        if not name_to_uid and not uid_by_norm_id:
+            return None, None
+
+        playback_by_uid: Dict[str, Set[str]] = {}
+        found_any_playback = False
+        oldest_seen: Optional[datetime] = None
+        page_size = 500
+        max_pages = 20
+
+        try:
+            for page in range(max_pages):
+                data = self._get_json(
+                    "/emby/System/ActivityLog/Entries",
+                    {
+                        "MinDate": min_date_str,
+                        "HasUserId": "true",
+                        "StartIndex": page * page_size,
+                        "Limit": page_size,
+                    },
+                )
+                if not isinstance(data, dict):
+                    break
+                batch = data.get("Items")
+                if not isinstance(batch, list):
+                    break
+                for entry in batch:
+                    if not isinstance(entry, dict):
+                        continue
+                    dt = parse_iso_datetime(entry.get("Date"))
+                    if dt is not None and (oldest_seen is None or dt < oldest_seen):
+                        oldest_seen = dt
+
+                    etype = str(entry.get("Type") or "")
+                    if etype not in ("VideoPlayback", "VideoPlaybackStopped"):
+                        continue
+
+                    parsed = parse_emby_activity_playback(entry)
+                    # 优先用结构化 UserId 定位用户，无则回退日志文本用户名
+                    raw_uid = str(entry.get("UserId") or "").strip().replace("-", "").casefold()
+                    uid = uid_by_norm_id.get(raw_uid) if raw_uid else None
+                    if not uid and parsed is not None:
+                        uid = name_to_uid.get(parsed[0].casefold())
+                    if not uid:
+                        continue
+
+                    bucket = playback_by_uid.setdefault(uid, set())
+                    raw_item_id = str(entry.get("ItemId") or "").strip()
+                    if raw_item_id:
+                        bucket.add(f"id:{raw_item_id}")
+                        found_any_playback = True
+
+                    if parsed is not None:
+                        found_any_playback = True
+                        raw_title = parsed[1]
+                        norm_full = normalize_title(raw_title)
+                        if norm_full:
+                            bucket.add(norm_full)
+                        # 记录全部 " - " 前缀，兼容含连字符的多段剧名（如「星际迷航 - 发现号 - 第1集」）
+                        search_from = 0
+                        while search_from < len(raw_title):
+                            dash_idx = raw_title.find(" - ", search_from)
+                            if dash_idx <= 0:
+                                break
+                            prefix_norm = normalize_title(raw_title[:dash_idx])
+                            if prefix_norm:
+                                bucket.add(prefix_norm)
+                            search_from = dash_idx + 3
+
+                total_raw = data.get("TotalRecordCount")
+                fetched_so_far = page * page_size + len(batch)
+                if len(batch) < page_size or (isinstance(total_raw, int) and fetched_so_far >= total_raw):
+                    break
+        except Exception:  # noqa: BLE001
+            return None, None
+
+        if not found_any_playback:
+            return None, None
+        # 无论是否翻完分页，窗口起点均不早于实际日志最早时间（防新服/清过日志时误伤更早期的真实观看）
+        window_start = max(min_date, oldest_seen) if oldest_seen is not None else min_date
+        return playback_by_uid, window_start
+
     def scan_snapshot(
         self,
         *,
@@ -287,10 +422,11 @@ class EmbyInventoryClient:
         users = self.list_active_users(excluded_users=options.excluded_users)
         user_signals: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
         for uid, _uname in users:
+            # Emby 4.8+ 必须显式请求 UserDataLastPlayedDate,UserDataPlayCount，否则 LastPlayedDate 会被省略且 PlayCount 恒为 0
             common_params = {
                 "Recursive": "true",
                 "IncludeItemTypes": "Movie,Series",
-                "Fields": "ProviderIds,Genres,ProductionYear,OriginalTitle,ParentId,UserData",
+                "Fields": "ProviderIds,Genres,ProductionYear,OriginalTitle,ParentId,UserData,UserDataLastPlayedDate,UserDataPlayCount",
             }
             played = self._get_paginated_items(
                 f"/emby/Users/{uid}/Items",
@@ -306,7 +442,7 @@ class EmbyInventoryClient:
                 {
                     "Recursive": "true",
                     "IncludeItemTypes": "Movie,Episode",
-                    "Fields": "ProviderIds,Genres,ProductionYear,ParentId,SeriesId,UserData",
+                    "Fields": "ProviderIds,Genres,ProductionYear,ParentId,SeriesId,UserData,UserDataLastPlayedDate,UserDataPlayCount",
                     "Filters": "IsResumable",
                 },
             )
@@ -316,6 +452,8 @@ class EmbyInventoryClient:
                 "resumable": resumable,
             }
 
+        real_playback_by_user, playback_window_start = self.fetch_recent_playback_titles(users, days=120)
+
         return build_library_snapshot(
             all_items,
             user_signals,
@@ -324,6 +462,8 @@ class EmbyInventoryClient:
             seed_excluded_library_ids=seed_excluded_lib_ids,
             skip_adult_providers=options.skip_adult_providers,
             restrict_signals_to_library=bool(seed_excluded_lib_ids),
+            real_playback_by_user=real_playback_by_user,
+            playback_window_start_utc=playback_window_start,
         )
 
 

@@ -169,6 +169,7 @@ class MediaSeed:
     year: str
     genres: tuple[str, ...] = ()
     watched_users: set[str] = field(default_factory=set)
+    manual_watched_users: set[str] = field(default_factory=set)
     favorited_users: set[str] = field(default_factory=set)
     wanted_users: set[str] = field(default_factory=set)
     abandoned_users: set[str] = field(default_factory=set)
@@ -204,6 +205,7 @@ class MediaSeed:
             len(self.favorited_users) * 2.0
             + len(self.wanted_users) * 1.4
             + math.log1p(len(self.watched_users)) * 1.6
+            + math.log1p(len(self.manual_watched_users)) * 0.55
             + self.recency_boost(now_utc)
             - len(self.abandoned_users) * 0.8
         )
@@ -213,8 +215,12 @@ class MediaSeed:
         return self.resonance_score_at(None)
 
     @property
+    def has_watched(self) -> bool:
+        return bool(self.watched_users or self.manual_watched_users)
+
+    @property
     def positive_users(self) -> set[str]:
-        return self.watched_users | self.favorited_users | self.wanted_users
+        return self.watched_users | self.manual_watched_users | self.favorited_users | self.wanted_users
 
     @property
     def positive_user_count(self) -> int:
@@ -406,6 +412,8 @@ def build_library_snapshot(
     skip_adult_providers: bool = True,
     restrict_signals_to_library: bool = False,
     now_utc: Optional[datetime] = None,
+    real_playback_by_user: Optional[Mapping[str, set[str]]] = None,
+    playback_window_start_utc: Optional[datetime] = None,
 ) -> MediaLibrarySnapshot:
     """
     从标准化媒体库条目与多用户观影行为构建库存与画像快照。
@@ -573,23 +581,60 @@ def build_library_snapshot(
         if cur is None or dt > cur:
             seed.last_activity_utc = dt
 
+    window_start = playback_window_start_utc
+    if window_start is not None and window_start.tzinfo is None:
+        window_start = window_start.replace(tzinfo=timezone.utc)
+
+    def _is_manual_marked_play(uid: str, raw_item: Mapping[str, Any], last_played: Optional[datetime]) -> bool:
+        """
+        结合 Emby ActivityLog 判定是否为「仅手动点击标记已看、无真实播放记录」：
+        仅对 LastPlayedDate 落入 ActivityLog 覆盖窗口内的条目做判定，避免误伤窗口前的老观影记录。
+        """
+        if real_playback_by_user is None or window_start is None or last_played is None:
+            return False
+        lp = last_played if last_played.tzinfo is not None else last_played.replace(tzinfo=timezone.utc)
+        if lp < window_start:
+            return False
+        played_keys = real_playback_by_user.get(uid)
+        if not played_keys:
+            return True
+        item_id_str = str(raw_item.get("Id") or "").strip()
+        if item_id_str and f"id:{item_id_str}" in played_keys:
+            return False
+        name_norm = normalize_title(str(raw_item.get("Name") or ""))
+        orig_norm = normalize_title(str(raw_item.get("OriginalTitle") or ""))
+        if name_norm and name_norm in played_keys:
+            return False
+        if orig_norm and orig_norm in played_keys:
+            return False
+        return True
+
     for user_id, buckets in user_signals.items():
         uid = str(user_id)
         for raw_item in buckets.get("played") or ():
             seed = _get_or_create_seed(raw_item)
             if seed is not None:
-                seed.watched_users.add(uid)
                 ud = raw_item.get("UserData") or {}
-                _touch_activity(seed, parse_iso_datetime(ud.get("LastPlayedDate")))
-                for g in seed.genres:
-                    snap.genre_positive_weights[g] = snap.genre_positive_weights.get(g, 0.0) + 1.0
+                last_played = parse_iso_datetime(ud.get("LastPlayedDate"))
+                if _is_manual_marked_play(uid, raw_item, last_played):
+                    # 手动标记已看：保留去重与低权重历史口味，但不写入真实观影近因时间戳（防整理片库批量标老片带偏近期推荐）
+                    seed.manual_watched_users.add(uid)
+                    for g in seed.genres:
+                        snap.genre_positive_weights[g] = snap.genre_positive_weights.get(g, 0.0) + 0.45
+                else:
+                    seed.watched_users.add(uid)
+                    _touch_activity(seed, last_played)
+                    for g in seed.genres:
+                        snap.genre_positive_weights[g] = snap.genre_positive_weights.get(g, 0.0) + 1.0
 
         for raw_item in buckets.get("favorite") or ():
             seed = _get_or_create_seed(raw_item)
             if seed is not None:
                 seed.favorited_users.add(uid)
                 ud = raw_item.get("UserData") or {}
-                _touch_activity(seed, parse_iso_datetime(ud.get("LastPlayedDate")))
+                last_played = parse_iso_datetime(ud.get("LastPlayedDate"))
+                if not _is_manual_marked_play(uid, raw_item, last_played):
+                    _touch_activity(seed, last_played)
                 for g in seed.genres:
                     snap.genre_positive_weights[g] = snap.genre_positive_weights.get(g, 0.0) + 1.8
 
