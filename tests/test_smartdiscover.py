@@ -1702,3 +1702,542 @@ def test_v140_wide_funnel_channel_quota_trap_filter_and_two_round_refill():
     plugin.save_data("last_preview", {"time": "2026-12-19 19:00:00", "taste_clusters": "硬科幻", "items": []})
     page = plugin.get_page()
     assert not any("硬 / 科 / 幻" in str(node) for node in page)
+
+
+def test_v150_curator_tools_budgets_gates_and_loop():
+    import asyncio
+    import json
+
+    plugin_mod, disc_mod, _stubs = _load_smartdiscover_plugin_module()
+
+    snap = disc_mod.MediaLibrarySnapshot(
+        server_type="emby",
+        server_name="EmbyMain",
+        movie_tmdb_ids={1001},
+        watched_movies=[
+            disc_mod.MediaSeed(
+                media_type="movie",
+                tmdb_id=1001,
+                title="降临",
+                year="2016",
+                genres=("科幻", "剧情"),
+                watched_users={"u1", "u2"},
+                favorited_users={"u1"},
+            )
+        ],
+        abandoned_seeds=[
+            disc_mod.MediaSeed(
+                media_type="tv",
+                tmdb_id=2001,
+                title="拖沓长剧",
+                year="2023",
+                genres=("剧情",),
+                abandoned_users={"u1"},
+            )
+        ],
+        total_movies=10,
+        total_series=5,
+        user_count=3,
+    )
+    mp_index = disc_mod.MpDedupIndex()
+    cfg = disc_mod.DiscoveryConfig(
+        llm_enabled=True,
+        llm_tools_enabled=True,
+        llm_pt_check_enabled=True,
+        llm_web_search_enabled=True,
+        min_rating=7.5,
+        min_votes=150,
+        max_short_episodes=12,
+        excluded_genres=("纪录",),
+    )
+    shortlist = [
+        disc_mod.DiscoveryCandidate(
+            media_type="movie",
+            tmdb_id=3001,
+            title="时空恋旅人",
+            year="2013",
+            channel="seed_movie",
+            vote_average=8.0,
+            vote_count=6000,
+            release_date="2013-09-04",
+            genres=("剧情", "爱情"),
+        )
+    ]
+
+    pt_calls: list[int] = []
+    web_calls: list[str] = []
+
+    def _search_media(query: str, mtype: str, year: str):
+        if "降临" in query:
+            return [{"tmdb_id": 1001, "title": "降临", "year": "2016", "release_date": "2016-11-11", "vote_average": 7.6, "vote_count": 15000, "genres": ["科幻"]}]
+        if "连载" in query:
+            return [{"tmdb_id": 4002, "title": "连载长剧", "year": "2024", "release_date": "2024-01-01", "vote_average": 8.4, "vote_count": 500, "genres": ["悬疑"]}]
+        if "纪录" in query:
+            return [{"tmdb_id": 4003, "title": "自然纪录片", "year": "2023", "release_date": "2023-01-01", "vote_average": 8.8, "vote_count": 600, "genres": ["纪录"]}]
+        return [
+            {"tmdb_id": 4001, "title": "银翼杀手2049", "year": "2017", "release_date": "2017-10-06", "vote_average": 7.6, "vote_count": 13000, "genres": ["科幻", "悬疑"], "overview": "未来世界复制人侦探揭开尘封秘密"}
+        ]
+
+    def _get_detail(tid: int, mtype: str):
+        return {
+            "id": tid,
+            "title": "时空恋旅人",
+            "release_date": "2013-09-04",
+            "vote_average": 8.0,
+            "vote_count": 6000,
+            "runtime": 123,
+            "genres": [{"name": "剧情"}, {"name": "爱情"}],
+            "credits": {
+                "crew": [{"job": "Director", "name": "Richard Curtis"}],
+                "cast": [{"name": "Domhnall Gleeson"}, {"name": "Rachel McAdams"}],
+            },
+            "overview": "男孩发现家族男性拥有穿越回过去的能力。",
+        }
+
+    def _search_person(name: str):
+        return (
+            {"id": 99, "name": "Denis Villeneuve", "known_for_department": "Directing"},
+            [
+                {"tmdb_id": 1001, "media_type": "movie", "title": "降临", "year": "2016", "release_date": "2016-11-11", "vote_average": 7.6, "vote_count": 15000},
+                {"tmdb_id": 4004, "media_type": "movie", "title": "焦土之城", "year": "2010", "release_date": "2010-09-17", "vote_average": 8.1, "vote_count": 2600},
+            ],
+        )
+
+    def _check_pt(tid: int, mtype: str, title: str, year: str, season: int):
+        pt_calls.append(tid)
+        return {
+            "total_torrents": 5,
+            "seeded_torrents": 4 if tid != 9999 else 0,
+            "healthy_torrents": 3 if tid != 9999 else 0,
+            "max_seeders": 42 if tid != 9999 else 0,
+            "resolutions": ["4K", "1080p"],
+            "has_chinese_sub_hint": True,
+            "has_free": True,
+            "sites": ["SiteA"],
+        }
+
+    def _web_search(query: str, max_results: int):
+        web_calls.append(query)
+        return [{"title": f"{query} 豆瓣口碑", "snippet": "整体口碑极佳，节奏紧凑无烂尾"}]
+
+    def _verify_tv(tid: int):
+        return (False, 32, "Returning Series")
+
+    runtime = plugin_mod.CuratorToolRuntime(
+        library_snap=snap,
+        mp_index=mp_index,
+        cfg=cfg,
+        today=date(2026, 12, 19),
+        shortlist=shortlist,
+        recent_subscribed=["近期已淘片"],
+        rejected_titles=["被删雷片"],
+        search_media_fn=_search_media,
+        get_media_detail_fn=_get_detail,
+        search_person_fn=_search_person,
+        check_pt_fn=_check_pt,
+        web_search_fn=_web_search,
+        verify_tv_short_series_fn=_verify_tv,
+        max_pt_checks=2,
+        max_web_searches=1,
+    )
+
+    # 1. search_media_and_check_library：已入库/排除类型/非完结长剧全部拦截；未入库高分片自动登记
+    res_dup = json.loads(runtime.search_media_and_check_library("降临", "movie"))
+    assert res_dup["items"][0]["in_library_or_mp"] is True and res_dup["items"][0]["eligible"] is False
+
+    res_tv = json.loads(runtime.search_media_and_check_library("连载长剧", "tv"))
+    assert res_tv["items"][0]["eligible"] is False
+
+    res_doc = json.loads(runtime.search_media_and_check_library("自然纪录片", "movie"))
+    assert res_doc["items"][0]["eligible"] is False
+
+    res_ok = json.loads(runtime.search_media_and_check_library("银翼杀手2049", "movie", "2017"))
+    assert res_ok["items"][0]["eligible"] is True
+    assert "movie:4001" in runtime.discovered_candidates
+
+    # 2. get_media_detail：返回完整导演/演员/简介
+    detail_out = json.loads(runtime.get_media_detail(3001, "movie"))
+    assert detail_out["directors"] == ["Richard Curtis"]
+    assert "Domhnall Gleeson" in detail_out["top_cast"]
+
+    # 3. get_person_works：区分已入库与未入库并登记库外高分代表作
+    person_out = json.loads(runtime.get_person_works("Denis Villeneuve", "movie"))
+    by_title = {it["title"]: it for it in person_out["items"]}
+    assert by_title["降临"]["in_library_or_mp"] is True
+    assert by_title["焦土之城"]["eligible"] is True
+    assert "movie:4004" in runtime.discovered_candidates
+
+    # 4. check_pt_availability：缓存命中不耗额度，超额后硬拒
+    pt1 = json.loads(runtime.check_pt_availability(3001, "movie"))
+    pt1_cached = json.loads(runtime.check_pt_availability(3001, "movie"))
+    pt2 = json.loads(runtime.check_pt_availability(4001, "movie"))
+    pt3 = json.loads(runtime.check_pt_availability(4004, "movie"))
+    assert pt1["downloadable"] is True and pt1_cached["max_seeders"] == 42
+    assert len(pt_calls) == 2
+    assert pt2["downloadable"] is True
+    assert pt3["status"] == "budget_exhausted"
+
+    # 5. query_library_taste：纯内存查观影/弃剧/被删/近期已淘
+    taste_sci = json.loads(runtime.query_library_taste(query="科幻", category="watched"))
+    assert taste_sci["count"] == 1 and taste_sci["items"][0]["title"] == "降临"
+    taste_rej = json.loads(runtime.query_library_taste(category="rejected"))
+    assert taste_rej["items"] == ["被删雷片"]
+    taste_ab = json.loads(runtime.query_library_taste(category="abandoned"))
+    assert taste_ab["items"][0]["title"] == "拖沓长剧"
+
+    # 6. web_search：限额与缓存验证
+    ws1 = json.loads(runtime.web_search("银翼杀手2049 口碑"))
+    ws1_cached = json.loads(runtime.web_search("银翼杀手2049 口碑"))
+    ws2 = json.loads(runtime.web_search("另一部新片 口碑"))
+    assert ws1["count"] == 1 and ws1_cached["count"] == 1 and len(web_calls) == 1
+    assert ws2["status"] == "budget_exhausted"
+
+    # 7. 多轮工具循环 + 超过 4 个并行调用仍补齐 ToolMessage + 选入工具新发现的 key
+    class _FakeResp:
+        def __init__(self, content="", tool_calls=None):
+            self.content = content
+            self.tool_calls = tool_calls or []
+
+    class _FakeToolLLM:
+        def __init__(self):
+            self.calls = 0
+            self.bound_seen = False
+            self.last_messages = []
+
+        def bind_tools(self, tools):
+            self.bound_seen = True
+            return self
+
+        async def ainvoke(self, messages):
+            self.calls += 1
+            self.last_messages = list(messages)
+            if self.calls == 1:
+                # 故意返回 5 个并行 tool_call，验证第 5 个也获得 matching ToolMessage 防止协议报错
+                return _FakeResp(
+                    tool_calls=[
+                        {"id": "c1", "name": "get_media_detail", "args": {"tmdb_id": 3001, "media_type": "movie"}},
+                        {"id": "c2", "name": "query_library_taste", "args": {"category": "watched"}},
+                        {"id": "c3", "name": "search_media_and_check_library", "args": {"query": "银翼杀手2049", "media_type": "movie"}},
+                        {"id": "c4", "name": "check_pt_availability", "args": {"tmdb_id": 3001, "media_type": "movie"}},
+                        {"id": "c5", "name": "query_library_taste", "args": {"category": "rejected"}},
+                    ]
+                )
+            return _FakeResp(
+                content='{"rejected": [], "picks": [{"key": "movie:4001", "cluster": "硬科幻", "reason": "维伦纽瓦科幻神作且站点有4K中字好种"}]}'
+            )
+
+    fake_llm = _FakeToolLLM()
+    loop_res = asyncio.run(
+        plugin_mod.run_tool_assisted_llm(fake_llm, "sys", "usr", runtime, max_rounds=4)
+    )
+    assert loop_res.tool_supported is True
+    assert loop_res.rounds_used == 2
+    assert "movie:4001" in loop_res.content
+    # 验证第 2 轮传入的 messages 里 5 个 tool_call_id 全部有对应的 tool 响应
+    tool_reply_ids = [
+        (getattr(m, "tool_call_id", None) if not isinstance(m, dict) else m.get("tool_call_id"))
+        for m in fake_llm.last_messages
+        if (getattr(m, "tool_call_id", None) is not None or (isinstance(m, dict) and m.get("role") == "tool"))
+    ]
+    assert tool_reply_ids == ["c1", "c2", "c3", "c4", "c5"]
+
+    selected, _rej = disc_mod.parse_llm_curation(loop_res.content, runtime.all_known_candidates(), daily_limit=1)
+    assert [c.tmdb_id for c in selected] == [4001]
+
+    # 8. 不支持 bind_tools 或首轮抛异常时返回 tool_supported=False，触发无缝降级
+    class _NoToolLLM:
+        async def ainvoke(self, messages):
+            return _FakeResp(content='{"picks": []}')
+
+    res_no_tool = asyncio.run(plugin_mod.run_tool_assisted_llm(_NoToolLLM(), "sys", "usr", runtime))
+    assert res_no_tool.tool_supported is False
+
+    class _RejectToolLLM:
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            raise RuntimeError("400 tools not supported")
+
+    res_rej_tool = asyncio.run(plugin_mod.run_tool_assisted_llm(_RejectToolLLM(), "sys", "usr", runtime))
+    assert res_rej_tool.tool_supported is False
+
+
+def test_v150_host_callbacks_schema_forced_final_and_hard_gates():
+    import asyncio
+    import json
+    import types
+
+    plugin_mod, disc_mod, _stubs = _load_smartdiscover_plugin_module()
+    plugin = plugin_mod.SmartDiscover()
+    plugin.init_plugin(
+        {
+            "enabled": True,
+            "llm_enabled": True,
+            "llm_tools_enabled": True,
+            "llm_pt_check_enabled": True,
+            "llm_web_search_enabled": True,
+            "min_rating": 7.5,
+            "min_votes": 150,
+            "max_short_episodes": 10,
+            "excluded_genres": "纪录",
+        }
+    )
+    cfg = plugin._snapshot_config()
+    snap = disc_mod.MediaLibrarySnapshot(
+        server_type="emby",
+        server_name="EmbyMain",
+        imdb_ids={"tt_dup_tv"},
+        total_movies=5,
+        total_series=5,
+        user_count=2,
+    )
+    mp_index = disc_mod.MpDedupIndex()
+    today = date(2026, 12, 19)
+
+    # 1. 验证 _build_curator_tool_runtime 的真实宿主回调：TV 短剧三元组校验 + last_air_date + imdb/genre 复核 + meta.type/纯数字标题
+    captured_metas = []
+
+    def _fake_search_medias(meta, media_source=None):
+        captured_metas.append(meta)
+        q = getattr(meta, "cn_name", "") or getattr(meta, "title", "") or getattr(meta, "name", "")
+        if "1917" in q:
+            return [{"id": 530915, "media_type": "movie", "title": "1917", "release_date": "2019-12-25", "vote_average": 8.0, "vote_count": 12000}]
+        if "好短剧" in q:
+            return [{"id": 8101, "media_type": "tv", "name": "好短剧", "first_air_date": "2024-01-01", "vote_average": 8.5, "vote_count": 900}]
+        if "未完结" in q:
+            return [{"id": 8102, "media_type": "tv", "name": "未完结剧", "first_air_date": "2026-12-01", "vote_average": 8.5, "vote_count": 900}]
+        if "重库剧" in q:
+            return [{"id": 8103, "media_type": "tv", "name": "重库剧", "first_air_date": "2024-01-01", "vote_average": 8.5, "vote_count": 900}]
+        if "纪录短剧" in q:
+            return [{"id": 8104, "media_type": "tv", "name": "纪录短剧", "first_air_date": "2024-01-01", "vote_average": 8.5, "vote_count": 900}]
+        return []
+
+    def _fake_tmdb_info(tmdbid, mtype):
+        if tmdbid == 8101:
+            return {
+                "id": 8101,
+                "status": "Ended",
+                "number_of_seasons": 1,
+                "number_of_episodes": 6,
+                "last_air_date": "2024-02-01",
+                "genres": [{"id": 18, "name": "剧情"}],
+                "poster_path": "/tv8101.jpg",
+                "external_ids": {"imdb_id": "tt8101"},
+            }
+        if tmdbid == 8102:
+            return {
+                "id": 8102,
+                "status": "Ended",
+                "number_of_seasons": 1,
+                "number_of_episodes": 6,
+                "last_air_date": "2026-12-30",  # 晚于 today -> 必须拦截
+                "genres": [{"id": 18, "name": "剧情"}],
+            }
+        if tmdbid == 8103:
+            return {
+                "id": 8103,
+                "status": "Ended",
+                "number_of_seasons": 1,
+                "number_of_episodes": 6,
+                "last_air_date": "2024-02-01",
+                "external_ids": {"imdb_id": "tt_dup_tv"},  # 命中库内 tv_imdb_ids -> 必须拦截
+            }
+        if tmdbid == 8104:
+            return {
+                "id": 8104,
+                "status": "Ended",
+                "number_of_seasons": 1,
+                "number_of_episodes": 6,
+                "last_air_date": "2024-02-01",
+                "genres": [{"id": 99, "name": "Documentary"}],  # resolve_tmdb_genres -> 纪录 -> 必须拦截
+            }
+        return None
+
+    media_inst = MagicMock()
+    media_inst.search_medias.side_effect = _fake_search_medias
+    plugin.chain.tmdb_info.side_effect = _fake_tmdb_info
+
+    with patch.object(plugin_mod, "MediaChain", return_value=media_inst):
+        rt = plugin._build_curator_tool_runtime(
+            library_snap=snap,
+            mp_index=mp_index,
+            cfg=cfg,
+            today=today,
+            shortlist=[],
+            recent_subscribed=[],
+            rejected_titles=[],
+            taste_profile=None,
+        )
+        out_ok = json.loads(rt.search_media_and_check_library("好短剧", "tv"))
+        assert out_ok["items"][0]["eligible"] is True
+        assert out_ok["items"][0]["episodes"] == 6
+        disc_tv = rt.discovered_candidates["tv:8101:s1"]
+        assert disc_tv.channel == "llm_pick" and disc_tv.imdb_id == "tt8101" and disc_tv.poster_url.endswith("/tv8101.jpg")
+        assert disc_tv.score > 0
+
+        out_future = json.loads(rt.search_media_and_check_library("未完结", "tv"))
+        assert out_future["items"][0]["eligible"] is False
+        assert "tv:8102:s1" not in rt.discovered_candidates
+
+        out_dup = json.loads(rt.search_media_and_check_library("重库剧", "tv"))
+        assert out_dup["items"][0]["eligible"] is False and out_dup["items"][0]["in_library_or_mp"] is True
+
+        out_doc = json.loads(rt.search_media_and_check_library("纪录短剧", "tv"))
+        assert out_doc["items"][0]["eligible"] is False
+
+        out_num = json.loads(rt.search_media_and_check_library("1917", "movie", "2019"))
+        assert out_num["items"][0]["eligible"] is True
+        assert captured_metas[0].type == plugin_mod.MediaType.TV
+        assert captured_metas[-1].type == plugin_mod.MediaType.MOVIE
+
+    # 2. 验证 _web_search_cb 直接调用同步 DDGS（不实例化 MoviePilotTool，不触发 asyncio.run）
+    fake_ddgs_mod = types.ModuleType("ddgs")
+    seen_ddgs_kwargs = {}
+
+    class _FakeDDGS:
+        def __init__(self, **kwargs):
+            seen_ddgs_kwargs.update(kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def text(self, query, max_results=4, backend="auto"):
+            return [{"title": f"口碑-{query}", "body": "豆瓣8.6无烂尾"}]
+
+    fake_ddgs_mod.DDGS = _FakeDDGS
+    with patch.dict(sys.modules, {"ddgs": fake_ddgs_mod}):
+        ws = json.loads(rt.web_search("测试新片 豆瓣"))
+        assert ws["count"] == 1 and "豆瓣8.6" in ws["items"][0]["snippet"]
+        assert seen_ddgs_kwargs.get("timeout") == 12
+
+    # 3. 验证 _build_langchain_tools 保留 enum 且不含 anyOf/null（若本地装有 langchain_core/pydantic 则直接校验 schema）
+    tools_list = plugin_mod.run_tool_assisted_llm.__globals__["_build_langchain_tools"](rt)
+    assert len(tools_list) == 6
+    for t in tools_list:
+        schema = t.args_schema.model_json_schema() if hasattr(t, "args_schema") and hasattr(t.args_schema, "model_json_schema") else t["function"]["parameters"]
+        schema_txt = json.dumps(schema, ensure_ascii=False)
+        assert "anyOf" not in schema_txt
+        if (getattr(t, "name", None) or t.get("function", {}).get("name")) == "query_library_taste":
+            cat_prop = schema["properties"]["category"]
+            assert "enum" in cat_prop and "abandoned" in cat_prop["enum"]
+
+    # 4. 验证 is_final_forced 保持使用 bound_llm（绝不切回无 tools 的裸 llm，兼容 Anthropic/Bedrock）
+    class _BoundOnlyFinalLLM:
+        def __init__(self):
+            self.unbound_called = False
+            self.bound_calls = 0
+
+        def bind_tools(self, tools):
+            parent = self
+
+            class _Bound:
+                async def ainvoke(self, messages):
+                    parent.bound_calls += 1
+                    if parent.bound_calls == 1:
+                        return types.SimpleNamespace(
+                            content="",
+                            tool_calls=[{"id": "t1", "name": "query_library_taste", "args": {"category": "watched"}}],
+                        )
+                    return types.SimpleNamespace(content='{"rejected": [], "picks": []}', tool_calls=[])
+
+            return _Bound()
+
+        async def ainvoke(self, messages):
+            self.unbound_called = True
+            raise AssertionError("禁止在含 tool_calls 历史的终轮切回无 tools 的裸模型")
+
+    b_llm = _BoundOnlyFinalLLM()
+    res_forced = asyncio.run(plugin_mod.run_tool_assisted_llm(b_llm, "sys", "usr", rt, max_rounds=2))
+    assert res_forced.tool_supported is True
+    assert b_llm.unbound_called is False and b_llm.bound_calls == 2
+    assert res_forced.content == '{"rejected": [], "picks": []}'
+
+    # 5. 验证 _verify_movie_candidate 在 detail=None 或 TV 场景下仍拦截已被标注 adult/排除类型的条目
+    adult_tv = disc_mod.DiscoveryCandidate(
+        media_type="tv", tmdb_id=9901, title="成人剧", year="2024", season=1,
+        channel="llm_pick", vote_average=8.2, vote_count=500, release_date="2024-01-01", adult=True,
+    )
+    assert plugin._verify_movie_candidate(adult_tv, snap, mp_index, cfg, today) is False
+
+    # 6. 验证单轮 3 路并行 check_pt_availability 经 pt_sem 串行排队不连环误超时，且 cancel_event 生效不扣额度
+    import threading
+    import time
+
+    active_pt = 0
+    max_concurrent_pt = 0
+    pt_seen_ids: list[int] = []
+    pt_counter_lock = threading.Lock()
+
+    def _slow_pt(tid: int, mtype: str, title: str, year: str, season: int):
+        nonlocal active_pt, max_concurrent_pt
+        with pt_counter_lock:
+            active_pt += 1
+            if active_pt > max_concurrent_pt:
+                max_concurrent_pt = active_pt
+            pt_seen_ids.append(tid)
+        try:
+            time.sleep(0.08)
+            return {"total_torrents": 2, "seeded_torrents": 2, "healthy_torrents": 2, "max_seeders": 10}
+        finally:
+            with pt_counter_lock:
+                active_pt -= 1
+
+    pt_rt = plugin_mod.CuratorToolRuntime(
+        library_snap=snap,
+        mp_index=mp_index,
+        cfg=cfg,
+        today=today,
+        shortlist=[],
+        check_pt_fn=_slow_pt,
+        max_pt_checks=5,
+    )
+
+    class _ThreePtCallsLLM:
+        def __init__(self):
+            self.calls = 0
+            self.tool_outputs: list[str] = []
+
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            self.calls += 1
+            if self.calls == 1:
+                return types.SimpleNamespace(
+                    content="",
+                    tool_calls=[
+                        {"id": "pt1", "name": "check_pt_availability", "args": {"tmdb_id": 601, "media_type": "movie"}},
+                        {"id": "pt2", "name": "check_pt_availability", "args": {"tmdb_id": 602, "media_type": "movie"}},
+                        {"id": "pt3", "name": "check_pt_availability", "args": {"tmdb_id": 603, "media_type": "movie"}},
+                    ],
+                )
+            for m in messages:
+                c = getattr(m, "content", None) if not isinstance(m, dict) else m.get("content")
+                if isinstance(c, str) and "downloadable" in c:
+                    self.tool_outputs.append(c)
+            return types.SimpleNamespace(content='{"rejected": [], "picks": []}', tool_calls=[])
+
+    # 总计 3 * 0.08s = 0.24s > pt_tool_timeout=0.15s，但因 pt_sem 排队后才起各自计时器，3 条必须全部成功
+    pt_llm = _ThreePtCallsLLM()
+    res_pt = asyncio.run(
+        plugin_mod.run_tool_assisted_llm(pt_llm, "sys", "usr", pt_rt, max_rounds=3, pt_tool_timeout=0.15)
+    )
+    assert res_pt.tool_supported is True
+    assert max_concurrent_pt == 1
+    assert len(pt_llm.tool_outputs) == 3
+    assert pt_seen_ids == [601, 602, 603]
+
+    # 已触发 cancel_event 的 PT 请求在获锁后必须立刻返回 cancelled，绝不调 _check_pt_fn 也不耗额度
+    pre_cancelled = threading.Event()
+    pre_cancelled.set()
+    cancel_out = json.loads(pt_rt.check_pt_availability(604, "movie", cancel_event=pre_cancelled))
+    assert cancel_out["status"] == "cancelled"
+    assert 604 not in pt_seen_ids
+    assert pt_rt.get_usage_snapshot()["check_pt_availability"] == 3
+
+
+

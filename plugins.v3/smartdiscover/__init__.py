@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timezone
+import json
+import re
 import threading
 from typing import Any, Coroutine, Dict, List, Optional, Sequence, Set, Tuple, TypeVar
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -82,6 +84,11 @@ from .providers import (
     ProviderScanOptions,
     get_provider,
     list_supported_server_types,
+)
+from .tools import (
+    CuratorToolRuntime,
+    ToolLoopResult,
+    run_tool_assisted_llm,
 )
 
 _T = TypeVar("_T")
@@ -272,7 +279,7 @@ class SmartDiscover(_PluginBase):
         "自动发现并订阅库外高分电影、已完结单季短剧、已看剧集下一季和系列续集（支持复用主程序 AI 终选）。"
     )
     plugin_icon = "Youtube_A.png"
-    plugin_version = "1.4.1"
+    plugin_version = "1.5.0"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "smartdiscover_"
@@ -313,6 +320,9 @@ class SmartDiscover(_PluginBase):
         self._discovery_tag: str = "智能淘片"
         self._tag_ttl_days: int = 14
         self._llm_enabled: bool = False
+        self._llm_tools_enabled: bool = True
+        self._llm_pt_check_enabled: bool = True
+        self._llm_web_search_enabled: bool = True
 
     def init_plugin(self, config: Optional[Dict[str, Any]] = None) -> None:
         """读取并校验配置，不清除运行中停止信号，不产生隐式订阅副作用。"""
@@ -351,6 +361,9 @@ class SmartDiscover(_PluginBase):
             ).strip()
             self._tag_ttl_days = _safe_int(config.get("tag_ttl_days"), 14, 0, 90)
             self._llm_enabled = bool(config.get("llm_enabled", False))
+            self._llm_tools_enabled = bool(config.get("llm_tools_enabled", True))
+            self._llm_pt_check_enabled = bool(config.get("llm_pt_check_enabled", True))
+            self._llm_web_search_enabled = bool(config.get("llm_web_search_enabled", True))
 
     def _snapshot_config(self) -> DiscoveryConfig:
         with self._config_lock:
@@ -358,6 +371,9 @@ class SmartDiscover(_PluginBase):
                 media_server=self._media_server,
                 notify=self._notify,
                 llm_enabled=self._llm_enabled,
+                llm_tools_enabled=self._llm_tools_enabled,
+                llm_pt_check_enabled=self._llm_pt_check_enabled,
+                llm_web_search_enabled=self._llm_web_search_enabled,
                 daily_limit=self._daily_limit,
                 min_rating=self._min_rating,
                 min_votes=self._min_votes,
@@ -1626,8 +1642,10 @@ class SmartDiscover(_PluginBase):
         cfg: DiscoveryConfig,
         today: date,
     ) -> bool:
-        """对电影候选补查 TMDB 详情复核 adult、genres/excluded_genres、imdb_id 撞库与海报路径。"""
+        """复核候选条目的成人标记、排除类型、imdb_id 撞库与海报路径（电影补查 TMDB 详情，剧集复核最新字段）。"""
         if cand.media_type != "movie":
+            if cand.adult or not validate_release_and_quality(cand, cfg, today=today):
+                return False
             return not is_already_known(cand, library_snap, mp_index)
         try:
             detail = self.chain.tmdb_info(tmdbid=cand.tmdb_id, mtype=MediaType.MOVIE)
@@ -1635,6 +1653,7 @@ class SmartDiscover(_PluginBase):
             detail = None
         if isinstance(detail, dict):
             if detail.get("adult") is True:
+                cand.adult = True
                 return False
             det_genres = resolve_tmdb_genres(detail.get("genre_ids"), detail.get("genres"))
             if det_genres:
@@ -1644,8 +1663,8 @@ class SmartDiscover(_PluginBase):
                 cand.imdb_id = det_imdb
             if not cand.poster_url and detail.get("poster_path"):
                 cand.poster_url = _build_tmdb_poster_url(str(detail["poster_path"]))
-            if not validate_release_and_quality(cand, cfg, today=today):
-                return False
+        if cand.adult or not validate_release_and_quality(cand, cfg, today=today):
+            return False
         return not is_already_known(cand, library_snap, mp_index)
 
     def _collect_candidates(
@@ -2101,6 +2120,261 @@ class SmartDiscover(_PluginBase):
         finally:
             await LLMHelper.close_llm(llm)
 
+    @staticmethod
+    async def _invoke_host_llm_with_tools(
+        sys_prompt: str,
+        user_prompt: str,
+        runtime: CuratorToolRuntime,
+        *,
+        stop_event: Optional[threading.Event] = None,
+        total_timeout: float = 180.0,
+    ) -> ToolLoopResult:
+        from app.agent.llm.helper import LLMHelper
+
+        llm = await LLMHelper.get_llm(streaming=False, thinking_level="auto")
+        try:
+            return await run_tool_assisted_llm(
+                llm,
+                sys_prompt,
+                user_prompt,
+                runtime,
+                extract_text_fn=LLMHelper.extract_text_content,
+                stop_event=stop_event,
+                total_timeout=total_timeout,
+            )
+        finally:
+            await LLMHelper.close_llm(llm)
+
+    def _build_curator_tool_runtime(
+        self,
+        *,
+        library_snap: MediaLibrarySnapshot,
+        mp_index: MpDedupIndex,
+        cfg: DiscoveryConfig,
+        today: date,
+        shortlist: Sequence[DiscoveryCandidate],
+        recent_subscribed: Sequence[str],
+        rejected_titles: Sequence[str],
+        taste_profile: Optional[HouseholdTasteProfile],
+    ) -> CuratorToolRuntime:
+        """构造绑定 MoviePilot 宿主只读能力的工具运行时（全部回调无写入副作用）。"""
+        media_chain = MediaChain()
+        tmdb_chain = TmdbChain()
+        plugin_chain = self.chain
+        res_re = re.compile(r"(2160p|4k|1080p|720p)", re.IGNORECASE)
+        sub_markers = ("中字", "中文字幕", "简繁", "简体", "繁体", "国语", "国粤", "特效字幕", "chinese", "chs", "cht")
+
+        def _search_media_cb(query: str, mtype: str, year: str) -> List[Dict[str, Any]]:
+            mp_mtype = MediaType.MOVIE if mtype == "movie" else MediaType.TV
+            meta = MetaInfo(f"{query} {year}".strip(), force_video=True, mtype=mp_mtype)
+            if not getattr(meta, "name", None):
+                meta.cn_name = query
+            meta.type = mp_mtype
+            if year and not getattr(meta, "year", None):
+                meta.year = year
+            raw_list = media_chain.search_medias(meta=meta, media_source=MediaSource.TMDB) or []
+            records: List[Dict[str, Any]] = []
+            for m in raw_list[:8]:
+                item = _extract_media_info_fields(m)
+                if item["tmdb_id"] and item["title"] and item["media_type"] == mtype:
+                    records.append(item)
+            if not records:
+                recognized = media_chain.recognize_by_meta(
+                    meta,
+                    media_source=MediaSource.TMDB,
+                    mtype=mp_mtype,
+                    obtain_images=False,
+                )
+                if recognized is not None:
+                    item = _extract_media_info_fields(recognized)
+                    if item["tmdb_id"] and item["title"] and item["media_type"] == mtype:
+                        records.append(item)
+            return records
+
+        def _get_media_detail_cb(tmdb_id: int, mtype: str) -> Optional[Dict[str, Any]]:
+            mp_mtype = MediaType.MOVIE if mtype == "movie" else MediaType.TV
+            detail = plugin_chain.tmdb_info(tmdbid=tmdb_id, mtype=mp_mtype)
+            return detail if isinstance(detail, dict) else None
+
+        def _verify_tv_short_series_cb(tmdb_id: int) -> Dict[str, Any]:
+            detail = plugin_chain.tmdb_info(tmdbid=tmdb_id, mtype=MediaType.TV)
+            if not isinstance(detail, dict):
+                return {"ok": False, "episodes": 0, "status": ""}
+            ok, ep_cnt, imdb_id = validate_ended_short_series(detail, cfg.max_short_episodes)
+            last_air = parse_iso_date(str(detail.get("last_air_date") or ""))
+            if last_air is not None and last_air > today:
+                ok = False
+            status_str = str(detail.get("status") or "").strip()
+            genres = resolve_tmdb_genres(detail.get("genre_ids"), detail.get("genres"))
+            poster_path = str(detail.get("poster_path") or "").strip()
+            poster_url = _build_tmdb_poster_url(poster_path) if poster_path else ""
+            return {
+                "ok": ok,
+                "episodes": ep_cnt,
+                "status": status_str,
+                "imdb_id": imdb_id,
+                "genres": genres,
+                "poster_url": poster_url,
+                "adult": bool(detail.get("adult")),
+            }
+
+        def _search_person_cb(person_name: str) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+            persons = plugin_chain.search_persons(name=person_name, media_source=MediaSource.TMDB) or []
+            if not persons:
+                return None, []
+            top = persons[0]
+            pid = parse_tmdb_id(getattr(top, "id", None) if not isinstance(top, dict) else top.get("id"))
+            pname = str(getattr(top, "name", None) if not isinstance(top, dict) else top.get("name") or person_name)
+            dept = str(
+                getattr(top, "known_for_department", None)
+                if not isinstance(top, dict)
+                else top.get("known_for_department") or ""
+            )
+            person_info = {"id": pid, "name": pname, "known_for_department": dept}
+            works: List[Dict[str, Any]] = []
+            known_for = getattr(top, "known_for", None) if not isinstance(top, dict) else top.get("known_for")
+            if isinstance(known_for, list):
+                for kf in known_for:
+                    item = _extract_media_info_fields(kf)
+                    if item["tmdb_id"] and item["title"] and item["media_type"] in ("movie", "tv"):
+                        works.append(item)
+            if pid:
+                credits_list = tmdb_chain.person_credits(pid, page=1) or []
+                for media in credits_list:
+                    item = _extract_media_info_fields(media)
+                    raw_credit = item.get("raw") or {}
+                    cast_order = raw_credit.get("order")
+                    if isinstance(cast_order, int) and not isinstance(cast_order, bool) and cast_order > 8:
+                        continue
+                    char_l = str(raw_credit.get("character") or "").strip().lower()
+                    if char_l in ("self", "himself", "herself") or char_l.startswith(
+                        ("self -", "self (", "himself -", "herself -")
+                    ):
+                        continue
+                    if item["tmdb_id"] and item["title"] and item["media_type"] in ("movie", "tv"):
+                        works.append(item)
+            return person_info, works
+
+        def _check_pt_cb(tmdb_id: int, mtype: str, title: str, year: str, season: int) -> Dict[str, Any]:
+            from app.chain.search import SearchChain
+
+            mp_mtype = MediaType.MOVIE if mtype == "movie" else MediaType.TV
+            search_chain = SearchChain()
+            contexts = (
+                search_chain.search_by_id(
+                    media_source=MediaSource.TMDB,
+                    media_id=str(tmdb_id),
+                    mtype=mp_mtype,
+                    season=season if mtype == "tv" else None,
+                    cache_local=False,
+                )
+                or []
+            )
+            total = 0
+            seeded = 0
+            healthy = 0
+            max_seeders = 0
+            resolutions: List[str] = []
+            seen_res: Set[str] = set()
+            has_cn_sub = False
+            has_free = False
+            sites: List[str] = []
+            seen_sites: Set[str] = set()
+
+            for ctx in contexts:
+                tinfo = getattr(ctx, "torrent_info", None)
+                minfo = getattr(ctx, "meta_info", None)
+                if tinfo is None:
+                    continue
+                total += 1
+                seeders = int(getattr(tinfo, "seeders", 0) or 0)
+                if seeders >= 1:
+                    seeded += 1
+                if seeders >= 3:
+                    healthy += 1
+                if seeders > max_seeders:
+                    max_seeders = seeders
+                pix = str(getattr(minfo, "resource_pix", "") or "").strip() if minfo is not None else ""
+                ttitle = str(getattr(tinfo, "title", "") or "")
+                tdesc = str(getattr(tinfo, "description", "") or "")
+                tlabels = " ".join(str(x) for x in (getattr(tinfo, "labels", None) or []))
+                if not pix:
+                    m_res = res_re.search(ttitle)
+                    if m_res:
+                        pix = m_res.group(1).lower()
+                if pix:
+                    pix_norm = "4K" if pix.lower() in ("2160p", "4k") else pix.lower()
+                    if pix_norm not in seen_res:
+                        seen_res.add(pix_norm)
+                        resolutions.append(pix_norm)
+                haystack = f"{ttitle} {tdesc} {tlabels}".lower()
+                if not has_cn_sub and any(mk in haystack for mk in sub_markers):
+                    has_cn_sub = True
+                dl_factor = getattr(tinfo, "downloadvolumefactor", None)
+                if dl_factor is not None and dl_factor == 0:
+                    has_free = True
+                sname = str(getattr(tinfo, "site_name", "") or "").strip()
+                if sname and sname not in seen_sites:
+                    seen_sites.add(sname)
+                    sites.append(sname)
+
+            return {
+                "total_torrents": total,
+                "seeded_torrents": seeded,
+                "healthy_torrents": healthy,
+                "max_seeders": max_seeders,
+                "resolutions": resolutions,
+                "has_chinese_sub_hint": has_cn_sub,
+                "has_free": has_free,
+                "sites": sites,
+            }
+
+        def _web_search_cb(query: str, max_results: int) -> List[Dict[str, Any]]:
+            # 直接在工作线程调用同步 DDGS，避免实例化宿主 MoviePilotTool 或跨事件循环操作全局 asyncio.Semaphore
+            from ddgs import DDGS
+
+            proxy_setting = getattr(settings, "PROXY", None)
+            proxy_url: Optional[str] = None
+            if isinstance(proxy_setting, dict):
+                raw_p = proxy_setting.get("https") or proxy_setting.get("http")
+                proxy_url = str(raw_p).strip() if raw_p else None
+            elif isinstance(proxy_setting, str) and proxy_setting.strip():
+                proxy_url = proxy_setting.strip()
+
+            ddgs_kwargs: Dict[str, Any] = {"timeout": 12}
+            if proxy_url:
+                ddgs_kwargs["proxy"] = proxy_url
+
+            with DDGS(**ddgs_kwargs) as ddgs:
+                rows = list(ddgs.text(query, max_results=max_results, backend="auto") or [])
+            out: List[Dict[str, Any]] = []
+            for row in rows[:max_results]:
+                if not isinstance(row, dict):
+                    continue
+                title = str(row.get("title") or "").strip()
+                snippet = str(row.get("body") or row.get("snippet") or "").strip()
+                if title or snippet:
+                    out.append({"title": title, "snippet": snippet})
+            return out
+
+        return CuratorToolRuntime(
+            library_snap=library_snap,
+            mp_index=mp_index,
+            cfg=cfg,
+            today=today,
+            shortlist=shortlist,
+            recent_subscribed=recent_subscribed,
+            rejected_titles=rejected_titles,
+            taste_profile=taste_profile,
+            search_media_fn=_search_media_cb,
+            get_media_detail_fn=_get_media_detail_cb,
+            search_person_fn=_search_person_cb,
+            check_pt_fn=_check_pt_cb if cfg.llm_pt_check_enabled else None,
+            web_search_fn=_web_search_cb if cfg.llm_web_search_enabled else None,
+            verify_tv_short_series_fn=_verify_tv_short_series_cb,
+            stop_event=self._stop_event,
+        )
+
     def _curate_with_host_llm(
         self,
         shortlist: Sequence[DiscoveryCandidate],
@@ -2108,6 +2382,8 @@ class SmartDiscover(_PluginBase):
         library_snap: MediaLibrarySnapshot,
         cfg: DiscoveryConfig,
         *,
+        mp_index: Optional[MpDedupIndex] = None,
+        today: Optional[date] = None,
         favorite_directors: Sequence[str] = (),
         calendar: Optional[CalendarRhythm] = None,
         taste_profile: Optional[HouseholdTasteProfile] = None,
@@ -2116,7 +2392,7 @@ class SmartDiscover(_PluginBase):
         skip_llm: bool = False,
     ) -> Tuple[List[DiscoveryCandidate], Set[str]]:
         """
-        第三阶段 AI 宽漏斗语义排雷与终选编排（最多 65 候选）：
+        第三阶段 AI 宽漏斗语义排雷与终选编排（最多 65 候选，支持只读工具深查）：
         返回 `(ranked_picks, rejected_keys)`；未开启 AI 或本轮已熔断时秒级降级到强多样性规则终选。
         """
         if not shortlist or pick_count <= 0:
@@ -2127,31 +2403,113 @@ class SmartDiscover(_PluginBase):
         top_genres = [
             g for g, _w in sorted(library_snap.genre_positive_weights.items(), key=lambda kv: -kv[1])[:6]
         ]
-        sys_prompt, user_prompt = build_llm_prompt(
-            shortlist,
-            pick_count,
-            top_genres,
-            favorite_directors=favorite_directors,
-            calendar=calendar,
-            taste_profile=taste_profile,
-            recent_subscribed=recent_subscribed,
-            rejected_titles=rejected_titles,
-        )
-        try:
-            content = _run_coro_sync(
-                self._invoke_host_llm(sys_prompt, user_prompt, timeout=90.0),
-                timeout=95.0,
+        candidate_pool: List[DiscoveryCandidate] = list(shortlist)
+        content = ""
+        use_tools = bool(cfg.llm_tools_enabled and mp_index is not None)
+
+        if use_tools:
+            sys_prompt_tools, user_prompt_tools = build_llm_prompt(
+                shortlist,
+                pick_count,
+                top_genres,
+                favorite_directors=favorite_directors,
+                calendar=calendar,
+                taste_profile=taste_profile,
+                recent_subscribed=recent_subscribed,
+                rejected_titles=rejected_titles,
+                tools_enabled=True,
+                pt_check_enabled=cfg.llm_pt_check_enabled,
+                web_search_enabled=cfg.llm_web_search_enabled,
             )
-            if not content:
-                logger.warning("[SmartDiscover] 主程序 AI 终选返回为空，已降级为多样性规则排序")
+            runtime = self._build_curator_tool_runtime(
+                library_snap=library_snap,
+                mp_index=mp_index,
+                cfg=cfg,
+                today=today or date.today(),
+                shortlist=shortlist,
+                recent_subscribed=recent_subscribed,
+                rejected_titles=rejected_titles,
+                taste_profile=taste_profile,
+            )
+            try:
+                loop_res = _run_coro_sync(
+                    self._invoke_host_llm_with_tools(
+                        sys_prompt_tools,
+                        user_prompt_tools,
+                        runtime,
+                        stop_event=self._stop_event,
+                        total_timeout=180.0,
+                    ),
+                    timeout=190.0,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[SmartDiscover] AI 工具深查循环异常，回退单轮 AI 终选: {exc}")
+                loop_res = ToolLoopResult(tool_supported=False, error=str(exc))
+
+            if loop_res.tool_supported and loop_res.content:
+                content = loop_res.content
+                candidate_pool = runtime.all_known_candidates()
+                usage = loop_res.tool_usage
+                used_parts = []
+                label_map = (
+                    ("get_media_detail", "详情"),
+                    ("search_media_and_check_library", "查库验片"),
+                    ("get_person_works", "影人"),
+                    ("check_pt_availability", "查PT"),
+                    ("query_library_taste", "片库细账"),
+                    ("web_search", "联网"),
+                )
+                for tk, tlabel in label_map:
+                    cnt = int(usage.get(tk) or 0)
+                    if cnt > 0:
+                        used_parts.append(f"{tlabel}{cnt}次")
+                usage_summary = " / ".join(used_parts) if used_parts else "无需额外查证"
+                logger.info(
+                    f"[SmartDiscover] AI 工具深查完成（共 {loop_res.rounds_used} 轮，{usage_summary}，"
+                    f"新发现库外可用候选 {loop_res.discovered_count} 部）"
+                )
+            elif not loop_res.tool_supported:
+                logger.info(
+                    f"[SmartDiscover] 当前主程序模型/网关不支持工具调用（{loop_res.error or '降级'}），自动回退单轮 AI 终选"
+                )
+            else:
+                logger.warning(
+                    f"[SmartDiscover] AI 工具深查未产出有效内容（{loop_res.error or '空响应'}），尝试单轮 AI 终选"
+                )
+
+        if not content:
+            if self._stop_event.is_set():
                 return select_diverse_picks(shortlist, pick_count), set()
-            selected, rejected_keys = parse_llm_curation(content, shortlist, pick_count)
-            if rejected_keys:
-                logger.info(f"[SmartDiscover] AI 宽漏斗语义排雷：从 {len(shortlist)} 部候选中剔除 {len(rejected_keys)} 部陷阱条目")
-            return selected, rejected_keys
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[SmartDiscover] 调用 MoviePilot 主程序 AI 终选失败，已降级为多样性规则排序: {exc}")
+            sys_prompt, user_prompt = build_llm_prompt(
+                shortlist,
+                pick_count,
+                top_genres,
+                favorite_directors=favorite_directors,
+                calendar=calendar,
+                taste_profile=taste_profile,
+                recent_subscribed=recent_subscribed,
+                rejected_titles=rejected_titles,
+                tools_enabled=False,
+            )
+            try:
+                content = _run_coro_sync(
+                    self._invoke_host_llm(sys_prompt, user_prompt, timeout=90.0),
+                    timeout=95.0,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[SmartDiscover] 调用 MoviePilot 主程序 AI 终选失败，已降级为多样性规则排序: {exc}")
+                return select_diverse_picks(shortlist, pick_count), set()
+
+        if not content:
+            logger.warning("[SmartDiscover] 主程序 AI 终选返回为空，已降级为多样性规则排序")
             return select_diverse_picks(shortlist, pick_count), set()
+
+        selected, rejected_keys = parse_llm_curation(content, candidate_pool, pick_count)
+        if rejected_keys:
+            logger.info(
+                f"[SmartDiscover] AI 宽漏斗语义排雷：从 {len(candidate_pool)} 部候选中剔除 {len(rejected_keys)} 部陷阱条目"
+            )
+        return selected, rejected_keys
 
     # ------------------------------------------------------------------
     # 主编排执行入口
@@ -2335,6 +2693,8 @@ class SmartDiscover(_PluginBase):
                 curate_target,
                 library_snap,
                 cfg,
+                mp_index=mp_index,
+                today=today,
                 favorite_directors=top_director_names,
                 calendar=calendar,
                 taste_profile=taste_profile,
@@ -2559,6 +2919,50 @@ class SmartDiscover(_PluginBase):
                                     {
                                         "component": "VSwitch",
                                         "props": {"model": "skip_adult_providers", "label": "跳过成人刮削条目"},
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "llm_tools_enabled",
+                                            "label": "允许 AI 调用只读工具深查片库与详情",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "llm_pt_check_enabled",
+                                            "label": "终选前查站点可下资源（最多 6 部）",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "llm_web_search_enabled",
+                                            "label": "允许 AI 联网核实新片口碑",
+                                        },
                                     }
                                 ],
                             },
@@ -2905,6 +3309,9 @@ class SmartDiscover(_PluginBase):
             "enabled": False,
             "notify": True,
             "llm_enabled": False,
+            "llm_tools_enabled": True,
+            "llm_pt_check_enabled": True,
+            "llm_web_search_enabled": True,
             "skip_adult_providers": True,
             "cron": "0 2 * * *",
             "daily_limit": 2,

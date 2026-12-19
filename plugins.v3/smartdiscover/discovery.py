@@ -85,6 +85,9 @@ class DiscoveryConfig:
     media_server: str = ""
     notify: bool = True
     llm_enabled: bool = False
+    llm_tools_enabled: bool = True
+    llm_pt_check_enabled: bool = True
+    llm_web_search_enabled: bool = True
     daily_limit: int = 2
     min_rating: float = 7.5
     min_votes: int = 150
@@ -1286,7 +1289,7 @@ def validate_release_and_quality(
 
     rel_date = parse_iso_date(candidate.release_date)
     if rel_date is None:
-        if candidate.channel in ("sequel", "next_season", "theatrical_prequel", "llm_pick"):
+        if candidate.channel in ("sequel", "next_season", "theatrical_prequel", "llm_pick", "creator_gap"):
             return False
     else:
         if rel_date > ref_today:
@@ -2049,16 +2052,42 @@ def build_llm_prompt(
     taste_profile: Optional[HouseholdTasteProfile] = None,
     recent_subscribed: Sequence[str] = (),
     rejected_titles: Sequence[str] = (),
+    tools_enabled: bool = False,
+    pt_check_enabled: bool = False,
+    web_search_enabled: bool = False,
 ) -> tuple[str, str]:
-    """构造第三阶段宽漏斗语义排雷与终选编排提示词（支持 60+ 候选宽漏斗紧凑编码）。"""
+    """构造第三阶段宽漏斗语义排雷与终选编排提示词（支持 60+ 候选宽漏斗紧凑编码与只读工具深查）。"""
     rhythm = calendar or build_calendar_rhythm()
+    if tools_enabled:
+        tool_guidance_parts = [
+            "你拥有只读查询工具，可在 2-4 轮内按需并行调用后再定最终名单（无需穷举所有候选）：",
+            "a) 对宽漏斗里拿不准是否踩雷、或想写准推荐理由的 3-6 部头部候选，调用 get_media_detail 看完整简介、导演、编剧与主演；",
+            "b) 若发现某个被冷落的口味圈层或导演缺口在候选池里缺好片，可调用 search_media_and_check_library 或 get_person_works 实时查 TMDB 并验库（返回 eligible=true 的新 key 可直接选入 picks）；",
+            "c) 需要确认家庭某题材/弃剧/近期已淘细账时，可调用 query_library_taste（纯内存零延迟）；",
+        ]
+        if web_search_enabled:
+            tool_guidance_parts.append(
+                "d) 遇到 2025-2026 新片或争议剧集不确定口碑/是否烂尾时，可调用 web_search 联网核实；"
+            )
+        if pt_check_enabled:
+            tool_guidance_parts.append(
+                "e) 强烈建议在最终落笔前，对准备排在最前面的 4-6 部终选候选调用 check_pt_availability 核查 PT 站是否有有效做种资源（优先挑选 downloadable=true 且做种健康的片，避免订了半个月下不来）。"
+            )
+        tool_guidance = (
+            "\n" + "".join(tool_guidance_parts)
+            + "\n允许使用候选列表中存在的 key，以及本轮通过工具验证为 eligible=true 且未入库的新 key。"
+        )
+    else:
+        tool_guidance = "只允许使用候选列表中存在的 key；"
+
     system_prompt = (
         "你是家庭影音库的宽漏斗质检与选片主编。请从给定大候选池中完成两项任务："
         "1) 语义排雷：把明显的陷阱条目（如总集篇/回顾剪辑/演唱会、库里没看过前作却冒出的中后段续集、命中 avoid_patterns 雷区的作品）的 key 列入 rejected；"
         "2) 跨圈层终选排序：结合家庭口味圈层、近 14 天已淘片单（避免连续撞风格）、周末/工作日观影节奏，挑选最值得今天加入订阅的 pick_count 部作品并按推荐优先级排序。"
-        "严格输出 JSON 对象，不要输出代码块以外的任何文字，格式："
+        f"{tool_guidance}"
+        "最终回复请严格输出 JSON 对象，不要输出代码块以外的任何文字，格式："
         '{"rejected": ["陷阱key"], "picks": [{"key": "候选key", "cluster": "所属口味圈层", "reason": "不超过35字的中文推荐理由"}]}。'
-        "只允许使用候选列表中存在的 key；同一来源种子或同一主类型尽量不要重复，优先照顾近期被冷落的口味圈层与跨圈层宝藏；"
+        "同一来源种子或同一主类型尽量不要重复，优先照顾近期被冷落的口味圈层与跨圈层宝藏；"
         "推荐理由简洁说人话、点明适合谁以及为什么值得今天看，不要使用表情符号。"
     )
     items_payload = []
