@@ -1412,6 +1412,19 @@ def sanitize_secret_text(text: str, secrets: Iterable[Optional[str]]) -> str:
     return result
 
 
+def format_discovery_tag(base_tag: str, reason: str = "", *, max_reason_len: int = 40) -> str:
+    """将推广标签与简短淘片依据拼为单条结构化标签（例如 '智能淘片：5人常看《仙逆》关联高分'）。"""
+    prefix = (base_tag or "").strip().rstrip("：:")
+    if not prefix:
+        return ""
+    clean_reason = re.sub(r"\s+", " ", str(reason or "")).strip().lstrip("：:")
+    if not clean_reason:
+        return prefix
+    if len(clean_reason) > max_reason_len:
+        clean_reason = clean_reason[: max(1, max_reason_len - 1)].rstrip() + "…"
+    return f"{prefix}：{clean_reason}"
+
+
 def plan_tag_sync_actions(
     history: Sequence[Mapping[str, Any]],
     pending_tags: Sequence[Mapping[str, Any]],
@@ -1464,6 +1477,7 @@ def plan_tag_sync_actions(
             "media_type": mtype,
             "tmdb_id": tid,
             "title": str(p.get("title") or "").strip(),
+            "reason": str(p.get("reason") or "").strip(),
             "queued_at": str(p.get("queued_at") or "").strip(),
         }
 
@@ -1502,6 +1516,7 @@ def plan_tag_sync_actions(
                     "media_type": mtype,
                     "tmdb_id": tid,
                     "title": str(rec.get("title") or "").strip(),
+                    "reason": str(rec.get("reason") or "").strip(),
                     "queued_at": now_local_str,
                 }
 

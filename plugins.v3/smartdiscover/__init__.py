@@ -48,6 +48,7 @@ from .discovery import (
     extract_detail_imdb_id,
     find_stale_plugin_subscriptions,
     format_candidate_key,
+    format_discovery_tag,
     is_already_known,
     merge_mp_wanted_seeds,
     normalize_mp_media_type,
@@ -245,7 +246,7 @@ class SmartDiscover(_PluginBase):
         "自动发现并订阅库外高分电影、已完结单季短剧、已看剧集下一季和系列续集（支持复用主程序 AI 终选）。"
     )
     plugin_icon = "Youtube_A.png"
-    plugin_version = "1.1.0"
+    plugin_version = "1.1.1"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "smartdiscover_"
@@ -471,6 +472,7 @@ class SmartDiscover(_PluginBase):
 
         # 只匹配近期有效期内的本插件淘片记录（防止过期摘标后，日后洗版/重刮削再次误打标）
         matched = False
+        matched_reason = ""
         for rec in history:
             if str(rec.get("status") or "").strip().lower() != "subscribed":
                 continue
@@ -484,6 +486,7 @@ class SmartDiscover(_PluginBase):
                 if rec_season and transferred_season and rec_season != transferred_season:
                     continue
             matched = True
+            matched_reason = str(rec.get("reason") or "").strip()
             if not title:
                 title = str(rec.get("title") or "").strip()
             break
@@ -510,6 +513,7 @@ class SmartDiscover(_PluginBase):
                         "media_type": mtype,
                         "tmdb_id": tmdb_id,
                         "title": title,
+                        "reason": matched_reason,
                         "queued_at": now_str,
                     }
                 )
@@ -709,6 +713,7 @@ class SmartDiscover(_PluginBase):
                                 "media_type": mtype,
                                 "tmdb_id": tid,
                                 "title": str(rec.get("title") or "").strip(),
+                                "reason": str(rec.get("reason") or "").strip(),
                                 "queued_at": now_str,
                             }
                         )
@@ -743,13 +748,16 @@ class SmartDiscover(_PluginBase):
                 mtype = item["media_type"]
                 tid = item["tmdb_id"]
                 title = item.get("title") or str(tid)
+                full_tag = format_discovery_tag(cfg.discovery_tag, item.get("reason", ""))
+                if not full_tag:
+                    continue
                 try:
                     item_id = provider.tag_item(
                         server_name=server_name,
                         service_info=service_info,
                         media_type=mtype,
                         tmdb_id=tid,
-                        tag=cfg.discovery_tag,
+                        tag=full_tag,
                     )
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(f"[SmartDiscover] 为《{title}》打标签失败，下轮重试: {exc}")
@@ -765,11 +773,11 @@ class SmartDiscover(_PluginBase):
                             "media_type": mtype,
                             "tmdb_id": tid,
                             "title": title,
-                            "tag": cfg.discovery_tag,
+                            "tag": full_tag,
                             "tagged_at": now_str,
                         },
                     )
-                    logger.info(f"[SmartDiscover] 已为「{server_name}」入库影片《{title}》(ID:{item_id}) 打上标签「{cfg.discovery_tag}」")
+                    logger.info(f"[SmartDiscover] 已为「{server_name}」入库影片《{title}》(ID:{item_id}) 打上标签「{full_tag}」")
                 else:
                     # 媒体服务器尚未扫入该片，保留在 pending_tags 等待下次 15 分钟同步
                     still_pending.append(item)

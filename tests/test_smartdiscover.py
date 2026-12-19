@@ -907,16 +907,27 @@ def test_tag_sync_transfer_complete_emby_tagging_and_ttl_expiry():
     plugin = plugin_mod.SmartDiscover()
     plugin.init_plugin({"enabled": True, "discovery_tag": "智能淘片", "tag_ttl_days": 14})
     now_local_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    assert discovery.format_discovery_tag("智能淘片", "5人常看《仙逆》关联高分") == "智能淘片：5人常看《仙逆》关联高分"
+    assert discovery.format_discovery_tag("智能淘片", "") == "智能淘片"
+    assert len(discovery.format_discovery_tag("智能淘片", "一" * 60, max_reason_len=20)) <= len("智能淘片：") + 20
+
     plugin.save_data(
         "history",
         [
-            {"time": now_local_str, "media_type": "movie", "tmdb_id": 601, "title": "新到影片", "status": "subscribed"},
+            {
+                "time": now_local_str,
+                "media_type": "movie",
+                "tmdb_id": 601,
+                "title": "新到影片",
+                "reason": "喜欢《仙逆》的观众常看（8.2分）",
+                "status": "subscribed",
+            },
             {"time": "2025-01-01 02:00:00", "media_type": "movie", "tmdb_id": 602, "title": "很久前淘片", "status": "subscribed"},
         ],
     )
     plugin.save_data(
         "tag_ledger",
-        [{"server": "Emby", "item_id": "emby_exp", "media_type": "movie", "tmdb_id": 600, "title": "过期影片", "tag": "智能淘片", "tagged_at": "2026-01-01 02:00:00"}],
+        [{"server": "Emby", "item_id": "emby_exp", "media_type": "movie", "tmdb_id": 600, "title": "过期影片", "tag": "智能淘片：旧依据", "tagged_at": "2026-01-01 02:00:00"}],
     )
 
     fake_provider = MagicMock()
@@ -949,10 +960,17 @@ def test_tag_sync_transfer_complete_emby_tagging_and_ttl_expiry():
         # 重复触发（例如多集或重整理）应直接命中 tag_ledger 短路，不再重复请求 Emby
         plugin.handle_transfer_complete(ev_ok)
 
-    fake_provider.tag_item.assert_called_once()
+    fake_provider.tag_item.assert_called_once_with(
+        server_name="Emby",
+        service_info=fake_svc,
+        media_type="movie",
+        tmdb_id=601,
+        tag="智能淘片：喜欢《仙逆》的观众常看（8.2分）",
+    )
     fake_provider.untag_item.assert_called_once_with(
-        server_name="Emby", service_info=fake_svc, item_id="emby_exp", tag="智能淘片"
+        server_name="Emby", service_info=fake_svc, item_id="emby_exp", tag="智能淘片：旧依据"
     )
     ledger_after = plugin.get_data("tag_ledger") or []
     assert [e["item_id"] for e in ledger_after] == ["emby_601"]
+    assert ledger_after[0]["tag"] == "智能淘片：喜欢《仙逆》的观众常看（8.2分）"
     assert (plugin.get_data("pending_tags") or []) == []
