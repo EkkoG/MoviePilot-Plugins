@@ -867,6 +867,14 @@ def test_smartdiscover_e2e_dry_run_subscribe_backfill_stale_cleanup_and_clone_ui
     assert "grid-info-card" in history_grid["props"]["class"]
     assert len(history_grid["content"]) >= 2
 
+    # 6. 验证 api_clear_history 只清预览、绝不清空订阅记录
+    before_hist_len = len(plugin.get_data("history") or [])
+    assert before_hist_len >= 2
+    clear_res = plugin.api_clear_history()
+    assert clear_res["code"] == 0
+    assert (plugin.get_data("last_preview") or {}) == {}
+    assert len(plugin.get_data("history") or []) == before_hist_len
+
 
 def test_tag_sync_transfer_complete_emby_tagging_and_ttl_expiry():
     # 1. 测试 EmbyInventoryClient.find_item_by_tmdb + add_tag / remove_tag

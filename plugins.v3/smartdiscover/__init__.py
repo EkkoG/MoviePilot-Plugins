@@ -266,7 +266,7 @@ class SmartDiscover(_PluginBase):
         "自动发现并订阅库外高分电影、已完结单季短剧、已看剧集下一季和系列续集（支持复用主程序 AI 终选）。"
     )
     plugin_icon = "Youtube_A.png"
-    plugin_version = "1.2.1"
+    plugin_version = "1.2.2"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "smartdiscover_"
@@ -658,14 +658,13 @@ class SmartDiscover(_PluginBase):
         return self.execute_discovery(dry_run=False)
 
     def api_clear_history(self) -> Dict[str, Any]:
-        """清空预览缓存与展示台账（不清除长期忽略名单，防误删后重订）。"""
+        """仅清空试跑预览缓存，绝不清空淘片订阅记录（订阅记录用于每日额度统计、僵尸清理与追踪台账）。"""
         if not self._run_lock.acquire(blocking=False):
             return {"code": 1, "msg": "正在执行淘片任务，请稍后再操作"}
         try:
-            self.save_data("history", [])
             self.save_data("last_preview", {})
-            self._save_status(level="info", mode="clear", message="已清空历史展示记录与预览缓存（长期忽略名单已保留）")
-            return {"code": 0, "msg": "已清空历史记录与预览数据"}
+            self._save_status(level="info", mode="clear", message="已清空试跑预览（淘片订阅记录永久保留）")
+            return {"code": 0, "msg": "已清空试跑预览"}
         finally:
             self._run_lock.release()
 
@@ -2904,16 +2903,16 @@ class SmartDiscover(_PluginBase):
                 },
             },
         ]
-        if history or preview.get("time"):
+        if preview.get("time"):
             toolbar_items.append(
                 {
                     "component": "VBtn",
                     "props": {
-                        "color": "error",
+                        "color": "secondary",
                         "variant": "text",
-                        "prepend-icon": "mdi-delete-outline",
+                        "prepend-icon": "mdi-broom",
                     },
-                    "text": "清空记录",
+                    "text": "清空预览",
                     "events": {
                         "click": {
                             "api": f"plugin/{plugin_id}/clear_history",
