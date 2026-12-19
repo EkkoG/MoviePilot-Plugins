@@ -8,6 +8,7 @@
 
 | 插件 ID | 说明 |
 |---------|------|
+| [SmartDiscover v3](plugins.v3/smartdiscover/README.md) | 智能淘片：读取媒体库多人观影记录与豆瓣想看信号，结合全量历史去重自动发现并订阅库外高分好片（内置 Emby 适配器，预留其他媒体服务器扩展接口） |
 | [SubscribeQualityLock v3](plugins.v3/subscribequalitylock/README.md) | 电视剧订阅画质锁：使用 v3 规范媒体身份与事务接口写入 4K/HDR/DV 订阅规则 |
 | [SubscribeQualityLock v2](plugins.v2/subscribequalitylock/README.md) | 电视剧订阅画质锁：4K 分辨率 + HDR/DV 特效写入订阅规则 |
 | TtlDebug v3 | TTL 调试：打印 v3 内存缓存 region 的默认 TTL 与单键剩余时间 |
@@ -25,6 +26,14 @@ plugins.v2/
     README.md                  # 本插件说明
     __init__.py                # 插件入口
 plugins.v3/
+  smartdiscover/
+    README.md
+    __init__.py
+    discovery.py
+    providers/
+      __init__.py
+      base.py
+      emby.py
   subscribequalitylock/
     README.md
     __init__.py
