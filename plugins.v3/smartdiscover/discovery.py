@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
+import hashlib
 import json
 import math
 import re
@@ -241,6 +242,7 @@ class MediaLibrarySnapshot:
     series_seasons: dict[int, set[int]] = field(default_factory=dict)
     watched_movies: list[MediaSeed] = field(default_factory=list)
     watched_series: list[MediaSeed] = field(default_factory=list)
+    abandoned_seeds: list[MediaSeed] = field(default_factory=list)
     genre_positive_weights: dict[str, float] = field(default_factory=dict)
     genre_abandoned_weights: dict[str, float] = field(default_factory=dict)
     total_movies: int = 0
@@ -672,7 +674,10 @@ def _finalize_seed_lists(
 ) -> None:
     movies: list[MediaSeed] = []
     series: list[MediaSeed] = []
+    abandoned: list[MediaSeed] = []
     for seed in seeds_by_key.values():
+        if seed.abandoned_users:
+            abandoned.append(seed)
         if seed.positive_user_count <= 0 or seed.resonance_score_at(now_utc) <= 0:
             continue
         if seed.media_type == "movie":
@@ -685,8 +690,10 @@ def _finalize_seed_lists(
     series.sort(
         key=lambda s: (-s.resonance_score_at(now_utc), -len(s.favorited_users), -len(s.wanted_users), s.tmdb_id)
     )
+    abandoned.sort(key=lambda s: (-len(s.abandoned_users), s.tmdb_id))
     snap.watched_movies = movies
     snap.watched_series = series
+    snap.abandoned_seeds = abandoned
 
 
 def extract_real_mp_user(username: Optional[str], *, plugin_username: str = "智能淘片") -> Optional[str]:
@@ -731,6 +738,8 @@ def merge_mp_wanted_seeds(
         seeds_by_key[("movie", s.tmdb_id)] = s
     for s in snap.watched_series:
         seeds_by_key[("tv", s.tmdb_id)] = s
+    for s in snap.abandoned_seeds:
+        seeds_by_key.setdefault((s.media_type, s.tmdb_id), s)
 
     touched: set[tuple[str, int]] = set()
 
@@ -1450,13 +1459,177 @@ def build_default_reason(candidate: DiscoveryCandidate) -> str:
     return f"近期高分口碑新作，库里尚未收录（{rating_text}）"
 
 
+@dataclass
+class HouseholdTasteProfile:
+    """AI 提炼的家庭多圈层口味画像与避雷偏好（支持 24 小时按指纹缓存）。"""
+
+    fingerprint: str = ""
+    summary: str = ""
+    taste_clusters: list[dict[str, Any]] = field(default_factory=list)
+    avoid_patterns: list[str] = field(default_factory=list)
+    director_gaps: list[str] = field(default_factory=list)
+    created_at: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "fingerprint": self.fingerprint,
+            "summary": self.summary,
+            "taste_clusters": self.taste_clusters,
+            "avoid_patterns": self.avoid_patterns,
+            "director_gaps": self.director_gaps,
+            "created_at": self.created_at,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> Optional["HouseholdTasteProfile"]:
+        if not isinstance(raw, Mapping):
+            return None
+        clusters_raw = raw.get("taste_clusters")
+        clusters: list[dict[str, Any]] = []
+        if isinstance(clusters_raw, list):
+            for c in clusters_raw[:6]:
+                if not isinstance(c, Mapping):
+                    continue
+                name = str(c.get("name") or "").strip()[:30]
+                if not name:
+                    continue
+                clusters.append(
+                    {
+                        "name": name,
+                        "description": str(c.get("description") or "").strip()[:80],
+                        "covered_recently": bool(c.get("covered_recently")),
+                        "explore_direction": str(c.get("explore_direction") or "").strip()[:80],
+                    }
+                )
+        avoid_raw = raw.get("avoid_patterns")
+        avoid = [str(x).strip()[:60] for x in (avoid_raw if isinstance(avoid_raw, list) else []) if str(x).strip()][:8]
+        dirs_raw = raw.get("director_gaps")
+        dirs = [str(x).strip()[:50] for x in (dirs_raw if isinstance(dirs_raw, list) else []) if str(x).strip()][:8]
+        summary = str(raw.get("summary") or "").strip()[:160]
+        if not summary and not clusters and not avoid:
+            return None
+        return cls(
+            fingerprint=str(raw.get("fingerprint") or "").strip(),
+            summary=summary,
+            taste_clusters=clusters,
+            avoid_patterns=avoid,
+            director_gaps=dirs,
+            created_at=str(raw.get("created_at") or "").strip(),
+        )
+
+
+def extract_recent_and_rejected_titles(
+    history: Sequence[Mapping[str, Any]],
+    ignored_keys: Sequence[str],
+    *,
+    now_utc: Optional[datetime] = None,
+    local_tz: Any = timezone.utc,
+    recent_days: int = 14,
+    ignored_reset_at: str = "",
+) -> tuple[list[str], list[str]]:
+    """
+    从插件台账提取：
+    - `recent_titles`：近 N 天真实订阅片名（用于跨天轮换防重复风格，按 local_tz 正确解析本地时间）；
+    - `rejected_titles`：被管理员手动删除（在 ignored_keys 中且非超时无种撤订）的负反馈片名（尊重 ignored_reset_at，不把 PT 无种超时误判为讨厌该风格）。
+    """
+    ref_now = now_utc or datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+    cutoff = ref_now - timedelta(days=max(1, recent_days))
+    reset_dt = parse_iso_datetime(ignored_reset_at, default_tz=local_tz) if ignored_reset_at else None
+    ignored_set = {str(k).strip() for k in (ignored_keys or ()) if str(k).strip()}
+
+    # 预扫描 PT 无种超时自动撤订记录（生产台账中同一部片会有 expired + 早期 subscribed 两条记录），避免误归入管理员主动删订负反馈
+    expired_sub_ids: set[int] = set()
+    expired_keys: set[str] = set()
+    for rec in history or ():
+        if not isinstance(rec, Mapping):
+            continue
+        if str(rec.get("status") or "").strip().lower() != "expired":
+            continue
+        rec_dt = parse_iso_datetime(rec.get("time"), default_tz=local_tz)
+        if reset_dt is not None and rec_dt is not None and rec_dt < reset_dt:
+            continue
+        sid = parse_tmdb_id(rec.get("subscribe_id"))
+        if sid:
+            expired_sub_ids.add(sid)
+        ek = str(rec.get("key") or "").strip()
+        if ek:
+            expired_keys.add(ek)
+
+    recent_titles: list[str] = []
+    seen_recent: set[str] = set()
+    rejected_titles: list[str] = []
+    seen_rejected: set[str] = set()
+
+    for rec in history or ():
+        if not isinstance(rec, Mapping):
+            continue
+        title = str(rec.get("display_title") or rec.get("title") or "").strip()
+        if not title:
+            continue
+        year = str(rec.get("year") or "").strip()
+        label = f"{title}({year})" if year and f"({year})" not in title else title
+        key = str(rec.get("key") or "").strip()
+        status = str(rec.get("status") or "").strip().lower()
+        rec_dt = parse_iso_datetime(rec.get("time"), default_tz=local_tz)
+        sid = parse_tmdb_id(rec.get("subscribe_id"))
+        is_expired_record = (
+            status == "expired"
+            or (sid is not None and sid in expired_sub_ids)
+            or (sid is None and key in expired_keys)
+        )
+
+        # 仅将管理员手动删除（仍在 ignored_keys 中且非 PT 无种超时撤订）视作口味负反馈
+        if not is_expired_record and key and key in ignored_set:
+            if reset_dt is None or rec_dt is None or rec_dt >= reset_dt:
+                if label not in seen_rejected:
+                    seen_rejected.add(label)
+                    rejected_titles.append(label)
+            continue
+
+        if status == "subscribed" and not is_expired_record:
+            if rec_dt is not None and rec_dt >= cutoff and label not in seen_recent:
+                seen_recent.add(label)
+                recent_titles.append(label)
+
+    return recent_titles[:20], rejected_titles[:20]
+
+
+def build_library_taste_fingerprint(
+    library_snap: MediaLibrarySnapshot,
+    *,
+    favorite_directors: Sequence[str] = (),
+    recent_subscribed: Sequence[str] = (),
+    rejected_titles: Sequence[str] = (),
+    today: Optional[date] = None,
+) -> str:
+    """生成口味画像缓存指纹：库内核心观影/想看/弃剧/近期已淘/被删负反馈或日期变化时自动刷新。"""
+    ref_day = (today or date.today()).isoformat()
+    payload = {
+        "day": ref_day,
+        "movies": [s.tmdb_id for s in library_snap.watched_movies[:25]],
+        "series": [s.tmdb_id for s in library_snap.watched_series[:20]],
+        "abandoned": [s.tmdb_id for s in library_snap.abandoned_seeds[:12]],
+        "directors": list(favorite_directors[:8]),
+        "recent_sub": list(recent_subscribed[:15]),
+        "rejected": list(rejected_titles[:15]),
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
 def select_diverse_shortlist(
     candidates: Sequence[DiscoveryCandidate],
     limit: int = 15,
     *,
     max_per_seed: int = 2,
+    min_per_channel: int = 0,
 ) -> list[DiscoveryCandidate]:
-    """按 candidate_key 去重（保留更高分并合并 matched_users），严格限制单种子与单频道过度集中。"""
+    """
+    按 candidate_key 去重（保留更高分并合并 matched_users），严格限制单种子过度集中；
+    当 min_per_channel > 0 时（用于宽漏斗送 LLM），先为每个发现频道保留保底席位，防止高价值小频道被单一频道挤出漏斗。
+    """
     merged: dict[str, DiscoveryCandidate] = {}
     for cand in candidates:
         key = cand.candidate_key
@@ -1475,26 +1648,54 @@ def select_diverse_shortlist(
     )
 
     shortlist: list[DiscoveryCandidate] = []
+    used_keys: set[str] = set()
     seed_counts: dict[str, int] = {}
-    overflow: list[DiscoveryCandidate] = []
 
+    # 第一阶段（可选）：按频道保底入池，确保 8 路发现频道都能进入宽漏斗供 LLM 评估
+    if min_per_channel > 0:
+        channel_counts: dict[str, int] = {}
+        for cand in ranked:
+            if len(shortlist) >= limit:
+                break
+            ch = cand.channel or "other"
+            if channel_counts.get(ch, 0) >= min_per_channel:
+                continue
+            seed_key = cand.source_seed_title.strip() if cand.source_seed_title else ""
+            if seed_key and seed_counts.get(seed_key, 0) >= max_per_seed:
+                continue
+            shortlist.append(cand)
+            used_keys.add(cand.candidate_key)
+            channel_counts[ch] = channel_counts.get(ch, 0) + 1
+            if seed_key:
+                seed_counts[seed_key] = seed_counts.get(seed_key, 0) + 1
+
+    # 第二阶段：按综合分补满至 limit（继续遵守 max_per_seed）
+    overflow: list[DiscoveryCandidate] = []
     for cand in ranked:
+        if len(shortlist) >= limit:
+            break
+        if cand.candidate_key in used_keys:
+            continue
         seed_key = cand.source_seed_title.strip() if cand.source_seed_title else ""
         if seed_key and seed_counts.get(seed_key, 0) >= max_per_seed:
             overflow.append(cand)
             continue
         shortlist.append(cand)
+        used_keys.add(cand.candidate_key)
         if seed_key:
             seed_counts[seed_key] = seed_counts.get(seed_key, 0) + 1
-        if len(shortlist) >= limit:
-            break
 
     if len(shortlist) < limit:
         for cand in overflow:
+            if cand.candidate_key in used_keys:
+                continue
             shortlist.append(cand)
+            used_keys.add(cand.candidate_key)
             if len(shortlist) >= limit:
                 break
 
+    # 最终按综合分重新排齐，保持确定性展示顺序
+    shortlist.sort(key=lambda c: (-c.score, -c.vote_average, -c.vote_count, c.candidate_key))
     return shortlist
 
 
@@ -1570,6 +1771,140 @@ def select_diverse_picks(
     return picked
 
 
+def _extract_json_block(raw_text: str) -> Any:
+    """从大模型返回文本中容错提取 JSON 对象或顶层数组（先整段解析，再匹配代码块，再按首个定界符截取）。"""
+    text = (raw_text or "").strip()
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except (ValueError, TypeError):
+        pass
+
+    fence = re.search(r"```(?:json)?\s*(\{.*?\}|\[.*?\])\s*```", text, re.DOTALL)
+    if fence:
+        try:
+            return json.loads(fence.group(1))
+        except (ValueError, TypeError):
+            pass
+
+    obj_start = text.find("{")
+    arr_start = text.find("[")
+    candidates: list[tuple[int, str, str]] = []
+    if obj_start != -1:
+        candidates.append((obj_start, "{", "}"))
+    if arr_start != -1:
+        candidates.append((arr_start, "[", "]"))
+    candidates.sort(key=lambda x: x[0])
+
+    for start, _open_ch, close_ch in candidates:
+        end = text.rfind(close_ch)
+        if end > start:
+            try:
+                return json.loads(text[start : end + 1])
+            except (ValueError, TypeError):
+                continue
+    return None
+
+
+def build_llm_taste_profile_prompt(
+    library_snap: MediaLibrarySnapshot,
+    *,
+    favorite_directors: Sequence[str] = (),
+    favorite_actors: Sequence[str] = (),
+    recent_subscribed: Sequence[str] = (),
+    rejected_titles: Sequence[str] = (),
+    calendar: Optional[CalendarRhythm] = None,
+) -> tuple[str, str]:
+    """第一阶段 LLM：归纳家庭多成员真实口味圈层、识别弃剧/删订避雷特征与近期冷落圈层。"""
+    rhythm = calendar or build_calendar_rhythm()
+    top_genres = [g for g, _w in sorted(library_snap.genre_positive_weights.items(), key=lambda kv: -kv[1])[:8]]
+    avoid_genres = [g for g, _w in sorted(library_snap.genre_abandoned_weights.items(), key=lambda kv: -kv[1])[:5]]
+
+    # 优先提供真实观看（排除仅手动标记已看）的高共振种子
+    real_movies = [
+        f"{s.title}({s.year})" if s.year else s.title
+        for s in library_snap.watched_movies
+        if s.watched_users and s.title
+    ][:20]
+    real_series = [
+        f"{s.title}({s.year})" if s.year else s.title
+        for s in library_snap.watched_series
+        if s.watched_users and s.title
+    ][:15]
+    fav_items = [
+        f"{s.title}({s.year})" if s.year else s.title
+        for s in (library_snap.watched_movies + library_snap.watched_series)
+        if s.favorited_users and s.title
+    ][:15]
+    wanted_items = [
+        f"{s.title}({s.year})" if s.year else s.title
+        for s in (library_snap.watched_movies + library_snap.watched_series)
+        if s.wanted_users and s.title
+    ][:18]
+    abandoned_pool = list(library_snap.abandoned_seeds) or [
+        s for s in (library_snap.watched_movies + library_snap.watched_series) if s.abandoned_users
+    ]
+    abandoned_items = [
+        f"{s.title}({s.year})" if s.year else s.title
+        for s in abandoned_pool
+        if s.title
+    ][:12]
+
+    system_prompt = (
+        "你是家庭影音库的观影画像分析师。请阅读这个家庭的真实观看记录、收藏、豆瓣想看、弃剧记录、最近已淘片单以及管理员手动删掉的订阅，"
+        "提炼出 3~4 条互不重叠的细分口味圈层（不要只说泛泛的'剧情/动作'，要具体到气质、地域、题材或叙事风格），"
+        "判断哪些圈层在最近 14 天已被照顾过（covered_recently），并总结应规避的雷区与值得深挖的导演缺口。"
+        "严格输出 JSON 对象，格式："
+        '{"summary": "一句话总结家庭观影口味(<=50字)", '
+        '"taste_clusters": [{"name": "圈层短名(<=10字)", "description": "代表偏好(<=30字)", '
+        '"covered_recently": false, "explore_direction": "建议探索的具体方向(<=35字)"}], '
+        '"avoid_patterns": ["应避开的踩雷特征"], "director_gaps": ["值得深挖库外代表作的导演名"]}。'
+        "只输出 JSON，不要表情符号，不要额外解释。"
+    )
+    user_payload = {
+        "calendar": {
+            "date": rhythm.date_str,
+            "weekday": rhythm.weekday_label,
+            "season": rhythm.season_label,
+            "holiday": rhythm.holiday_hint,
+        },
+        "library_scale": {
+            "movies": library_snap.total_movies,
+            "series": library_snap.total_series,
+            "active_users": library_snap.user_count,
+        },
+        "top_genres": top_genres,
+        "abandoned_genres": avoid_genres,
+        "favorite_directors": list(favorite_directors[:8]),
+        "favorite_actors": list(favorite_actors[:8]),
+        "real_watched_movies": real_movies,
+        "real_watched_series": real_series,
+        "favorited_items": fav_items,
+        "douban_wanted_items": wanted_items,
+        "abandoned_items": abandoned_items,
+        "recently_subscribed_14d": list(recent_subscribed[:15]),
+        "admin_rejected_titles": list(rejected_titles[:15]),
+    }
+    return system_prompt, json.dumps(user_payload, ensure_ascii=False)
+
+
+def parse_llm_taste_profile(
+    raw_text: str,
+    *,
+    fingerprint: str = "",
+    created_at: str = "",
+) -> Optional[HouseholdTasteProfile]:
+    """解析第一阶段 AI 家庭口味画像 JSON。"""
+    data = _extract_json_block(raw_text)
+    if not isinstance(data, Mapping):
+        return None
+    merged = dict(data)
+    merged["fingerprint"] = fingerprint
+    merged["created_at"] = created_at
+    return HouseholdTasteProfile.from_dict(merged)
+
+
 def build_llm_brainstorm_prompt(
     library_snap: MediaLibrarySnapshot,
     cfg: DiscoveryConfig,
@@ -1577,9 +1912,13 @@ def build_llm_brainstorm_prompt(
     favorite_directors: Sequence[str] = (),
     favorite_actors: Sequence[str] = (),
     calendar: Optional[CalendarRhythm] = None,
-    count: int = 12,
+    count: int = 16,
+    taste_profile: Optional[HouseholdTasteProfile] = None,
+    known_titles_sample: Sequence[str] = (),
+    avoid_titles_feedback: Sequence[str] = (),
+    round_num: int = 1,
 ) -> tuple[str, str]:
-    """构造 AI 跨圈层主动荐片（Candidate Generation）提示词，挖掘 TMDB 机械关联发现不了的宝藏片。"""
+    """构造第二阶段 AI 跨圈层主动淘片提示词（支持第一轮定向探索与第二轮避撞库深挖）。"""
     rhythm = calendar or build_calendar_rhythm()
     top_genres = [g for g, _w in sorted(library_snap.genre_positive_weights.items(), key=lambda kv: -kv[1])[:6]]
     avoid_genres = [g for g, _w in sorted(library_snap.genre_abandoned_weights.items(), key=lambda kv: -kv[1])[:4]]
@@ -1600,17 +1939,29 @@ def build_llm_brainstorm_prompt(
         if s.wanted_users and s.title
     ][:12]
 
+    if round_num >= 2:
+        round_instruction = (
+            "这是第二轮深度补挖：你第一轮提名的很多大众片库里已经收录或不满足完结短剧门槛（见 avoid_titles_feedback）。"
+            "请彻底避开这些片和烂大街的豆瓣 Top50 爆款，往更冷门、小众高分遗珠、非英语佳作、导演早期神作和已完结迷你短剧方向深挖。"
+        )
+    else:
+        round_instruction = (
+            "请优先覆盖 taste_clusters 中近期被冷落（covered_recently=false）的口味圈层以及 director_gaps 里的常看导演库外遗珠，"
+            "同时照顾不同成员口味，不要只推大众榜单前几名。"
+        )
+
     system_prompt = (
-        "你是资深家庭影音库策展人。请根据观影历史、豆瓣想看、常看导演/演员以及当前日期氛围，"
-        "先在心里归纳出 2~3 条不同的观影口味线，再跨圈层推荐真实存在、已经上映或全季完结的高分佳作"
-        "（包含电影和单季已完结短剧，短剧集数不超过上限）。"
-        "禁止推荐输入清单里已经看过或已在想看里的作品，不要只推荐最俗套的榜单前几名，多发掘高口碑宝藏或最爱导演的遗珠。"
+        "你是资深家庭影音库淘片猎手。请根据家庭口味画像、常看导演/演员以及当前日期氛围，"
+        "跨圈层推荐真实存在、已经上映或全季完结的高分库外佳作（包含电影和单季已完结短剧，短剧集数不超过上限）。"
+        f"{round_instruction}"
+        "禁止推荐 known_titles_sample、recent_liked、recent_douban_wanted 或 avoid_titles_feedback 中已出现的任何作品。"
         "严格输出 JSON 对象，格式："
         '{"recommendations": [{"title": "中文片名", "original_title": "原名(可选)", "year": "4位年份", '
-        '"media_type": "movie或tv", "cluster": "所属口味线", "reason": "不超过35字的中文推荐理由"}]}。'
+        '"media_type": "movie或tv", "cluster": "所属口味圈层", "reason": "不超过35字的中文推荐理由"}]}。'
         "不要使用表情符号，不要输出 JSON 以外的说明文字。"
     )
-    user_payload = {
+    user_payload: dict[str, Any] = {
+        "round": round_num,
         "target_count": count,
         "allow_movies": cfg.include_movies,
         "allow_ended_short_series": cfg.include_short_series,
@@ -1626,33 +1977,27 @@ def build_llm_brainstorm_prompt(
         },
         "top_genres": top_genres,
         "frequently_abandoned_genres": avoid_genres,
-        "favorite_directors": list(favorite_directors[:6]),
+        "favorite_directors": list(favorite_directors[:8]),
         "favorite_actors": list(favorite_actors[:6]),
         "recent_liked_movies": recent_movies,
         "recent_liked_series": recent_tv,
         "recent_douban_wanted": wanted_recent,
     }
+    if taste_profile is not None:
+        user_payload["taste_clusters"] = taste_profile.taste_clusters
+        user_payload["avoid_patterns"] = taste_profile.avoid_patterns
+        if taste_profile.director_gaps:
+            user_payload["director_gaps"] = taste_profile.director_gaps
+    if known_titles_sample:
+        user_payload["known_titles_sample"] = list(known_titles_sample[:60])
+    if avoid_titles_feedback:
+        user_payload["avoid_titles_feedback"] = list(avoid_titles_feedback[:25])
     return system_prompt, json.dumps(user_payload, ensure_ascii=False)
 
 
-def parse_llm_brainstorm(raw_text: str, *, max_items: int = 12) -> list[dict[str, str]]:
+def parse_llm_brainstorm(raw_text: str, *, max_items: int = 16) -> list[dict[str, str]]:
     """解析 AI 跨圈层主动荐片输出，严格清洗字段与类型，后续必须经 TMDB 实名核验与全库去重。"""
-    text = (raw_text or "").strip()
-    if not text:
-        return []
-    fence = re.search(r"```(?:json)?\s*(\{.*?\}|\[.*?\])\s*```", text, re.DOTALL)
-    if fence:
-        text = fence.group(1)
-    else:
-        start = text.find("{")
-        end = text.rfind("}")
-        if start != -1 and end > start:
-            text = text[start : end + 1]
-    try:
-        data = json.loads(text)
-    except (ValueError, TypeError):
-        return []
-
+    data = _extract_json_block(raw_text)
     if isinstance(data, dict):
         raw_list = data.get("recommendations") or data.get("proposals") or data.get("items") or []
     elif isinstance(data, list):
@@ -1701,55 +2046,148 @@ def build_llm_prompt(
     *,
     favorite_directors: Sequence[str] = (),
     calendar: Optional[CalendarRhythm] = None,
+    taste_profile: Optional[HouseholdTasteProfile] = None,
+    recent_subscribed: Sequence[str] = (),
+    rejected_titles: Sequence[str] = (),
 ) -> tuple[str, str]:
-    """构造供 MoviePilot 主程序大模型使用的终选系统提示词与用户提示词。"""
+    """构造第三阶段宽漏斗语义排雷与终选编排提示词（支持 60+ 候选宽漏斗紧凑编码）。"""
     rhythm = calendar or build_calendar_rhythm()
     system_prompt = (
-        "你是家庭影音库的选片编辑。请从给定候选列表中挑选最值得今天加入下载订阅的作品，"
-        "严格输出 JSON 对象，不要输出任何额外解释或代码块以外的文字。"
-        '格式为：{"picks": [{"key": "候选key", "reason": "不超过35字的中文推荐理由"}]}。'
-        "只允许使用候选列表中存在的 key；同一来源种子或同一主类型尽量不要重复，优先平衡不同口味线与周末/工作日观影节奏；"
-        "理由简洁自然、说人话，点明为什么值得今天看，不要使用表情符号。"
+        "你是家庭影音库的宽漏斗质检与选片主编。请从给定大候选池中完成两项任务："
+        "1) 语义排雷：把明显的陷阱条目（如总集篇/回顾剪辑/演唱会、库里没看过前作却冒出的中后段续集、命中 avoid_patterns 雷区的作品）的 key 列入 rejected；"
+        "2) 跨圈层终选排序：结合家庭口味圈层、近 14 天已淘片单（避免连续撞风格）、周末/工作日观影节奏，挑选最值得今天加入订阅的 pick_count 部作品并按推荐优先级排序。"
+        "严格输出 JSON 对象，不要输出代码块以外的任何文字，格式："
+        '{"rejected": ["陷阱key"], "picks": [{"key": "候选key", "cluster": "所属口味圈层", "reason": "不超过35字的中文推荐理由"}]}。'
+        "只允许使用候选列表中存在的 key；同一来源种子或同一主类型尽量不要重复，优先照顾近期被冷落的口味圈层与跨圈层宝藏；"
+        "推荐理由简洁说人话、点明适合谁以及为什么值得今天看，不要使用表情符号。"
     )
     items_payload = []
     for c in shortlist:
-        items_payload.append(
-            {
-                "key": c.candidate_key,
-                "title": c.display_title,
-                "year": c.year,
-                "type": "电影" if c.media_type == "movie" else "剧集",
-                "channel": CHANNEL_LABELS.get(c.channel, c.channel),
-                "tmdb_rating": round(c.vote_average, 1),
-                "douban_rating": round(c.douban_rating, 1) if c.douban_rating > 0 else None,
-                "votes": c.vote_count,
-                "hidden_gem": c.is_hidden_gem,
-                "genres": list(c.genres[:4]),
-                "source_seed": c.source_seed_title,
-                "taste_cluster": c.taste_cluster or None,
-                "matched_users": c.matched_user_count,
-                "episodes": c.episode_count if c.media_type == "tv" else None,
-                "overview": (c.overview or "")[:120],
-            }
-        )
-    user_prompt = json.dumps(
-        {
-            "pick_count": daily_limit,
-            "calendar": {
-                "date": rhythm.date_str,
-                "weekday": rhythm.weekday_label,
-                "is_pre_weekend": rhythm.is_pre_weekend,
-                "season": rhythm.season_label,
-                "holiday": rhythm.holiday_hint,
-            },
-            "household_top_genres": list(top_genres[:6]),
-            "favorite_directors": list(favorite_directors[:6]),
-            "preferences": "优先照顾续集/下一季/院线补前作和跨圈层宝藏，确保同一天选中作品来自不同口味线、不重复堆叠同一种子",
-            "candidates": items_payload,
+        row: dict[str, Any] = {
+            "key": c.candidate_key,
+            "title": c.display_title,
+            "year": c.year,
+            "type": "电影" if c.media_type == "movie" else "剧集",
+            "ch": CHANNEL_LABELS.get(c.channel, c.channel),
+            "r": round(c.vote_average, 1),
+            "v": c.vote_count,
+        }
+        if c.douban_rating > 0:
+            row["db"] = round(c.douban_rating, 1)
+        if c.is_hidden_gem:
+            row["gem"] = True
+        if c.genres:
+            row["g"] = list(c.genres[:3])
+        if c.source_seed_title:
+            row["seed"] = c.source_seed_title[:24]
+        if c.taste_cluster:
+            row["cluster"] = c.taste_cluster[:20]
+        if c.matched_user_count > 0:
+            row["u"] = c.matched_user_count
+        if c.media_type == "tv" and c.episode_count > 0:
+            row["eps"] = c.episode_count
+        if c.overview:
+            row["ov"] = c.overview[:65]
+        items_payload.append(row)
+
+    payload: dict[str, Any] = {
+        "pick_count": daily_limit,
+        "calendar": {
+            "date": rhythm.date_str,
+            "weekday": rhythm.weekday_label,
+            "is_pre_weekend": rhythm.is_pre_weekend,
+            "season": rhythm.season_label,
+            "holiday": rhythm.holiday_hint,
         },
-        ensure_ascii=False,
-    )
-    return system_prompt, user_prompt
+        "household_top_genres": list(top_genres[:6]),
+        "favorite_directors": list(favorite_directors[:6]),
+        "candidates": items_payload,
+    }
+    if taste_profile is not None:
+        payload["taste_summary"] = taste_profile.summary
+        payload["taste_clusters"] = taste_profile.taste_clusters
+        payload["avoid_patterns"] = taste_profile.avoid_patterns
+    if recent_subscribed:
+        payload["recently_subscribed_14d"] = list(recent_subscribed[:15])
+    if rejected_titles:
+        payload["admin_rejected_titles"] = list(rejected_titles[:15])
+    return system_prompt, json.dumps(payload, ensure_ascii=False)
+
+
+def parse_llm_curation(
+    raw_text: str,
+    shortlist: Sequence[DiscoveryCandidate],
+    daily_limit: int,
+) -> tuple[list[DiscoveryCandidate], set[str]]:
+    """
+    解析第三阶段 LLM 宽漏斗排雷与终选结果：
+    - 返回 `(selected, rejected_keys)`；
+    - 严格校验 key 合法性，过滤幻觉项；
+    - 补齐名额时跳过 LLM 标出的 `rejected_keys`（仅在无非陷阱候选时才兜底）并继承已选多样性约束。
+    """
+    if daily_limit <= 0 or not shortlist:
+        return [], set()
+
+    by_key = {c.candidate_key: c for c in shortlist}
+    selected: list[DiscoveryCandidate] = []
+    used_keys: set[str] = set()
+    rejected_keys: set[str] = set()
+
+    data = _extract_json_block(raw_text)
+    if isinstance(data, dict):
+        raw_rej = data.get("rejected")
+        if isinstance(raw_rej, list):
+            for rk in raw_rej:
+                k = str(rk or "").strip()
+                if k in by_key:
+                    rejected_keys.add(k)
+        picks = data.get("picks")
+    elif isinstance(data, list):
+        picks = data
+    else:
+        picks = []
+
+    if isinstance(picks, list):
+        for entry in picks:
+            if not isinstance(entry, Mapping):
+                continue
+            key = str(entry.get("key") or "").strip()
+            if not key or key in used_keys or key not in by_key:
+                continue
+            rejected_keys.discard(key)
+            cand = by_key[key]
+            reason = str(entry.get("reason") or "").strip()
+            if reason:
+                cand.reason = reason[:80]
+            elif not cand.reason:
+                cand.reason = build_default_reason(cand)
+            cluster = str(entry.get("cluster") or "").strip()
+            if cluster:
+                cand.taste_cluster = cluster[:30]
+            used_keys.add(key)
+            selected.append(cand)
+            if len(selected) >= daily_limit:
+                break
+
+    if len(selected) < daily_limit:
+        clean_pool = [c for c in shortlist if c.candidate_key not in used_keys and c.candidate_key not in rejected_keys]
+        for cand in select_diverse_picks(clean_pool, daily_limit - len(selected), existing_picks=selected):
+            if not cand.reason:
+                cand.reason = build_default_reason(cand)
+            used_keys.add(cand.candidate_key)
+            selected.append(cand)
+
+    # 仅在 LLM 极端异常地把全部候选都放进 rejected 且未给出任何合法 pick 时，才允许回退兜底；
+    # 只要已有任意非陷阱候选，绝不把 LLM 明确排雷的陷阱重新塞回队列
+    if not selected:
+        fallback_pool = [c for c in shortlist if c.candidate_key not in used_keys]
+        for cand in select_diverse_picks(fallback_pool, daily_limit, existing_picks=selected):
+            if not cand.reason:
+                cand.reason = build_default_reason(cand)
+            used_keys.add(cand.candidate_key)
+            selected.append(cand)
+
+    return selected, rejected_keys
 
 
 def parse_llm_selection(
@@ -1757,55 +2195,8 @@ def parse_llm_selection(
     shortlist: Sequence[DiscoveryCandidate],
     daily_limit: int,
 ) -> list[DiscoveryCandidate]:
-    """解析 LLM 返回的精选结果；严格校验 key 合法性，过滤幻觉项，并在不足时按综合分补齐。"""
-    if daily_limit <= 0 or not shortlist:
-        return []
-
-    by_key = {c.candidate_key: c for c in shortlist}
-    selected: list[DiscoveryCandidate] = []
-    used_keys: set[str] = set()
-
-    text = (raw_text or "").strip()
-    if text:
-        fence = re.search(r"```(?:json)?\s*(\{.*?\}|\[.*?\])\s*```", text, re.DOTALL)
-        if fence:
-            text = fence.group(1)
-        else:
-            start = text.find("{")
-            end = text.rfind("}")
-            if start != -1 and end > start:
-                text = text[start : end + 1]
-        try:
-            data = json.loads(text)
-            picks = data.get("picks") if isinstance(data, dict) else (data if isinstance(data, list) else [])
-            if isinstance(picks, list):
-                for entry in picks:
-                    if not isinstance(entry, Mapping):
-                        continue
-                    key = str(entry.get("key") or "").strip()
-                    if not key or key in used_keys or key not in by_key:
-                        continue
-                    cand = by_key[key]
-                    reason = str(entry.get("reason") or "").strip()
-                    if reason:
-                        cand.reason = reason[:80]
-                    elif not cand.reason:
-                        cand.reason = build_default_reason(cand)
-                    used_keys.add(key)
-                    selected.append(cand)
-                    if len(selected) >= daily_limit:
-                        break
-        except (ValueError, TypeError):
-            pass
-
-    if len(selected) < daily_limit:
-        remaining_pool = [c for c in shortlist if c.candidate_key not in used_keys]
-        for cand in select_diverse_picks(remaining_pool, daily_limit - len(selected), existing_picks=selected):
-            if not cand.reason:
-                cand.reason = build_default_reason(cand)
-            used_keys.add(cand.candidate_key)
-            selected.append(cand)
-
+    """解析 LLM 返回的精选结果（兼容旧调用签名，底层复用 parse_llm_curation）。"""
+    selected, _rejected = parse_llm_curation(raw_text, shortlist, daily_limit)
     return selected
 
 

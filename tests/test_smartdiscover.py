@@ -1303,6 +1303,11 @@ def test_v120_creators_theatrical_and_llm_brainstorm_verified_pipeline():
     media_inst.recognize_by_meta.side_effect = _fake_recognize
     plugin.chain.tmdb_info.side_effect = _fake_tmdb_info
 
+    taste_profile_json = (
+        '{"summary": "偏爱硬科幻与紧凑悬疑短剧", '
+        '"taste_clusters": [{"name": "硬科幻", "description": "太空探索与高概念", "covered_recently": false, "explore_direction": "冷门硬科幻"}], '
+        '"avoid_patterns": ["注水长剧"], "director_gaps": ["Christopher Nolan"]}'
+    )
     llm_brainstorm_json = (
         '{"recommendations": ['
         '{"title": "遗珠太空片", "original_title": "Hidden Space", "year": "2023", "media_type": "movie", "cluster": "硬科幻", "reason": "硬核太空设定直击喜好"},'
@@ -1311,15 +1316,21 @@ def test_v120_creators_theatrical_and_llm_brainstorm_verified_pipeline():
         "]}"
     )
 
+    llm_replies = iter([taste_profile_json, llm_brainstorm_json, '{"recommendations": []}'])
     with (
         patch.object(plugin_mod, "TmdbChain", return_value=tmdb_inst),
         patch.object(plugin_mod, "DoubanChain", return_value=douban_inst),
         patch.object(plugin_mod, "MediaChain", return_value=media_inst),
-        patch.object(plugin_mod, "_run_coro_sync", side_effect=lambda coro, **_kw: (coro.close(), llm_brainstorm_json)[1]),
+        patch.object(
+            plugin_mod,
+            "_run_coro_sync",
+            side_effect=lambda coro, **_kw: (coro.close(), next(llm_replies, '{"recommendations": []}'))[1],
+        ),
     ):
-        shortlist, top_directors, cal, llm_failed = plugin._collect_candidates(snap, mp_index, cfg, date(2026, 6, 12))
+        shortlist, top_directors, cal, profile, llm_failed = plugin._collect_candidates(snap, mp_index, cfg, date(2026, 6, 12))
 
     assert llm_failed is False
+    assert profile is not None and profile.taste_clusters[0]["name"] == "硬科幻"
     assert "Christopher Nolan" in top_directors
     assert cal.is_pre_weekend is True
     by_id = {c.tmdb_id: c for c in shortlist}
@@ -1332,7 +1343,9 @@ def test_v120_creators_theatrical_and_llm_brainstorm_verified_pipeline():
     assert 8003 not in by_id  # 4 季长剧已被完结短剧门槛拦截！
     assert 9999 not in by_id  # 年份不符的同名老片已被拦截！
 
-    # 验证当主程序 AI 异常/超时时，brainstorm 标记 llm_failed=True，且终选阶段跳过第二次 LLM 请求
+    # 验证当主程序 AI 在第一阶段就异常/超时时，立即熔断：跳过第二阶段与终选，总 LLM 请求次数 == 1
+    plugin.save_data("taste_profile_cache", None)
+
     def _fail_llm(coro, **_kw):
         coro.close()
         raise TimeoutError("mock llm timeout")
@@ -1343,12 +1356,12 @@ def test_v120_creators_theatrical_and_llm_brainstorm_verified_pipeline():
         patch.object(plugin_mod, "MediaChain", return_value=media_inst),
         patch.object(plugin_mod, "_run_coro_sync", side_effect=_fail_llm) as mock_run_llm,
     ):
-        sl2, _dirs2, _cal2, failed2 = plugin._collect_candidates(snap, mp_index, cfg, date(2026, 6, 12))
+        sl2, _dirs2, _cal2, _prof2, failed2 = plugin._collect_candidates(snap, mp_index, cfg, date(2026, 6, 12))
         assert failed2 is True
         assert mock_run_llm.call_count == 1
-        curated = plugin._curate_with_host_llm(sl2, 2, snap, cfg, skip_llm=failed2)
+        curated, _rej = plugin._curate_with_host_llm(sl2, 2, snap, cfg, skip_llm=failed2)
         assert len(curated) == 2
-        assert mock_run_llm.call_count == 1  # 未发起第二次超时请求！
+        assert mock_run_llm.call_count == 1  # 未发起第二次/第三次超时请求！
 
     # 验证自定义 TMDB_IMAGE_DOMAIN 重写封面链接与无封面占位卡片
     old_domain = plugin_mod.settings.TMDB_IMAGE_DOMAIN
@@ -1487,3 +1500,205 @@ def test_v130_activity_log_parser_and_manual_marked_vs_real_watch():
     # 1003 早于 ActivityLog 窗口：不被误判为手动标记
     assert by_id[1003].watched_users == {"u1"}
     assert by_id[1003].manual_watched_users == set()
+
+
+# ------------------------------------------------------------------
+# 8. v1.4.0 AI 全流程深度参与（口味画像缓存、两轮避撞库深挖、65部宽漏斗与语义排雷）
+# ------------------------------------------------------------------
+
+
+def test_v140_wide_funnel_channel_quota_trap_filter_and_two_round_refill():
+    # 1. 65 部宽漏斗频道保底：即使 65 部 seed_movie 分数略高，小频道仍能保底进入宽漏斗
+    cands = [
+        discovery.DiscoveryCandidate(
+            media_type="movie", tmdb_id=1000 + i, title=f"大众关联{i}", year="2024",
+            channel="seed_movie", source_seed_title=f"种子{i % 25}", score=10.0 - i * 0.01,
+        )
+        for i in range(70)
+    ] + [
+        discovery.DiscoveryCandidate(
+            media_type="movie", tmdb_id=9001, title="院线前作宝藏", year="2020",
+            channel="theatrical_prequel", source_seed_title="热映新作", score=8.2,
+        ),
+        discovery.DiscoveryCandidate(
+            media_type="movie", tmdb_id=9002, title="导演遗珠", year="2018",
+            channel="llm_pick", source_seed_title="作者电影", score=8.1,
+        ),
+    ]
+    wide = discovery.select_diverse_shortlist(cands, limit=65, max_per_seed=3, min_per_channel=4)
+    assert len(wide) == 65
+    wide_ids = {c.tmdb_id for c in wide}
+    assert 9001 in wide_ids and 9002 in wide_ids
+
+    # 2. 语义排雷解析：被 LLM 列入 rejected 的陷阱条目不得在补齐时混入（即使目标名额 > 干净候选数！）
+    pool = [
+        discovery.DiscoveryCandidate(media_type="movie", tmdb_id=1, title="佳作A", year="2023", genres=("科幻",), score=9.5),
+        discovery.DiscoveryCandidate(media_type="movie", tmdb_id=2, title="总集篇陷阱", year="2023", genres=("动画",), score=9.4),
+        discovery.DiscoveryCandidate(media_type="movie", tmdb_id=3, title="遗珠C", year="2022", genres=("悬疑",), score=8.8),
+    ]
+    picked, rejected = discovery.parse_llm_curation(
+        '{"rejected": ["movie:2"], "picks": [{"key": "movie:1", "cluster": "硬科幻", "reason": "高概念佳作"}]}',
+        pool,
+        daily_limit=3,  # 干净候选只有 2 部，绝不能把陷阱 movie:2 塞回来凑第 3 席！
+    )
+    assert rejected == {"movie:2"}
+    assert [c.tmdb_id for c in picked] == [1, 3]
+    assert picked[0].taste_cluster == "硬科幻"
+
+    # 2b. P1-1 验证：顶层 JSON 数组（多元素与单元素）均可正确解析，不被截断破坏
+    arr_picked, _ = discovery.parse_llm_curation(
+        '[{"key": "movie:3", "reason": "直接数组一"}, {"key": "movie:1", "reason": "直接数组二"}]',
+        pool,
+        daily_limit=2,
+    )
+    assert [c.tmdb_id for c in arr_picked] == [3, 1]
+    single_arr_brainstorm = discovery.parse_llm_brainstorm(
+        '[{"title": "单元素数组片", "year": "2022", "media_type": "movie", "reason": "ok"}]'
+    )
+    assert len(single_arr_brainstorm) == 1 and single_arr_brainstorm[0]["title"] == "单元素数组片"
+
+    # 3. 近期已淘 & 被删负反馈提取（P1-3 本地时区解析 + 仅手动删订进负反馈、PT 无种超时 expired 不污染避雷 + 尊重 ignored_reset_at）
+    from zoneinfo import ZoneInfo
+
+    shanghai = ZoneInfo("Asia/Shanghai")
+    now = datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc)
+    hist = [
+        {"time": "2026-12-15 02:00:00", "key": "movie:10", "title": "刚淘过的片", "year": "2025", "status": "subscribed", "subscribe_id": 50},
+        {"time": "2026-10-01 02:00:00", "key": "movie:11", "title": "两个月前的片", "year": "2024", "status": "subscribed", "subscribe_id": 51},
+        {"time": "2026-12-10 02:00:00", "key": "movie:12", "title": "被管理员删掉的片", "year": "2024", "status": "subscribed", "subscribe_id": 52},
+        # 真实双记录结构：超时撤订既有 expired 记录，也有更早的 subscribed 记录，且 key 在 ignored_keys 里
+        {"time": "2026-12-16 02:00:00", "key": "movie:13", "title": "超时撤订片", "year": "2024", "status": "expired", "subscribe_id": 55},
+        {"time": "2026-12-08 02:00:00", "key": "movie:13", "title": "超时撤订片", "year": "2024", "status": "subscribed", "subscribe_id": 55},
+    ]
+    recent_sub, rej_titles = discovery.extract_recent_and_rejected_titles(
+        hist, ["movie:12", "movie:13"], now_utc=now, local_tz=shanghai, recent_days=14
+    )
+    assert recent_sub == ["刚淘过的片(2025)"]
+    assert rej_titles == ["被管理员删掉的片(2024)"]  # 双记录超时片绝不误归入管理员删订负反馈
+    _, rej_after_reset = discovery.extract_recent_and_rejected_titles(
+        hist, ["movie:12"], now_utc=now, local_tz=shanghai, recent_days=14, ignored_reset_at="2026-12-12 00:00:00"
+    )
+    assert rej_after_reset == []
+
+    # 3b. P1-4 验证：纯弃剧条目（无人看完/收藏）必须保留在 snap.abandoned_seeds 中并直通阶段一提示词与指纹
+    lib_ab = [
+        {"Id": "s_ab", "Type": "Series", "Name": "全员弃坑剧", "ProductionYear": 2022, "ProviderIds": {"Tmdb": "7777"}, "Genres": ["恐怖"]},
+    ]
+    sig_ab = {
+        "u1": {
+            "played": [],
+            "favorite": [],
+            "resumable": [
+                {"Id": "ep1", "Type": "Episode", "SeriesId": "s_ab", "UserData": {"Played": False, "PlaybackPositionTicks": 5000, "LastPlayedDate": "2026-10-01T00:00:00Z"}}
+            ],
+        }
+    }
+    snap_ab = discovery.build_library_snapshot(lib_ab, sig_ab, now_utc=now)
+    discovery.merge_mp_wanted_seeds(snap_ab, [], [], [], now_utc=now)  # 合并后绝不丢失 abandoned_seeds
+    assert [s.tmdb_id for s in snap_ab.abandoned_seeds] == [7777]
+    _sp_ab, up_ab = discovery.build_llm_taste_profile_prompt(snap_ab)
+    assert "全员弃坑剧(2022)" in up_ab
+
+    # 4. 两轮避撞库深挖 + 24h 口味画像缓存命中验证
+    plugin_mod, disc_mod, _stubs = _load_smartdiscover_plugin_module()
+    plugin = plugin_mod.SmartDiscover()
+    plugin.init_plugin({"enabled": True, "llm_enabled": True, "min_rating": 7.5, "min_votes": 150})
+    snap = plugin_mod.MediaLibrarySnapshot(
+        movie_tmdb_ids={5001},  # 库里已有 5001
+        watched_movies=[disc_mod.MediaSeed(media_type="movie", tmdb_id=5001, title="库内老片", year="2020", watched_users={"u1"})],
+        total_movies=1,
+        user_count=1,
+    )
+    mp_index = disc_mod.MpDedupIndex()
+    cfg = plugin._snapshot_config()
+    cal = disc_mod.build_calendar_rhythm(date(2026, 12, 19))
+
+    # 阶段一缓存测试：连续调用两次 _build_or_load_taste_profile 只调一次 LLM
+    profile_reply = '{"summary": "偏爱悬疑与科幻", "taste_clusters": [{"name": "悬疑", "description": "烧脑反转", "covered_recently": false, "explore_direction": "英式短剧"}], "avoid_patterns": ["烂俗合家欢"], "director_gaps": ["Denis Villeneuve"]}'
+    with patch.object(plugin_mod, "_run_coro_sync", side_effect=lambda coro, **_kw: (coro.close(), profile_reply)[1]) as mock_prof_llm:
+        p1, fail1 = plugin._build_or_load_taste_profile(
+            snap, favorite_directors=["Denis Villeneuve"], favorite_actors=[], recent_subscribed=[], rejected_titles=[], calendar=cal, today=date(2026, 12, 19)
+        )
+        p2, fail2 = plugin._build_or_load_taste_profile(
+            snap, favorite_directors=["Denis Villeneuve"], favorite_actors=[], recent_subscribed=[], rejected_titles=[], calendar=cal, today=date(2026, 12, 19)
+        )
+        assert fail1 is False and fail2 is False
+        assert p1 is not None and p2 is not None and p1.summary == p2.summary
+        assert mock_prof_llm.call_count == 1  # 第 2 次命中缓存！
+
+    # 阶段二两轮补挖测试（含 P1-2：第 1 轮返回撞库片 + 连载长剧，长剧当轮拦截不虚高计数 -> 触发第 2 轮成功挖出 5002）
+    r1_json = (
+        '{"recommendations": ['
+        '{"title": "库内老片", "year": "2020", "media_type": "movie", "cluster": "悬疑", "reason": "撞库"},'
+        '{"title": "多季连载剧", "year": "2021", "media_type": "tv", "cluster": "悬疑", "reason": "应被当轮短剧门槛拦截"}'
+        "]}"
+    )
+    r2_json = '{"recommendations": [{"title": "冷门神作", "year": "2019", "media_type": "movie", "cluster": "悬疑", "reason": "二轮深挖遗珠"}]}'
+    seen_prompts = []
+
+    def _fake_two_round_llm(coro, **_kw):
+        coro.close()
+        return r1_json if len(seen_prompts) == 1 else r2_json
+
+    def _capture_invoke(sys_p, user_p, timeout=30.0):
+        seen_prompts.append(user_p)
+        async def _noop():
+            return ""
+        return _noop()
+
+    media_inst = MagicMock()
+    media_inst.recognize_by_meta.side_effect = lambda meta, **_kw: (
+        {"id": 5001, "media_type": "movie", "title": "库内老片", "release_date": "2020-01-01", "vote_average": 8.4, "vote_count": 500}
+        if "库内老片" in meta.title
+        else (
+            {"id": 6001, "media_type": "tv", "name": "多季连载剧", "first_air_date": "2021-01-01", "vote_average": 8.5, "vote_count": 800}
+            if "多季连载剧" in meta.title
+            else {"id": 5002, "media_type": "movie", "title": "冷门神作", "release_date": "2019-06-01", "vote_average": 8.3, "vote_count": 400}
+        )
+    )
+    plugin.chain.tmdb_info.return_value = {"id": 6001, "status": "Returning Series", "number_of_seasons": 3, "number_of_episodes": 30}
+    raw_movies: dict = {}
+    raw_tv: dict = {}
+    with (
+        patch.object(plugin_mod.SmartDiscover, "_invoke_host_llm", staticmethod(_capture_invoke)),
+        patch.object(plugin_mod, "MediaChain", return_value=media_inst),
+        patch.object(plugin_mod, "_run_coro_sync", side_effect=_fake_two_round_llm),
+    ):
+        cnt, failed = plugin._collect_llm_brainstorm_candidates(
+            snap, mp_index, cfg, date(2026, 12, 19), ["Denis Villeneuve"], [], cal, raw_movies, raw_tv, taste_profile=p1
+        )
+    assert failed is False
+    assert cnt == 1
+    assert 5002 in raw_movies and 5001 not in raw_movies and 6001 not in raw_tv
+    assert len(seen_prompts) == 2
+    assert "avoid_titles_feedback" in seen_prompts[1] and "库内老片" in seen_prompts[1] and "多季连载剧" in seen_prompts[1]
+
+    # P1-2 验证：第 2 轮抛超时异常必须返回 llm_failed=True 熔断第 3 阶段
+    def _fail_round2(coro, **_kw):
+        coro.close()
+        if len(seen_prompts) == 1:
+            return r1_json
+        raise TimeoutError("round 2 timeout")
+
+    seen_prompts.clear()
+    with (
+        patch.object(plugin_mod.SmartDiscover, "_invoke_host_llm", staticmethod(_capture_invoke)),
+        patch.object(plugin_mod, "MediaChain", return_value=media_inst),
+        patch.object(plugin_mod, "_run_coro_sync", side_effect=_fail_round2),
+    ):
+        _cnt2, failed2 = plugin._collect_llm_brainstorm_candidates(
+            snap, mp_index, cfg, date(2026, 12, 19), ["Denis Villeneuve"], [], cal, {}, {}, taste_profile=p1
+        )
+    assert failed2 is True
+
+    # P2 验证：_verify_movie_candidate 复核 excluded_genres 与 imdb_id 撞库 + get_page 防脏字符串 taste_clusters
+    doc_cand = disc_mod.DiscoveryCandidate(
+        media_type="movie", tmdb_id=7001, title="缺类型的纪录片", year="2024",
+        channel="seed_movie", vote_average=8.4, vote_count=500, release_date="2024-01-01",
+    )
+    plugin.chain.tmdb_info.return_value = {"id": 7001, "adult": False, "genres": [{"id": 99, "name": "纪录"}], "external_ids": {"imdb_id": "tt7001"}}
+    assert plugin._verify_movie_candidate(doc_cand, snap, mp_index, cfg, date(2026, 12, 19)) is False
+
+    plugin.save_data("last_preview", {"time": "2026-12-19 19:00:00", "taste_clusters": "硬科幻", "items": []})
+    page = plugin.get_page()
+    assert not any("硬 / 科 / 幻" in str(node) for node in page)
