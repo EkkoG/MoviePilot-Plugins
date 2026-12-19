@@ -279,7 +279,7 @@ class SmartDiscover(_PluginBase):
         "自动发现并订阅库外高分电影、已完结单季短剧、已看剧集下一季和系列续集（支持复用主程序 AI 终选）。"
     )
     plugin_icon = "Youtube_A.png"
-    plugin_version = "1.5.0"
+    plugin_version = "1.6.0"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "smartdiscover_"
@@ -2357,6 +2357,71 @@ class SmartDiscover(_PluginBase):
                     out.append({"title": title, "snippet": snippet})
             return out
 
+        def _discover_media_cb(
+            mtype: str,
+            with_genres: str,
+            with_original_language: str,
+            release_date: str,
+            vote_average: float,
+            sort_by: str,
+        ) -> List[Dict[str, Any]]:
+            mp_mtype = MediaType.MOVIE if mtype == "movie" else MediaType.TV
+            raw_list = (
+                tmdb_chain.tmdb_discover(
+                    mtype=mp_mtype,
+                    sort_by=sort_by,
+                    with_genres=with_genres,
+                    with_original_language=with_original_language,
+                    with_keywords="",
+                    with_watch_providers="",
+                    vote_average=vote_average,
+                    vote_count=cfg.min_votes,
+                    release_date=release_date,
+                    page=1,
+                )
+                or []
+            )
+            records: List[Dict[str, Any]] = []
+            for m in raw_list[:20]:
+                item = _extract_media_info_fields(m)
+                if item["tmdb_id"] and item["title"]:
+                    item["media_type"] = mtype
+                    records.append(item)
+            return records
+
+        def _get_collection_cb(collection_id: int) -> List[Dict[str, Any]]:
+            raw_list = tmdb_chain.tmdb_collection(collection_id) or []
+            records: List[Dict[str, Any]] = []
+            for m in raw_list[:20]:
+                item = _extract_media_info_fields(m)
+                if item["tmdb_id"] and item["title"]:
+                    item["media_type"] = "movie"
+                    records.append(item)
+            return records
+
+        def _match_douban_cb(title: str, mtype: str, year: str, imdb_id: str) -> Optional[Dict[str, Any]]:
+            mp_mtype = MediaType.MOVIE if mtype == "movie" else MediaType.TV
+            info = plugin_chain.match_doubaninfo(
+                name=title,
+                imdbid=imdb_id or None,
+                mtype=mp_mtype,
+                year=year or None,
+            )
+            return info if isinstance(info, dict) else None
+
+        def _get_similar_cb(tmdb_id: int, mtype: str) -> List[Dict[str, Any]]:
+            if mtype == "movie":
+                raw_list = tmdb_chain.movie_recommend(tmdb_id) or tmdb_chain.movie_similar(tmdb_id) or []
+            else:
+                raw_list = tmdb_chain.tv_recommend(tmdb_id) or tmdb_chain.tv_similar(tmdb_id) or []
+            records: List[Dict[str, Any]] = []
+            for m in raw_list[:16]:
+                item = _extract_media_info_fields(m)
+                if item["tmdb_id"] and item["title"]:
+                    item["media_type"] = mtype
+                    records.append(item)
+            return records
+
         return CuratorToolRuntime(
             library_snap=library_snap,
             mp_index=mp_index,
@@ -2372,6 +2437,10 @@ class SmartDiscover(_PluginBase):
             check_pt_fn=_check_pt_cb if cfg.llm_pt_check_enabled else None,
             web_search_fn=_web_search_cb if cfg.llm_web_search_enabled else None,
             verify_tv_short_series_fn=_verify_tv_short_series_cb,
+            discover_media_fn=_discover_media_cb,
+            get_collection_fn=_get_collection_cb,
+            match_douban_fn=_match_douban_cb,
+            get_similar_fn=_get_similar_cb,
             stop_event=self._stop_event,
         )
 
@@ -2454,6 +2523,10 @@ class SmartDiscover(_PluginBase):
                 label_map = (
                     ("get_media_detail", "详情"),
                     ("search_media_and_check_library", "查库验片"),
+                    ("discover_by_filters", "条件筛片"),
+                    ("get_collection_works", "系列全集"),
+                    ("get_douban_info", "豆瓣口碑"),
+                    ("get_similar_works", "以片找片"),
                     ("get_person_works", "影人"),
                     ("check_pt_availability", "查PT"),
                     ("query_library_taste", "片库细账"),

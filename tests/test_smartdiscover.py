@@ -2114,9 +2114,9 @@ def test_v150_host_callbacks_schema_forced_final_and_hard_gates():
         assert ws["count"] == 1 and "豆瓣8.6" in ws["items"][0]["snippet"]
         assert seen_ddgs_kwargs.get("timeout") == 12
 
-    # 3. 验证 _build_langchain_tools 保留 enum 且不含 anyOf/null（若本地装有 langchain_core/pydantic 则直接校验 schema）
+    # 3. 验证 _build_langchain_tools 保留 enum 且不含 anyOf/null（10 项工具全覆盖）
     tools_list = plugin_mod.run_tool_assisted_llm.__globals__["_build_langchain_tools"](rt)
-    assert len(tools_list) == 6
+    assert len(tools_list) == 10
     for t in tools_list:
         schema = t.args_schema.model_json_schema() if hasattr(t, "args_schema") and hasattr(t.args_schema, "model_json_schema") else t["function"]["parameters"]
         schema_txt = json.dumps(schema, ensure_ascii=False)
@@ -2238,6 +2238,199 @@ def test_v150_host_callbacks_schema_forced_final_and_hard_gates():
     assert cancel_out["status"] == "cancelled"
     assert 604 not in pt_seen_ids
     assert pt_rt.get_usage_snapshot()["check_pt_availability"] == 3
+
+
+def test_v160_four_new_tools_and_lean_tool_prompt():
+    import json
+
+    plugin_mod, disc_mod, _stubs = _load_smartdiscover_plugin_module()
+    snap = disc_mod.MediaLibrarySnapshot(
+        server_type="emby",
+        server_name="EmbyMain",
+        movie_tmdb_ids={101},
+        total_movies=20,
+        total_series=10,
+        user_count=3,
+    )
+    mp_index = disc_mod.MpDedupIndex()
+    cfg = disc_mod.DiscoveryConfig(
+        llm_enabled=True,
+        llm_tools_enabled=True,
+        llm_pt_check_enabled=True,
+        llm_web_search_enabled=True,
+        min_rating=7.5,
+        min_votes=150,
+        excluded_genres=("纪录",),
+    )
+    shortlist = [
+        disc_mod.DiscoveryCandidate(
+            media_type="movie",
+            tmdb_id=201,
+            imdb_id="tt0201",
+            title="沙丘2",
+            year="2024",
+            channel="sequel",
+            vote_average=8.3,
+            vote_count=6000,
+            release_date="2024-03-01",
+            genres=("科幻", "冒险"),
+            overview="这是一段用于验证开启工具后被精简掉的冗长简介文本。",
+        )
+    ]
+
+    discover_args_seen = []
+
+    def _discover_cb(mtype, with_genres, lang, release_date, vote_avg, sort_by):
+        discover_args_seen.append((mtype, with_genres, lang, release_date, vote_avg, sort_by))
+        if mtype == "tv":
+            return [
+                {"tmdb_id": 401, "name": "高分科幻短剧", "first_air_date": "2023-03-01", "vote_average": 8.3, "vote_count": 600, "genres": ["科幻奇幻"]},
+            ]
+        return [
+            {"tmdb_id": 101, "title": "已在库日片", "release_date": "2022-05-01", "vote_average": 8.4, "vote_count": 1000, "genres": ["悬疑"]},
+            {"tmdb_id": 300, "title": "老片重映应被year_from过滤", "release_date": "1995-05-01", "vote_average": 8.6, "vote_count": 5000, "genres": ["悬疑"]},
+            {"tmdb_id": 301, "title": "冷门日系悬疑佳作", "release_date": "2023-08-01", "vote_average": 8.2, "vote_count": 800, "genres": ["悬疑", "犯罪"]},
+            {"tmdb_id": 302, "title": "超年份上限片", "release_date": "2025-06-01", "vote_average": 8.5, "vote_count": 900, "genres": ["悬疑"]},
+        ]
+
+    def _detail_cb(tid, mtype):
+        if tid == 201:
+            return {"id": 201, "title": "沙丘2", "belongs_to_collection": {"id": 9900, "name": "沙丘系列"}}
+        if tid == 251:
+            return {"id": 251, "title": "已看系列续集", "belongs_to_collection": {"id": 9901, "name": "已看系列"}}
+        return None
+
+    def _collection_cb(col_id):
+        if col_id == 9900:
+            # 家庭未看过该系列任何一部：6.9 分/40 票必须被严格门槛拦截，合格部走 llm_pick
+            return [
+                {"tmdb_id": 201, "title": "沙丘2", "release_date": "2024-03-01", "vote_average": 8.3, "vote_count": 6000},
+                {"tmdb_id": 200, "title": "沙丘", "release_date": "2021-10-22", "vote_average": 7.8, "vote_count": 12000},
+                {"tmdb_id": 202, "title": "沙丘低分番外", "release_date": "2024-06-01", "vote_average": 7.0, "vote_count": 40},
+            ]
+        if col_id == 9901:
+            # 家庭已看过 101 -> 续集 251 允许走 sequel 通道
+            return [
+                {"tmdb_id": 101, "title": "已看系列1", "release_date": "2020-01-01", "vote_average": 8.0, "vote_count": 2000},
+                {"tmdb_id": 251, "title": "已看系列2", "release_date": "2023-01-01", "vote_average": 7.2, "vote_count": 80},
+            ]
+        return []
+
+    douban_seen = []
+
+    def _douban_cb(title, mtype, year, imdb_id):
+        douban_seen.append((title, mtype, year, imdb_id))
+        if imdb_id == "tt0201":
+            # 模拟豆瓣 v2 IMDb 接口返回结构（average/numRaters/summary/attrs）
+            return {
+                "id": "3500001",
+                "title": title,
+                "rating": {"average": "8.2", "numRaters": 480000},
+                "summary": "豆瓣 v2 接口史诗科幻续篇简介。",
+                "attrs": {"year": ["2024"], "movie_type": ["科幻", "冒险"]},
+            }
+        return {
+            "id": "3500002",
+            "title": title,
+            "year": "2023",
+            "rating": {"value": 8.4, "count": 120000},
+            "genres": ["悬疑"],
+            "card_subtitle": "2023 / 日本 / 悬疑",
+            "intro": "Frodo 接口豆瓣口碑简介。",
+        }
+
+    def _similar_cb(tid, mtype):
+        if mtype == "tv":
+            return [
+                {"tmdb_id": 405, "name": "关联短剧", "first_air_date": "2022-01-01", "vote_average": 8.2, "vote_count": 500},
+            ]
+        return [
+            {"tmdb_id": tid, "title": "自身应跳过", "release_date": "2024-03-01", "vote_average": 8.3, "vote_count": 6000},
+            {"tmdb_id": 101, "title": "已在库片", "release_date": "2021-01-01", "vote_average": 8.1, "vote_count": 2000},
+            {"tmdb_id": 305, "title": "降临同款科幻片", "release_date": "2019-04-01", "vote_average": 8.0, "vote_count": 1500, "genres": ["科幻"]},
+        ]
+
+    snap.watched_movies.append(
+        disc_mod.MediaSeed(media_type="movie", tmdb_id=101, title="已看系列1", year="2020", watched_users={"u1"})
+    )
+
+    rt = plugin_mod.CuratorToolRuntime(
+        library_snap=snap,
+        mp_index=mp_index,
+        cfg=cfg,
+        today=date(2026, 12, 19),
+        shortlist=shortlist,
+        get_media_detail_fn=_detail_cb,
+        discover_media_fn=_discover_cb,
+        get_collection_fn=_collection_cb,
+        match_douban_fn=_douban_cb,
+        get_similar_fn=_similar_cb,
+    )
+
+    # 1. discover_by_filters：映射中文题材/语种，本地拦截 year_from 之前与 year_to 之后的片，自动登记 movie:301
+    d_out = json.loads(
+        rt.dispatch_sync(
+            "discover_by_filters",
+            {"media_type": "movie", "genre": "悬疑", "language": "日语", "year_from": "2020", "year_to": "2024"},
+        )
+    )
+    assert discover_args_seen[0][1] == "9648" and discover_args_seen[0][2] == "ja" and discover_args_seen[0][3] == "2020-01-01"
+    assert [it["key"] for it in d_out["items"]] == ["movie:301"]
+    assert "movie:301" in rt.discovered_candidates and rt.discovered_candidates["movie:301"].channel == "llm_pick"
+
+    # TV 路径：sort_by 改写为 first_air_date.desc，科幻奇幻->10765，未做短剧核验不得直接登记 eligible=True
+    d_tv = json.loads(
+        rt.dispatch_sync(
+            "discover_by_filters",
+            {"media_type": "tv", "genre": "科幻奇幻", "sort_by": "primary_release_date.desc"},
+        )
+    )
+    assert discover_args_seen[1][1] == "10765" and discover_args_seen[1][5] == "first_air_date.desc"
+    assert d_tv["items"][0]["eligible"] is False and "tv:401:s1" not in rt.discovered_candidates
+
+    # 2. get_collection_works：未看过系列走严格 llm_pick（拦掉 7.0/40票的 202），已看过系列才走 sequel
+    c_out = json.loads(rt.dispatch_sync("get_collection_works", {"tmdb_id": 201}))
+    assert c_out["has_collection"] is True and c_out["household_watched_series"] is False
+    assert [it["key"] for it in c_out["items"]] == ["movie:200", "movie:201", "movie:202"]
+    assert c_out["items"][0]["order"] == 1 and c_out["items"][0]["eligible"] is True
+    assert c_out["items"][2]["eligible"] is False and "movie:202" not in rt.discovered_candidates
+    assert "movie:200" in rt.discovered_candidates and rt.discovered_candidates["movie:200"].channel == "llm_pick"
+
+    c_watched = json.loads(rt.dispatch_sync("get_collection_works", {"tmdb_id": 251}))
+    assert c_watched["household_watched_series"] is True
+    assert "movie:251" in rt.discovered_candidates and rt.discovered_candidates["movie:251"].channel == "sequel"
+    assert rt.discovered_candidates["movie:251"].source_seed_title == "已看系列1"
+
+    # detail=None 时不得误缓存 has_collection=False
+    c_err = json.loads(rt.dispatch_sync("get_collection_works", {"tmdb_id": 999999}))
+    assert "error" in c_err
+
+    # 3. get_douban_info：兼容豆瓣 v2 IMDb 返回结构（average/numRaters/summary/attrs）与 Frodo 结构
+    db_v2 = json.loads(rt.dispatch_sync("get_douban_info", {"title": "沙丘2", "media_type": "movie", "year": "2024", "tmdb_id": 201}))
+    assert douban_seen[0] == ("沙丘2", "movie", "2024", "tt0201")
+    assert db_v2["found"] is True and db_v2["douban_rating"] == 8.2 and db_v2["rating_count"] == 480000
+    assert db_v2["genres"] == ["科幻", "冒险"] and db_v2["year"] == "2024" and "豆瓣 v2" in db_v2["intro"]
+    assert shortlist[0].douban_rating == 8.2
+
+    db_frodo = json.loads(rt.dispatch_sync("get_douban_info", {"title": "冷门日系悬疑佳作", "media_type": "movie", "year": "2023"}))
+    assert db_frodo["douban_rating"] == 8.4 and db_frodo["rating_count"] == 120000
+
+    # 4. get_similar_works：跳过自身与已入库，TV 路径不直接登记
+    s_out = json.loads(rt.dispatch_sync("get_similar_works", {"tmdb_id": 201, "media_type": "movie"}))
+    assert [it["key"] for it in s_out["items"]] == ["movie:305"]
+    assert "movie:305" in rt.discovered_candidates and rt.discovered_candidates["movie:305"].channel == "seed_movie"
+    s_tv = json.loads(rt.dispatch_sync("get_similar_works", {"tmdb_id": 401, "media_type": "tv"}))
+    assert s_tv["items"][0]["eligible"] is False and "tv:405:s1" not in rt.discovered_candidates
+
+    # 5. 工具优先提示词验证：含 pick_count/优先级排序、关闭 PT 时不提 4K 有种、精简碎片 ov 简介
+    sys_t, usr_t = disc_mod.build_llm_prompt(shortlist, 2, ["科幻"], tools_enabled=True, pt_check_enabled=True, web_search_enabled=True)
+    sys_no_pt, _usr_no_pt = disc_mod.build_llm_prompt(shortlist, 2, ["科幻"], tools_enabled=True, pt_check_enabled=False, web_search_enabled=False)
+    sys_f, usr_f = disc_mod.build_llm_prompt(shortlist, 2, ["科幻"], tools_enabled=False)
+    assert "discover_by_filters" in sys_t and "pick_count" in sys_t and "优先级" in sys_t
+    assert "中字/4K 有种" in sys_t and "中字/4K 有种" not in sys_no_pt
+    assert "冗长简介文本" not in usr_t
+    assert "冗长简介文本" in usr_f
+
 
 
 

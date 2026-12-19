@@ -38,8 +38,62 @@ DEFAULT_MAX_DETAIL_CALLS = 12
 DEFAULT_MAX_PERSON_CALLS = 6
 DEFAULT_MAX_PT_CHECKS = 6
 DEFAULT_MAX_WEB_SEARCHES = 4
+DEFAULT_MAX_DISCOVER_CALLS = 6
+DEFAULT_MAX_COLLECTION_CALLS = 6
+DEFAULT_MAX_DOUBAN_CALLS = 8
+DEFAULT_MAX_SIMILAR_CALLS = 6
 DEFAULT_MAX_ROUNDS = 6
 DEFAULT_MAX_PARALLEL_CALLS_PER_TURN = 4
+
+_TMDB_MOVIE_GENRE_NAME_TO_ID: Dict[str, str] = {
+    "动作": "28", "action": "28",
+    "冒险": "12", "adventure": "12",
+    "动画": "16", "animation": "16", "动漫": "16",
+    "喜剧": "35", "comedy": "35",
+    "犯罪": "80", "crime": "80",
+    "剧情": "18", "drama": "18",
+    "家庭": "10751", "family": "10751",
+    "奇幻": "14", "fantasy": "14",
+    "历史": "36", "history": "36",
+    "恐怖": "27", "horror": "27",
+    "音乐": "10402", "music": "10402",
+    "悬疑": "9648", "mystery": "9648",
+    "爱情": "10749", "romance": "10749",
+    "科幻": "878", "sci-fi": "878", "science fiction": "878",
+    "惊悚": "53", "thriller": "53",
+    "战争": "10752", "war": "10752",
+    "西部": "37", "western": "37",
+    "纪录": "99", "纪录片": "99", "documentary": "99",
+}
+
+_TMDB_TV_GENRE_NAME_TO_ID: Dict[str, str] = {
+    "动作": "10759", "冒险": "10759", "动作冒险": "10759", "action": "10759", "adventure": "10759",
+    "动画": "16", "animation": "16", "动漫": "16",
+    "喜剧": "35", "comedy": "35",
+    "犯罪": "80", "crime": "80",
+    "剧情": "18", "drama": "18",
+    "家庭": "10751", "family": "10751",
+    "悬疑": "9648", "mystery": "9648",
+    "科幻": "10765", "奇幻": "10765", "科幻奇幻": "10765", "sci-fi": "10765", "fantasy": "10765",
+    "战争": "10768", "政治": "10768", "战争政治": "10768", "war": "10768",
+    "西部": "37", "western": "37",
+    "纪录": "99", "纪录片": "99", "documentary": "99",
+}
+
+_LANGUAGE_NAME_TO_ISO: Dict[str, str] = {
+    "中文": "zh", "华语": "zh", "国语": "zh", "汉语": "zh", "zh": "zh", "cn": "zh",
+    "粤语": "cn", "港片": "cn",
+    "日语": "ja", "日本": "ja", "日剧": "ja", "ja": "ja", "jp": "ja",
+    "韩语": "ko", "韩国": "ko", "韩剧": "ko", "ko": "ko", "kr": "ko",
+    "英语": "en", "欧美": "en", "美国": "en", "英国": "en", "en": "en",
+    "法语": "fr", "法国": "fr", "fr": "fr",
+    "德语": "de", "德国": "de", "de": "de",
+    "西班牙语": "es", "西班牙": "es", "es": "es",
+    "意大利语": "it", "意大利": "it", "it": "it",
+    "俄语": "ru", "ru": "ru",
+    "泰语": "th", "泰国": "th", "th": "th",
+    "印地语": "hi", "印度": "hi", "hi": "hi",
+}
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+")
 
@@ -135,12 +189,20 @@ class CuratorToolRuntime:
         check_pt_fn: Optional[Callable[[int, str, str, str, int], Dict[str, Any]]] = None,
         web_search_fn: Optional[Callable[[str, int], List[Dict[str, Any]]]] = None,
         verify_tv_short_series_fn: Optional[Callable[[int], Any]] = None,
+        discover_media_fn: Optional[Callable[[str, str, str, str, float, str], List[Dict[str, Any]]]] = None,
+        get_collection_fn: Optional[Callable[[int], List[Dict[str, Any]]]] = None,
+        match_douban_fn: Optional[Callable[[str, str, str, str], Optional[Dict[str, Any]]]] = None,
+        get_similar_fn: Optional[Callable[[int, str], List[Dict[str, Any]]]] = None,
         stop_event: Optional[threading.Event] = None,
         max_search_calls: int = DEFAULT_MAX_SEARCH_CALLS,
         max_detail_calls: int = DEFAULT_MAX_DETAIL_CALLS,
         max_person_calls: int = DEFAULT_MAX_PERSON_CALLS,
         max_pt_checks: int = DEFAULT_MAX_PT_CHECKS,
         max_web_searches: int = DEFAULT_MAX_WEB_SEARCHES,
+        max_discover_calls: int = DEFAULT_MAX_DISCOVER_CALLS,
+        max_collection_calls: int = DEFAULT_MAX_COLLECTION_CALLS,
+        max_douban_calls: int = DEFAULT_MAX_DOUBAN_CALLS,
+        max_similar_calls: int = DEFAULT_MAX_SIMILAR_CALLS,
     ) -> None:
         self.library_snap = library_snap
         self.mp_index = mp_index
@@ -157,6 +219,10 @@ class CuratorToolRuntime:
         self._check_pt_fn = check_pt_fn
         self._web_search_fn = web_search_fn
         self._verify_tv_short_series_fn = verify_tv_short_series_fn
+        self._discover_media_fn = discover_media_fn
+        self._get_collection_fn = get_collection_fn
+        self._match_douban_fn = match_douban_fn
+        self._get_similar_fn = get_similar_fn
         self._stop_event = stop_event
 
         self._max_search_calls = max(1, max_search_calls)
@@ -164,6 +230,10 @@ class CuratorToolRuntime:
         self._max_person_calls = max(1, max_person_calls)
         self._max_pt_checks = max(1, max_pt_checks)
         self._max_web_searches = max(1, max_web_searches)
+        self._max_discover_calls = max(1, max_discover_calls)
+        self._max_collection_calls = max(1, max_collection_calls)
+        self._max_douban_calls = max(1, max_douban_calls)
+        self._max_similar_calls = max(1, max_similar_calls)
 
         self._lock = threading.Lock()
         # PT 站搜索严格串行，防止单轮 4 路并发同时扫全站触发 429 或风控，同时避免同片重复扣额度
@@ -173,6 +243,10 @@ class CuratorToolRuntime:
         self._person_cache: Dict[str, Dict[str, Any]] = {}
         self._pt_cache: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
         self._web_cache: Dict[str, Dict[str, Any]] = {}
+        self._discover_cache: Dict[str, Dict[str, Any]] = {}
+        self._collection_cache: Dict[int, Dict[str, Any]] = {}
+        self._douban_cache: Dict[str, Dict[str, Any]] = {}
+        self._similar_cache: Dict[Tuple[str, int], Dict[str, Any]] = {}
 
         self._budget_used: Dict[str, int] = {
             "search_media_and_check_library": 0,
@@ -181,6 +255,10 @@ class CuratorToolRuntime:
             "check_pt_availability": 0,
             "query_library_taste": 0,
             "web_search": 0,
+            "discover_by_filters": 0,
+            "get_collection_works": 0,
+            "get_douban_info": 0,
+            "get_similar_works": 0,
         }
         self.tool_usage: Dict[str, int] = dict(self._budget_used)
         self.discovered_candidates: Dict[str, DiscoveryCandidate] = {}
@@ -826,6 +904,447 @@ class CuratorToolRuntime:
         return _dump_compact_json(payload)
 
     # ------------------------------------------------------------------
+    # 工具 7：按题材/语种/年代/评分实时筛选 TMDB 库外宝藏
+    # ------------------------------------------------------------------
+
+    def discover_by_filters(
+        self,
+        media_type: str = "movie",
+        genre: str = "",
+        language: str = "",
+        year_from: str = "",
+        year_to: str = "",
+        min_rating: float = 0.0,
+        sort_by: str = "vote_average.desc",
+    ) -> str:
+        self._record_usage("discover_by_filters")
+        mtype = _normalize_media_type(media_type, allow_all=False)
+        if self._discover_media_fn is None:
+            return _dump_compact_json({"error": "当前环境未配置条件筛片能力"})
+        if mtype == "movie" and not self.cfg.include_movies:
+            return _dump_compact_json({"error": "当前配置已关闭电影推荐"})
+        if mtype == "tv" and not self.cfg.include_short_series:
+            return _dump_compact_json({"error": "当前配置已关闭短剧推荐"})
+
+        genre_map = _TMDB_MOVIE_GENRE_NAME_TO_ID if mtype == "movie" else _TMDB_TV_GENRE_NAME_TO_ID
+        raw_g = _clean_text(genre, 30)
+        genre_ids: List[str] = []
+        if raw_g:
+            for part in re.split(r"[,，/\s]+", raw_g):
+                p = part.strip().lower()
+                if not p:
+                    continue
+                if p.isdigit():
+                    genre_ids.append(p)
+                elif p in genre_map:
+                    genre_ids.append(genre_map[p])
+        with_genres = ",".join(dict.fromkeys(genre_ids))
+
+        raw_lang = _clean_text(language, 20).lower()
+        lang_code = _LANGUAGE_NAME_TO_ISO.get(raw_lang, raw_lang if len(raw_lang) == 2 and raw_lang.isalpha() else "")
+
+        yf = _clean_text(year_from, 8)[:4]
+        yt = _clean_text(year_to, 8)[:4]
+        yf_int = int(yf) if (len(yf) == 4 and yf.isdigit()) else 0
+        yf_date = f"{yf}-01-01" if yf_int > 0 else ""
+        yt_int = int(yt) if (len(yt) == 4 and yt.isdigit()) else 0
+
+        try:
+            req_rating = float(min_rating or 0.0)
+        except (TypeError, ValueError):
+            req_rating = 0.0
+        eff_rating = max(self.cfg.min_rating, min(9.5, req_rating)) if req_rating > 0 else self.cfg.min_rating
+
+        allowed_sorts = {"vote_average.desc", "popularity.desc", "primary_release_date.desc", "first_air_date.desc"}
+        sort_clean = str(sort_by or "vote_average.desc").strip()
+        if sort_clean not in allowed_sorts:
+            sort_clean = "vote_average.desc"
+        if mtype == "tv" and sort_clean == "primary_release_date.desc":
+            sort_clean = "first_air_date.desc"
+        if mtype == "movie" and sort_clean == "first_air_date.desc":
+            sort_clean = "primary_release_date.desc"
+
+        cache_key = f"{mtype}|{with_genres}|{lang_code}|{yf_date}|{yt_int}|{eff_rating:.1f}|{sort_clean}"
+        with self._lock:
+            cached = self._discover_cache.get(cache_key)
+        if cached is not None:
+            return _dump_compact_json(cached)
+
+        if not self._check_and_reserve_budget("discover_by_filters", self._max_discover_calls):
+            return _dump_compact_json(
+                {"status": "budget_exhausted", "message": "本轮条件筛片次数已达上限，请基于已有候选完成终选"}
+            )
+
+        try:
+            raw_list = self._discover_media_fn(mtype, with_genres, lang_code, yf_date, eff_rating, sort_clean) or []
+        except Exception as exc:  # noqa: BLE001
+            return _dump_compact_json({"error": f"TMDB 条件筛片失败 ({_safe_error_label(exc)})"})
+
+        items_out: List[Dict[str, Any]] = []
+        seen_ids: set[int] = set()
+        for rec in raw_list:
+            if not isinstance(rec, Mapping):
+                continue
+            cand = self._build_candidate_from_record(rec, mtype, channel="llm_pick")
+            if cand is None or cand.tmdb_id in seen_ids:
+                continue
+            seen_ids.add(cand.tmdb_id)
+            rel_d = parse_iso_date(cand.release_date)
+            if rel_d is None:
+                continue
+            if yf_int > 0 and rel_d.year < yf_int:
+                continue
+            if yt_int > 0 and rel_d.year > yt_int:
+                continue
+            already_known = is_already_known(cand, self.library_snap, self.mp_index)
+            if already_known:
+                continue
+            if not validate_release_and_quality(cand, self.cfg, today=self.today):
+                continue
+
+            eligible = False
+            note = ""
+            if mtype == "movie":
+                eligible = True
+                self._register_discovered(cand)
+            else:
+                note = "需先调 search_media_and_check_library 核验单季完结短剧"
+
+            row: Dict[str, Any] = {
+                "key": cand.candidate_key,
+                "title": cand.display_title,
+                "year": cand.year,
+                "media_type": mtype,
+                "rating": round(cand.vote_average, 1),
+                "votes": cand.vote_count,
+                "genres": list(cand.genres[:3]),
+                "eligible": eligible,
+            }
+            if note:
+                row["note"] = note
+            items_out.append(row)
+            if len(items_out) >= 8:
+                break
+
+        payload = {
+            "media_type": mtype,
+            "filters": {"genre": raw_g, "language": lang_code, "year_from": yf, "year_to": yt},
+            "count": len(items_out),
+            "items": items_out,
+        }
+        with self._lock:
+            self._discover_cache[cache_key] = payload
+        return _dump_compact_json(payload)
+
+    # ------------------------------------------------------------------
+    # 工具 8：查询电影系列全集顺序与入库状态（防误推中后段续集 / 精准补第 1 部）
+    # ------------------------------------------------------------------
+
+    def get_collection_works(self, tmdb_id: int) -> str:
+        self._record_usage("get_collection_works")
+        tid = parse_tmdb_id(tmdb_id)
+        if not tid:
+            return _dump_compact_json({"error": "tmdb_id 必须为正整数"})
+        if self._get_media_detail_fn is None or self._get_collection_fn is None:
+            return _dump_compact_json({"error": "当前环境未配置系列查询能力"})
+
+        with self._lock:
+            cached = self._collection_cache.get(tid)
+        if cached is not None:
+            return _dump_compact_json(cached)
+
+        if not self._check_and_reserve_budget("get_collection_works", self._max_collection_calls):
+            return _dump_compact_json({"status": "budget_exhausted", "message": "本轮系列查询次数已达上限"})
+
+        try:
+            detail = self._get_media_detail_fn(tid, "movie")
+        except Exception as exc:  # noqa: BLE001
+            return _dump_compact_json({"error": f"读取影片详情失败 ({_safe_error_label(exc)})"})
+
+        if not isinstance(detail, Mapping):
+            return _dump_compact_json({"error": f"未获取到 movie:{tid} 的 TMDB 详情"})
+
+        col = detail.get("belongs_to_collection")
+        col_id = parse_tmdb_id(col.get("id")) if isinstance(col, Mapping) else None
+        col_name = _clean_text(col.get("name"), 60) if isinstance(col, Mapping) else ""
+        if not col_id:
+            payload = {"tmdb_id": tid, "has_collection": False, "items": []}
+            with self._lock:
+                self._collection_cache[tid] = payload
+            return _dump_compact_json(payload)
+
+        try:
+            parts = self._get_collection_fn(col_id) or []
+        except Exception as exc:  # noqa: BLE001
+            return _dump_compact_json({"error": f"读取系列全集失败 ({_safe_error_label(exc)})"})
+
+        # 先识别家庭是否真的看过该系列中的任意一部，避免未看过前作的系列误享 sequel 宽松门槛与错误文案
+        watched_by_tid = {s.tmdb_id: s for s in self.library_snap.watched_movies if s.has_watched}
+        watched_seed_title = ""
+        watched_seed_date = ""
+        raw_parts: List[Mapping[str, Any]] = []
+        seen_raw_ids: set[int] = set()
+        for rec in parts:
+            if not isinstance(rec, Mapping):
+                continue
+            p_tid = parse_tmdb_id(rec.get("tmdb_id") or rec.get("id"))
+            if not p_tid or p_tid in seen_raw_ids:
+                continue
+            seen_raw_ids.add(p_tid)
+            raw_parts.append(rec)
+            if p_tid in watched_by_tid:
+                rd = _clean_text(rec.get("release_date"), 20)
+                if not watched_seed_title or (rd and rd > watched_seed_date):
+                    watched_seed_title = watched_by_tid[p_tid].title
+                    watched_seed_date = rd
+
+        has_watched_in_collection = bool(watched_seed_title) and self.cfg.include_sequels
+        part_channel = "sequel" if has_watched_in_collection else "llm_pick"
+
+        sortable: List[Tuple[str, DiscoveryCandidate]] = []
+        for rec in raw_parts:
+            cand = self._build_candidate_from_record(rec, "movie", channel=part_channel)
+            if cand is None:
+                continue
+            if has_watched_in_collection:
+                cand.source_seed_title = watched_seed_title
+                cand.is_later_sequel = bool(cand.release_date and watched_seed_date and cand.release_date > watched_seed_date)
+            else:
+                cand.is_later_sequel = False
+            sortable.append((cand.release_date or "9999-99-99", cand))
+
+        sortable.sort(key=lambda pair: (pair[0], pair[1].tmdb_id))
+        items_out: List[Dict[str, Any]] = []
+        for idx, (_rd, cand) in enumerate(sortable[:12], start=1):
+            already_known = is_already_known(cand, self.library_snap, self.mp_index)
+            eligible = (
+                not already_known
+                and self.cfg.include_movies
+                and parse_iso_date(cand.release_date) is not None
+                and validate_release_and_quality(cand, self.cfg, today=self.today)
+            )
+            if eligible:
+                self._register_discovered(cand)
+            items_out.append(
+                {
+                    "order": idx,
+                    "key": cand.candidate_key,
+                    "title": cand.display_title,
+                    "year": cand.year,
+                    "rating": round(cand.vote_average, 1),
+                    "votes": cand.vote_count,
+                    "in_library_or_mp": already_known,
+                    "eligible": eligible,
+                }
+            )
+
+        payload: Dict[str, Any] = {
+            "tmdb_id": tid,
+            "has_collection": True,
+            "collection_name": col_name,
+            "household_watched_series": has_watched_in_collection,
+            "total_parts": len(sortable),
+            "count": len(items_out),
+            "items": items_out,
+        }
+        if len(sortable) > len(items_out):
+            payload["truncated"] = True
+        with self._lock:
+            self._collection_cache[tid] = payload
+        return _dump_compact_json(payload)
+
+    # ------------------------------------------------------------------
+    # 工具 9：查豆瓣真实评分与口碑标签（中文观众排雷刚需）
+    # ------------------------------------------------------------------
+
+    def get_douban_info(
+        self,
+        title: str,
+        media_type: str = "movie",
+        year: str = "",
+        tmdb_id: int = 0,
+    ) -> str:
+        self._record_usage("get_douban_info")
+        q = _clean_text(title, 80)
+        mtype = _normalize_media_type(media_type, allow_all=False)
+        yr = _clean_text(year, 8)[:4]
+        if yr and not yr.isdigit():
+            yr = ""
+        tid = parse_tmdb_id(tmdb_id) or 0
+        if not q:
+            return _dump_compact_json({"error": "title 不能为空"})
+        if self._match_douban_fn is None:
+            return _dump_compact_json({"error": "当前环境未配置豆瓣查询能力"})
+
+        cache_key = f"{mtype}|{q.casefold()}|{yr}|{tid}"
+        with self._lock:
+            cached = self._douban_cache.get(cache_key)
+        if cached is not None:
+            return _dump_compact_json(cached)
+
+        if not self._check_and_reserve_budget("get_douban_info", self._max_douban_calls):
+            return _dump_compact_json({"status": "budget_exhausted", "message": "本轮豆瓣查询次数已达上限"})
+
+        imdb_hint = ""
+        if tid:
+            key = format_candidate_key(mtype, tid, 1 if mtype == "tv" else None)
+            with self._lock:
+                existing = self.shortlist_by_key.get(key) or self.discovered_candidates.get(key)
+                if existing is not None and existing.imdb_id:
+                    imdb_hint = existing.imdb_id
+
+        try:
+            info = self._match_douban_fn(q, mtype, yr, imdb_hint)
+        except Exception as exc:  # noqa: BLE001
+            return _dump_compact_json({"error": f"查询豆瓣口碑失败 ({_safe_error_label(exc)})"})
+
+        if not isinstance(info, Mapping) or not info:
+            return _dump_compact_json({"title": q, "found": False})
+
+        # 兼容 Frodo 接口（value/count/intro/genres/year）与豆瓣 v2 IMDb 接口（average/numRaters/summary/attrs）
+        rating_obj = info.get("rating")
+        db_val = 0.0
+        db_cnt = 0
+        if isinstance(rating_obj, Mapping):
+            raw_val = rating_obj.get("value")
+            if raw_val in (None, "", 0, "0"):
+                raw_val = rating_obj.get("average")
+            try:
+                db_val = float(raw_val or 0.0)
+            except (TypeError, ValueError):
+                db_val = 0.0
+            raw_cnt = rating_obj.get("count")
+            if raw_cnt in (None, "", 0):
+                raw_cnt = rating_obj.get("numRaters") or info.get("ratings_count")
+            try:
+                db_cnt = int(raw_cnt or 0)
+            except (TypeError, ValueError):
+                db_cnt = 0
+        elif rating_obj not in (None, "") and not isinstance(rating_obj, bool):
+            try:
+                db_val = float(rating_obj)
+            except (TypeError, ValueError):
+                db_val = 0.0
+        elif info.get("vote_average"):
+            try:
+                db_val = float(info.get("vote_average") or 0.0)
+            except (TypeError, ValueError):
+                db_val = 0.0
+
+        if db_cnt == 0 and info.get("ratings_count"):
+            try:
+                db_cnt = int(info.get("ratings_count") or 0)
+            except (TypeError, ValueError):
+                db_cnt = 0
+
+        if tid and db_val > 0:
+            key = format_candidate_key(mtype, tid, 1 if mtype == "tv" else None)
+            with self._lock:
+                existing = self.shortlist_by_key.get(key) or self.discovered_candidates.get(key)
+                if existing is not None:
+                    existing.douban_rating = max(existing.douban_rating, db_val)
+
+        attrs = info.get("attrs") if isinstance(info.get("attrs"), Mapping) else {}
+        genres_raw = info.get("genres") or attrs.get("movie_type") or []
+        genres = [_clean_text(g, 20) for g in genres_raw[:5] if _clean_text(g, 20)] if isinstance(genres_raw, list) else []
+        raw_year = info.get("year")
+        if not raw_year and isinstance(attrs.get("year"), list) and attrs.get("year"):
+            raw_year = attrs["year"][0]
+        intro_text = info.get("intro") or info.get("summary") or ""
+        payload: Dict[str, Any] = {
+            "found": True,
+            "douban_id": _clean_text(info.get("id"), 24),
+            "title": _clean_text(info.get("title") or info.get("alt_title") or q, 80),
+            "year": _clean_text(raw_year or yr, 8)[:4],
+            "douban_rating": round(db_val, 1),
+            "rating_count": db_cnt,
+            "genres": genres,
+            "card_subtitle": _clean_text(info.get("card_subtitle"), 100),
+            "intro": _clean_text(intro_text, 140),
+        }
+        with self._lock:
+            self._douban_cache[cache_key] = payload
+        return _dump_compact_json(payload)
+
+    # ------------------------------------------------------------------
+    # 工具 10：以片找片（查某部对味影片的 TMDB 高分关联推荐并验库）
+    # ------------------------------------------------------------------
+
+    def get_similar_works(self, tmdb_id: int, media_type: str = "movie") -> str:
+        self._record_usage("get_similar_works")
+        tid = parse_tmdb_id(tmdb_id)
+        mtype = _normalize_media_type(media_type, allow_all=False)
+        if not tid:
+            return _dump_compact_json({"error": "tmdb_id 必须为正整数"})
+        if self._get_similar_fn is None:
+            return _dump_compact_json({"error": "当前环境未配置相似推荐能力"})
+        if mtype == "movie" and not self.cfg.include_movies:
+            return _dump_compact_json({"error": "当前配置已关闭电影推荐"})
+        if mtype == "tv" and not self.cfg.include_short_series:
+            return _dump_compact_json({"error": "当前配置已关闭短剧推荐"})
+
+        cache_key = (mtype, tid)
+        with self._lock:
+            cached = self._similar_cache.get(cache_key)
+        if cached is not None:
+            return _dump_compact_json(cached)
+
+        if not self._check_and_reserve_budget("get_similar_works", self._max_similar_calls):
+            return _dump_compact_json({"status": "budget_exhausted", "message": "本轮以片找片次数已达上限"})
+
+        try:
+            raw_list = self._get_similar_fn(tid, mtype) or []
+        except Exception as exc:  # noqa: BLE001
+            return _dump_compact_json({"error": f"查询关联影片失败 ({_safe_error_label(exc)})"})
+
+        items_out: List[Dict[str, Any]] = []
+        seen_ids: set[int] = set()
+        for rec in raw_list:
+            if not isinstance(rec, Mapping):
+                continue
+            cand = self._build_candidate_from_record(rec, mtype, channel="seed_movie" if mtype == "movie" else "seed_short_series")
+            if cand is None or cand.tmdb_id == tid or cand.tmdb_id in seen_ids:
+                continue
+            seen_ids.add(cand.tmdb_id)
+            if parse_iso_date(cand.release_date) is None:
+                continue
+            if is_already_known(cand, self.library_snap, self.mp_index):
+                continue
+            if not validate_release_and_quality(cand, self.cfg, today=self.today):
+                continue
+
+            eligible = False
+            note = ""
+            if mtype == "movie" and self.cfg.include_movies:
+                eligible = True
+                self._register_discovered(cand)
+            elif mtype == "tv" and self.cfg.include_short_series:
+                note = "需先调 search_media_and_check_library 核验单季完结短剧"
+            else:
+                continue
+
+            row: Dict[str, Any] = {
+                "key": cand.candidate_key,
+                "title": cand.display_title,
+                "year": cand.year,
+                "media_type": mtype,
+                "rating": round(cand.vote_average, 1),
+                "votes": cand.vote_count,
+                "genres": list(cand.genres[:3]),
+                "eligible": eligible,
+            }
+            if note:
+                row["note"] = note
+            items_out.append(row)
+            if len(items_out) >= 8:
+                break
+
+        payload = {"anchor_tmdb_id": tid, "media_type": mtype, "count": len(items_out), "items": items_out}
+        with self._lock:
+            self._similar_cache[cache_key] = payload
+        return _dump_compact_json(payload)
+
+    # ------------------------------------------------------------------
     # 工具定义与分发（供有界循环调用）
     # ------------------------------------------------------------------
 
@@ -917,6 +1436,86 @@ class CuratorToolRuntime:
                 },
             },
         ]
+        if self._discover_media_fn is not None:
+            specs.append(
+                {
+                    "name": "discover_by_filters",
+                    "description": (
+                        "按题材、语种/地区、年代区间与最低评分实时筛选 TMDB 库外高分影片并自动验库去重，"
+                        "适合定向深挖日韩/欧洲/新片等冷门圈层（电影结果 eligible=true 可直接选入 picks）。"
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "media_type": {"type": "string", "enum": ["movie", "tv"], "default": "movie", "description": "电影(movie)或剧集(tv)"},
+                            "genre": {"type": "string", "default": "", "description": "可选题材名，如 科幻、悬疑、喜剧、犯罪、动画"},
+                            "language": {"type": "string", "default": "", "description": "可选语种/地区，如 日语、韩语、法语、中文、英语"},
+                            "year_from": {"type": "string", "default": "", "description": "可选起始年份，如 2020"},
+                            "year_to": {"type": "string", "default": "", "description": "可选截止年份，如 2026"},
+                            "min_rating": {"type": "number", "default": 0.0, "description": "可选最低评分（0 表示沿用配置门槛）"},
+                            "sort_by": {
+                                "type": "string",
+                                "enum": ["vote_average.desc", "popularity.desc", "primary_release_date.desc"],
+                                "default": "vote_average.desc",
+                                "description": "排序方式",
+                            },
+                        },
+                    },
+                }
+            )
+        if self._get_collection_fn is not None and self._get_media_detail_fn is not None:
+            specs.append(
+                {
+                    "name": "get_collection_works",
+                    "description": (
+                        "查询某部电影所属系列的全部作品顺序与入库状态，避免误订家里没看过前作的第 2/3 部续集，"
+                        "或精准改订该系列缺失的第 1 部。"
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "tmdb_id": {"type": "integer", "description": "电影的 TMDB 数值 ID"},
+                        },
+                        "required": ["tmdb_id"],
+                    },
+                }
+            )
+        if self._match_douban_fn is not None:
+            specs.append(
+                {
+                    "name": "get_douban_info",
+                    "description": (
+                        "查询某部电影或剧集的豆瓣真实评分、评价人数与口碑短评摘要，避免 TMDB 评分与中文口碑割裂导致踩雷。"
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "title": {"type": "string", "description": "影片中文名或原名"},
+                            "media_type": {"type": "string", "enum": ["movie", "tv"], "default": "movie", "description": "电影(movie)或剧集(tv)"},
+                            "year": {"type": "string", "default": "", "description": "可选年份"},
+                            "tmdb_id": {"type": "integer", "default": 0, "description": "可选 TMDB 数值 ID（传入可自动关联 IMDb 提高匹配率）"},
+                        },
+                        "required": ["title"],
+                    },
+                }
+            )
+        if self._get_similar_fn is not None:
+            specs.append(
+                {
+                    "name": "get_similar_works",
+                    "description": (
+                        "以片找片：根据某部对味影片的 TMDB ID 实时查同类高分关联推荐并自动验库去重。"
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "tmdb_id": {"type": "integer", "description": "参考影片的 TMDB 数值 ID"},
+                            "media_type": {"type": "string", "enum": ["movie", "tv"], "default": "movie", "description": "电影(movie)或剧集(tv)"},
+                        },
+                        "required": ["tmdb_id"],
+                    },
+                }
+            )
         if self.cfg.llm_pt_check_enabled and self._check_pt_fn is not None:
             specs.append(
                 {
@@ -1008,6 +1607,32 @@ class CuratorToolRuntime:
                 return self.web_search(
                     query=str(safe_args.get("query") or ""),
                     max_results=safe_args.get("max_results", 4),  # type: ignore[arg-type]
+                )
+            if tool_name == "discover_by_filters":
+                return self.discover_by_filters(
+                    media_type=str(safe_args.get("media_type") or "movie"),
+                    genre=str(safe_args.get("genre") or ""),
+                    language=str(safe_args.get("language") or ""),
+                    year_from=str(safe_args.get("year_from") or ""),
+                    year_to=str(safe_args.get("year_to") or ""),
+                    min_rating=safe_args.get("min_rating", 0.0),  # type: ignore[arg-type]
+                    sort_by=str(safe_args.get("sort_by") or "vote_average.desc"),
+                )
+            if tool_name == "get_collection_works":
+                return self.get_collection_works(
+                    tmdb_id=safe_args.get("tmdb_id"),  # type: ignore[arg-type]
+                )
+            if tool_name == "get_douban_info":
+                return self.get_douban_info(
+                    title=str(safe_args.get("title") or ""),
+                    media_type=str(safe_args.get("media_type") or "movie"),
+                    year=str(safe_args.get("year") or ""),
+                    tmdb_id=safe_args.get("tmdb_id", 0),  # type: ignore[arg-type]
+                )
+            if tool_name == "get_similar_works":
+                return self.get_similar_works(
+                    tmdb_id=safe_args.get("tmdb_id"),  # type: ignore[arg-type]
+                    media_type=str(safe_args.get("media_type") or "movie"),
                 )
             return _dump_compact_json({"error": f"未知只读工具: {tool_name}"})
         except Exception as exc:  # noqa: BLE001
@@ -1194,8 +1819,9 @@ async def run_tool_assisted_llm(
     deadline = time.monotonic() + max(30.0, total_timeout)
     rounds_used = 0
     total_rounds = max(2, max_rounds)
-    # 异步层先串行排队 PT 站查询，再单独起每条调用的 wait_for 计时器，彻底避免并行 PT 调用连环误超时
+    # 异步层串行排队 PT 站与豆瓣查询，再单独起每条调用的 wait_for 计时器，防刷站/限流与连环误超时
     pt_sem = asyncio.Semaphore(1)
+    douban_sem = asyncio.Semaphore(1)
 
     for round_idx in range(total_rounds):
         if stop_event is not None and stop_event.is_set():
@@ -1285,6 +1911,10 @@ async def run_tool_assisted_llm(
             if cname == "check_pt_availability":
                 async with pt_sem:
                     out_str = await _run_dispatch(cname, cargs, pt_tool_timeout)
+                return cid, cname, out_str
+            if cname == "get_douban_info":
+                async with douban_sem:
+                    out_str = await _run_dispatch(cname, cargs, default_tool_timeout)
                 return cid, cname, out_str
             out_str = await _run_dispatch(cname, cargs, default_tool_timeout)
             return cid, cname, out_str

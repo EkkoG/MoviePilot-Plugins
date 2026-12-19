@@ -2059,37 +2059,39 @@ def build_llm_prompt(
     """构造第三阶段宽漏斗语义排雷与终选编排提示词（支持 60+ 候选宽漏斗紧凑编码与只读工具深查）。"""
     rhythm = calendar or build_calendar_rhythm()
     if tools_enabled:
-        tool_guidance_parts = [
-            "你拥有只读查询工具，可在 2-4 轮内按需并行调用后再定最终名单（无需穷举所有候选）：",
-            "a) 对宽漏斗里拿不准是否踩雷、或想写准推荐理由的 3-6 部头部候选，调用 get_media_detail 看完整简介、导演、编剧与主演；",
-            "b) 若发现某个被冷落的口味圈层或导演缺口在候选池里缺好片，可调用 search_media_and_check_library 或 get_person_works 实时查 TMDB 并验库（返回 eligible=true 的新 key 可直接选入 picks）；",
-            "c) 需要确认家庭某题材/弃剧/近期已淘细账时，可调用 query_library_taste（纯内存零延迟）；",
-        ]
-        if web_search_enabled:
-            tool_guidance_parts.append(
-                "d) 遇到 2025-2026 新片或争议剧集不确定口碑/是否烂尾时，可调用 web_search 联网核实；"
-            )
-        if pt_check_enabled:
-            tool_guidance_parts.append(
-                "e) 强烈建议在最终落笔前，对准备排在最前面的 4-6 部终选候选调用 check_pt_availability 核查 PT 站是否有有效做种资源（优先挑选 downloadable=true 且做种健康的片，避免订了半个月下不来）。"
-            )
-        tool_guidance = (
-            "\n" + "".join(tool_guidance_parts)
-            + "\n允许使用候选列表中存在的 key，以及本轮通过工具验证为 eligible=true 且未入库的新 key。"
+        pt_step = (
+            "3) 落笔前查种：强烈建议对最终拟排在前 4-6 位的候选调用 check_pt_availability，优先挑选 downloadable=true 且做种健康的片（避免订了半个月下不来）；\n"
+            if pt_check_enabled
+            else ""
+        )
+        web_hint = "或对 2025-2026 新片调用 web_search 核实口碑/是否烂尾" if web_search_enabled else ""
+        pt_reason_hint = "、中字/4K 有种" if pt_check_enabled else ""
+        system_prompt = (
+            "你是家庭影音库的宽漏斗质检与选片主编。你不仅拿到了最多 65 部的宽漏斗候选列表，还拥有一组只读查询工具，可在 2-4 轮内按需并行调用、查证后再定最终名单：\n"
+            "推荐工作流（简洁高效，切忌穷举查全池）：\n"
+            "1) 初筛与查缺：扫一眼 candidates、calendar（周末/季节/节日观影节奏）、taste_clusters、avoid_patterns 和 recently_subscribed_14d；若发现某个被冷落的口味圈层或导演缺口在候选池里缺好片，可用 discover_by_filters（按题材/语种/年代现筛 TMDB）、get_similar_works（以片找片）、get_person_works（按导演/演员查全作）或 search_media_and_check_library 现挖库外佳作（返回 eligible=true 的新 key 可直接选入 picks）；需要核对片库细账时可调 query_library_taste；\n"
+            "2) 排雷与核实：对拿不准或准备重点推荐的 3-6 部头部候选，调用 get_media_detail 看完整简介/导演/编剧/主演；遇到系列电影调用 get_collection_works 核实顺序与入库情况（若家里没看过前作，直接改选该系列第 1 部或排掉该续集）；调用 get_douban_info 核实豆瓣真实评分与口碑"
+            + (f"（{web_hint}）" if web_hint else "")
+            + "，把总集篇/回顾剪辑/命中雷区/口碑崩塌的陷阱条目 key 列入 rejected；\n"
+            + pt_step
+            + "最终回复请严格输出 JSON 对象，不要输出代码块以外的任何文字，格式："
+            '{"rejected": ["陷阱key"], "picks": [{"key": "候选key", "cluster": "所属口味圈层", "reason": "不超过35字的中文推荐理由"}]}。\n'
+            "规则：请从候选列表中挑选最多 pick_count 部最值得今天加入订阅的作品，并严格按推荐优先级从高到低排序（前排为核心推荐，后排作顺位替补）；"
+            "picks 只允许使用 candidates 中存在的 key 或本轮工具返回 eligible=true 且未入库的新 key；"
+            "同一来源种子或同一主类型尽量不要重复，优先照顾近期被冷落的口味圈层与跨圈层宝藏；"
+            f"推荐理由请引用真实查到的亮点（如导演、豆瓣口碑、系列前作{pt_reason_hint}），简洁说人话，不要使用表情符号。"
         )
     else:
-        tool_guidance = "只允许使用候选列表中存在的 key；"
-
-    system_prompt = (
-        "你是家庭影音库的宽漏斗质检与选片主编。请从给定大候选池中完成两项任务："
-        "1) 语义排雷：把明显的陷阱条目（如总集篇/回顾剪辑/演唱会、库里没看过前作却冒出的中后段续集、命中 avoid_patterns 雷区的作品）的 key 列入 rejected；"
-        "2) 跨圈层终选排序：结合家庭口味圈层、近 14 天已淘片单（避免连续撞风格）、周末/工作日观影节奏，挑选最值得今天加入订阅的 pick_count 部作品并按推荐优先级排序。"
-        f"{tool_guidance}"
-        "最终回复请严格输出 JSON 对象，不要输出代码块以外的任何文字，格式："
-        '{"rejected": ["陷阱key"], "picks": [{"key": "候选key", "cluster": "所属口味圈层", "reason": "不超过35字的中文推荐理由"}]}。'
-        "同一来源种子或同一主类型尽量不要重复，优先照顾近期被冷落的口味圈层与跨圈层宝藏；"
-        "推荐理由简洁说人话、点明适合谁以及为什么值得今天看，不要使用表情符号。"
-    )
+        system_prompt = (
+            "你是家庭影音库的宽漏斗质检与选片主编。请从给定大候选池中完成两项任务："
+            "1) 语义排雷：把明显的陷阱条目（如总集篇/回顾剪辑/演唱会、库里没看过前作却冒出的中后段续集、命中 avoid_patterns 雷区的作品）的 key 列入 rejected；"
+            "2) 跨圈层终选排序：结合家庭口味圈层、近 14 天已淘片单（避免连续撞风格）、周末/工作日观影节奏，挑选最值得今天加入订阅的 pick_count 部作品并按推荐优先级排序。"
+            "只允许使用候选列表中存在的 key；"
+            "最终回复请严格输出 JSON 对象，不要输出代码块以外的任何文字，格式："
+            '{"rejected": ["陷阱key"], "picks": [{"key": "候选key", "cluster": "所属口味圈层", "reason": "不超过35字的中文推荐理由"}]}。'
+            "同一来源种子或同一主类型尽量不要重复，优先照顾近期被冷落的口味圈层与跨圈层宝藏；"
+            "推荐理由简洁说人话、点明适合谁以及为什么值得今天看，不要使用表情符号。"
+        )
     items_payload = []
     for c in shortlist:
         row: dict[str, Any] = {
@@ -2115,7 +2117,8 @@ def build_llm_prompt(
             row["u"] = c.matched_user_count
         if c.media_type == "tv" and c.episode_count > 0:
             row["eps"] = c.episode_count
-        if c.overview:
+        # 有工具时不在 65 部宽漏斗里平铺碎片化简介，节省数千 token 留给按需调用的 get_media_detail / get_douban_info
+        if c.overview and not tools_enabled:
             row["ov"] = c.overview[:65]
         items_payload.append(row)
 
