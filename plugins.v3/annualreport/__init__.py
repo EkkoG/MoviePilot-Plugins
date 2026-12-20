@@ -559,28 +559,44 @@ class AnnualReport(_PluginBase):
             s_cur = [s for s in all_sessions if s["year"] == year]
             s_prev = [s for s in all_sessions if s["year"] == year - 1]
 
-            # 融合 MoviePilot 本年自动整理 / 下载 / 完结订阅战绩（仅管理员全局，仅常规影剧库）
+            # 融合 MoviePilot 本年自动整理 / 下载 / 完结订阅战绩（仅管理员全局，仅常规影剧库，支持缓存加速重渲）
             mp_ops: Optional[Dict[str, Any]] = None
             if mode == "main" and include_mp_ops:
                 self._set_progress("管线融合", "正在汇总 MoviePilot 年度整理、下载与订阅转化数据...")
+                mp_cache_file = cache_dir / "mp_ops_cache.json"
                 if mp_ops_override is not None:
                     mp_ops = mp_ops_override
                 else:
-                    watched_titles: set[str] = set()
-                    watched_first_dates: Dict[str, str] = {}
-                    for s in sorted(s_cur, key=lambda x: x["start"]):
-                        t = str((s.get("resolved") or {}).get("title") or "").strip()
-                        if t:
-                            watched_titles.add(t)
-                            tlow = t.lower()
-                            if tlow not in watched_first_dates:
-                                watched_first_dates[tlow] = str(s.get("date_str") or "")
-                    mp_ops = collect_mp_ops_stats(
-                        year=year,
-                        watched_titles=watched_titles,
-                        watched_first_dates=watched_first_dates,
-                        stop_event=self._stop_event,
-                    )
+                    if not refresh_data and mp_cache_file.exists():
+                        try:
+                            import json as _json
+                            cached_mp = _json.loads(mp_cache_file.read_text(encoding="utf-8"))
+                            if isinstance(cached_mp, dict) and cached_mp.get("has_data"):
+                                mp_ops = cached_mp
+                        except Exception:
+                            mp_ops = None
+                    if mp_ops is None:
+                        watched_titles: set[str] = set()
+                        watched_first_dates: Dict[str, str] = {}
+                        for s in sorted(s_cur, key=lambda x: x["start"]):
+                            t = str((s.get("resolved") or {}).get("title") or "").strip()
+                            if t:
+                                watched_titles.add(t)
+                                tlow = t.lower()
+                                if tlow not in watched_first_dates:
+                                    watched_first_dates[tlow] = str(s.get("date_str") or "")
+                        mp_ops = collect_mp_ops_stats(
+                            year=year,
+                            watched_titles=watched_titles,
+                            watched_first_dates=watched_first_dates,
+                            stop_event=self._stop_event,
+                        )
+                        if mp_ops and mp_ops.get("has_data"):
+                            try:
+                                from .collector import _atomic_write_json
+                                _atomic_write_json(mp_cache_file, mp_ops)
+                            except Exception:
+                                pass
                 if mp_ops and mp_ops.get("has_data"):
                     report["global"]["mp_ops"] = mp_ops
 
