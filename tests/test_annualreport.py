@@ -1,0 +1,531 @@
+"""AnnualReport MoviePilot v3 插件单元测试。
+
+覆盖：
+- Emby REST URL 标准化、密钥脱敏、trust_env=False
+- 主库与 18+ 分析器（含中英文 Emby ActivityLog 混合解析）
+- 15 个只读调研工具（含 MP 管线转化率、并发多厅、隐私严格隔离、3 题自测与 24h 纪念卡）
+- 运行时工具调用两阶段编排（LangChain bind_tools + 降级单轮 + 熔断兜底 + 原子缓存）
+- Jinja2 DictLoader 双套离线渲染（0 外链、0 重复 ID、0 跨用户泄露、有效 JS）
+- 插件生命周期、Vuetify UI/表单、路径穿越阻断与 ZIP 打包
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+import importlib.util
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import types
+from types import SimpleNamespace
+import zipfile
+
+import pytest
+
+_PLUGIN_DIR = Path(__file__).resolve().parents[1] / "plugins.v3" / "annualreport"
+
+
+def _load_mod(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# 1) 纯 Python 模块独立加载（零宿主依赖）
+_pkg = types.ModuleType("annualreport_testpkg")
+_pkg.__path__ = [str(_PLUGIN_DIR)]  # type: ignore[attr-defined]
+sys.modules["annualreport_testpkg"] = _pkg
+
+collector = _load_mod("annualreport_testpkg.collector", _PLUGIN_DIR / "collector.py")
+analyzer_main = _load_mod("annualreport_testpkg.analyzer_main", _PLUGIN_DIR / "analyzer_main.py")
+analyzer_18 = _load_mod("annualreport_testpkg.analyzer_18", _PLUGIN_DIR / "analyzer_18.py")
+report_tools = _load_mod("annualreport_testpkg.report_tools", _PLUGIN_DIR / "report_tools.py")
+templates_main = _load_mod("annualreport_testpkg.templates_main", _PLUGIN_DIR / "templates_main.py")
+templates_18 = _load_mod("annualreport_testpkg.templates_18", _PLUGIN_DIR / "templates_18.py")
+renderer = _load_mod("annualreport_testpkg.renderer", _PLUGIN_DIR / "renderer.py")
+composer = _load_mod("annualreport_testpkg.composer", _PLUGIN_DIR / "composer.py")
+
+
+def _sample_main_snapshot() -> dict:
+    return {
+        "collected_at": "2026-12-20T08:00:00+00:00",
+        "server": {"name": "涌的Emby", "version": "4.8.11.0"},
+        "users": [
+            {"id": "u1", "name": "alice", "is_admin": True, "last_activity": "2026-12-20T01:00:00Z"},
+            {"id": "u2", "name": "bob", "is_admin": False, "last_activity": "2026-12-19T14:00:00Z"},
+        ],
+        "movies": [
+            {
+                "id": "m1", "name": "星际穿越", "original_title": "Interstellar", "type": "Movie",
+                "year": 2014, "rating": 8.7, "runtime_ticks": 101400000000,
+                "genres": ["科幻", "剧情"],
+                "people": [{"name": "诺兰", "type": "Director"}, {"name": "马修", "type": "Actor"}],
+                "studios": ["Paramount"], "locations": ["United States of America"],
+                "date_created": "2026-01-10T10:00:00Z", "path": "/media/movies/other/星际穿越 (2014)/a.strm",
+                "has_poster": True, "has_backdrop": True,
+            },
+            {
+                "id": "m2", "name": "盗梦空间", "original_title": "Inception", "type": "Movie",
+                "year": 2010, "rating": 8.8, "runtime_ticks": 88800000000,
+                "genres": ["科幻", "动作"],
+                "people": [{"name": "诺兰", "type": "Director"}, {"name": "小李", "type": "Actor"}],
+                "studios": ["WB"], "locations": ["United States of America"],
+                "date_created": "2025-12-01T10:00:00Z", "path": "/media/movies/other/盗梦空间 (2010)/a.strm",
+                "has_poster": True, "has_backdrop": True,
+            },
+        ],
+        "series": [
+            {
+                "id": "s1", "name": "凡人修仙传", "original_title": "", "type": "Series",
+                "year": 2020, "rating": 8.9, "runtime_ticks": 0,
+                "genres": ["动画", "奇幻"],
+                "people": [{"name": "杨默", "type": "Actor"}],
+                "studios": ["Bilibili"], "locations": ["China"],
+                "date_created": "2025-12-01T00:00:00Z", "path": "/media/serials/chinese-cartoon/凡人修仙传",
+                "has_poster": True, "has_backdrop": True,
+            }
+        ],
+        "episodes": [
+            {"id": f"e{i}", "name": f"第 {i} 集", "series_id": "s1", "series_name": "凡人修仙传", "season_num": 1, "episode_num": i, "runtime_ticks": 12000000000}
+            for i in range(1, 21)
+        ],
+        "activity_logs": [
+            # Chinese Emby playback events for alice (TV + mobile handoff + concurrent with bob)
+            {"id": 1, "type": "VideoPlayback", "name": "alice 在 SHIELD 上开始播放 星际穿越", "date": "2026-01-10T12:00:00Z"},
+            {"id": 2, "type": "VideoPlaybackStopped", "name": "alice 在 SHIELD 上停止播放 星际穿越", "date": "2026-01-10T14:00:00Z"},
+            {"id": 3, "type": "VideoPlayback", "name": "alice 在 iPhone 上开始播放 星际穿越", "date": "2026-01-10T15:00:00Z"},
+            {"id": 4, "type": "VideoPlaybackStopped", "name": "alice 在 iPhone 上停止播放 星际穿越", "date": "2026-01-10T15:40:00Z"},
+            {"id": 5, "type": "VideoPlayback", "name": "alice 在 iPad 上开始播放 凡人修仙传 - 第 1 集", "date": "2026-05-17T13:00:00Z"},
+            {"id": 6, "type": "VideoPlaybackStopped", "name": "alice 在 iPad 上停止播放 凡人修仙传 - 第 1 集", "date": "2026-05-17T13:20:00Z"},
+            {"id": 7, "type": "VideoPlayback", "name": "alice 在 iPad 上开始播放 凡人修仙传 - 第 2 集", "date": "2026-05-17T13:21:00Z"},
+            {"id": 8, "type": "VideoPlaybackStopped", "name": "alice 在 iPad 上停止播放 凡人修仙传 - 第 2 集", "date": "2026-05-17T13:41:00Z"},
+            {"id": 9, "type": "VideoPlayback", "name": "alice 在 SHIELD 上开始播放 盗梦空间", "date": "2026-06-15T13:00:00Z"},
+            {"id": 10, "type": "VideoPlaybackStopped", "name": "alice 在 SHIELD 上停止播放 盗梦空间", "date": "2026-06-15T15:00:00Z"},
+            # English Emby playback events for bob (concurrent at 2026-05-17 21:00 UTC+8!)
+            {"id": 11, "type": "VideoPlayback", "name": "bob is playing 星际穿越 on Apple TV", "date": "2026-05-17T12:50:00Z"},
+            {"id": 12, "type": "VideoPlaybackStopped", "name": "bob has finished playing 星际穿越 on Apple TV", "date": "2026-05-17T14:20:00Z"},
+        ],
+        "user_played": {
+            "alice": [{"id": "m_manual", "type": "Movie", "name": "2001太空漫游", "series_id": "", "series_name": ""}],
+            "bob": [],
+        },
+        "user_favorites": {
+            "alice": [{"id": "m_fav", "type": "Movie", "name": "蝙蝠侠：黑暗骑士"}],
+            "bob": [],
+        },
+    }
+
+
+def _sample_18_snapshot() -> dict:
+    return {
+        "collected_at": "2026-12-20T08:00:00+00:00",
+        "server": {"name": "Emby18", "version": "4.8.11.0"},
+        "users": [{"id": "u1", "name": "alice", "is_admin": True, "last_activity": "2026-12-20T01:00:00Z"}],
+        "boxsets": {"镇库神作": ["v1", "v2"]},
+        "movies": [
+            {
+                "id": "v1", "name": "IPX-580 经典剧情 中文字幕", "original_title": "", "year": 2021,
+                "rating": 8.5, "critic_rating": None, "runtime_ticks": 72000000000,
+                "genres": ["剧情", "无码破解", "中文字幕"], "tags": [],
+                "studios": ["IDEA POCKET"], "actresses": ["楓カレン"],
+                "date_created": "2026-01-05T10:00:00Z", "path": "/jav/IPX-580-UC.strm",
+                "has_thumb": True, "has_primary": True,
+            },
+            {
+                "id": "v2", "name": "SSIS-816 梦幻共演", "original_title": "", "year": 2023,
+                "rating": 8.2, "critic_rating": None, "runtime_ticks": 72000000000,
+                "genres": ["剧情", "中文字幕"], "tags": [],
+                "studios": ["S1"], "actresses": ["楓カレン", "miru"],
+                "date_created": "2026-01-01T10:00:00Z", "path": "/jav/SSIS-816-C.strm",
+                "has_thumb": True, "has_primary": True,
+            },
+        ],
+        "activity_logs": [
+            {"id": 1, "type": "VideoPlayback", "name": "alice 在 iPhone 上开始播放 IPX-580", "date": "2026-01-05T16:00:00Z"},
+            {"id": 2, "type": "VideoPlaybackStopped", "name": "alice 在 iPhone 上停止播放 IPX-580", "date": "2026-01-05T16:12:00Z"},
+            {"id": 3, "type": "VideoPlayback", "name": "alice 在 iPhone 上开始播放 SSIS-816", "date": "2026-02-02T17:00:00Z"},
+            {"id": 4, "type": "VideoPlaybackStopped", "name": "alice 在 iPhone 上停止播放 SSIS-816", "date": "2026-02-02T17:00:40Z"},
+            {"id": 5, "type": "VideoPlayback", "name": "alice 在 iPhone 上开始播放 IPX-580", "date": "2026-02-02T17:02:00Z"},
+            {"id": 6, "type": "VideoPlaybackStopped", "name": "alice 在 iPhone 上停止播放 IPX-580", "date": "2026-02-02T17:15:00Z"},
+        ],
+        "user_played": {},
+        "user_favorites": {},
+    }
+
+
+def test_url_normalization_and_secret_redaction():
+    assert collector.normalize_emby_base_url("192.168.1.10:8096/") == "http://192.168.1.10:8096"
+    assert collector.normalize_emby_base_url("https://emby.demo/emby/") == "https://emby.demo"
+    assert collector.sanitize_secret_text("failed token=secret123456!", ["secret123456"]) == "failed token=***!"
+    client = collector.EmbyReportClient("192.168.1.10:8096", "secret123456")
+    assert client._session.trust_env is False
+    client.close()
+
+
+def test_analyzers_cn_en_and_15_tools_privacy_isolation():
+    snap = _sample_main_snapshot()
+    report = analyzer_main.analyze_snapshot(snap, year=2026, min_user_minutes=5.0)
+    assert set(report["users"].keys()) == {"alice", "bob"}
+    # English ActivityLog for bob was parsed cleanly
+    assert report["users"]["bob"]["total_hours"] == 1.5
+
+    all_s, _ = analyzer_main.extract_sessions(snap, analyzer_main.CatalogIndex(snap))
+    s_cur = [s for s in all_s if s["year"] == 2026]
+    report["global"]["mp_ops"] = {
+        "has_data": True, "year": 2026, "transfer_total": 120, "transfer_success": 118,
+        "transfer_success_pct": 98.3, "volume_label": "1.5 TB", "download_total": 80,
+        "sub_completed_total": 12, "ingested_unique_titles": 30, "watched_ingested_count": 18,
+        "conversion_pct": 60.0, "untouched_pct": 40.0, "untouched_samples": ["冷门片"],
+        "sub_conversion_pct": 75.0, "top_sites": [{"name": "MTeam", "count": 50}],
+        "top_categories": [{"name": "电影", "count": 40}], "peak_ingest_month": {"month": 5, "count": 20},
+    }
+
+    # Global toolbox has all admin tools including mp_pipeline + concurrent_moments
+    tb_g = report_tools.ReportToolbox(
+        kind="main", scope="global", scope_user=None, year=2026,
+        report=report, sessions_cur=s_cur, sessions_prev=[], snapshot=snap,
+    )
+    g_names = {t["name"] for t in tb_g.tool_schemas()}
+    assert {"get_concurrent_moments", "get_mp_pipeline_insights", "compare_users", "get_library_health"} <= g_names
+    cm = tb_g.call_tool("get_concurrent_moments", {})
+    assert cm["has_data"] is True and cm["peak_concurrency"] == 2
+    assert tb_g.call_tool("get_mp_pipeline_insights", {})["transfer_total"] == 120
+
+    # User toolbox MUST NOT register or allow admin tools, and MUST NOT see bob's data
+    tb_u = report_tools.ReportToolbox(
+        kind="main", scope="user", scope_user="alice", year=2026,
+        report=report, sessions_cur=s_cur, sessions_prev=[], snapshot=snap,
+    )
+    u_names = {t["name"] for t in tb_u.tool_schemas()}
+    assert "get_concurrent_moments" not in u_names
+    assert "get_mp_pipeline_insights" not in u_names
+    assert "compare_users" not in u_names
+    assert "error" in tb_u.call_tool("get_concurrent_moments", {})
+    assert "error" in tb_u.call_tool("get_mp_pipeline_insights", {})
+    assert tb_u.call_tool("search_sessions", {"month": "五月"})["matched_count"] >= 0  # malformed arg safe
+
+    sc = tb_u.build_share_card_data({"persona_title": "测试", "hero_headline": "测试", "closing_letter": "寄语"})
+    assert len(sc["hourly_bars"]) == 24
+    assert re.fullmatch(r"sr-main-user-[0-9a-f]{10}", sc["card_id"])
+
+
+def test_emby18_share_card_hit_rate_and_render(tmp_path: Path):
+    snap = _sample_18_snapshot()
+    report = analyzer_18.analyze_emby18_snapshot(snap, year=2026, min_user_minutes=2.0)
+    all_s, _ = analyzer_18.extract_sessions18(snap, analyzer_18.Catalog18Index(snap))
+    s_cur = [s for s in all_s if s["year"] == 2026]
+    tb = report_tools.ReportToolbox(
+        kind="emby18", scope="user", scope_user="alice", year=2026,
+        report=report, sessions_cur=s_cur, sessions_prev=[], snapshot=snap,
+    )
+    sc = tb.build_share_card_data({"persona_title": "暗夜测试", "hero_headline": "测试", "closing_letter": "寄语"})
+    assert len(sc["hourly_bars"]) == 24
+    hit_stat = [x for x in sc["stats"] if x["k"] == "一击命中"][0]
+    assert hit_stat["v"] == "50.0%"  # 1 of 2 bursts hit on first open
+
+    fb = composer._build_fact_bundle(tb)
+    raw_sb = {
+        "theme_mood": "noir_rose", "persona_title": "暗夜试映官", "hero_headline": "凌晨档案",
+        "hero_deck": "测试导语。",
+        "sections": [{"kicker": "第一章", "title": "光谱与取证", "lead": "段落。", "blocks": [
+            {"widget": "trait_spectrum"},
+            {"widget": "behavior_forensics"},
+            {"widget": "next_prescription"},
+            {"widget": "share_card"},
+        ]}],
+        "closing_letter": "明年见。",
+    }
+    report["users"]["alice"]["storyboard"] = composer.hydrate_storyboard(raw_sb, tb, fb, kind="emby18", scope="user")
+    written = renderer.write_all_emby18_reports(report, {}, tmp_path)
+    idx_html = (tmp_path / "index.html").read_text(encoding="utf-8")
+    assert 'href="admin18_2026.html"' in idx_html
+    user_html = (tmp_path / written["users"][0]["rel_path"]).read_text(encoding="utf-8")
+    assert "无码/破解占 100%" in user_html
+    assert len(re.findall(r'class="sp-wave-bar"', user_html)) == 24
+    assert 'id="privacy-toggle" class="privacy-checkbox" checked' in user_html
+
+
+def test_composer_runtime_tool_calling_and_cache(tmp_path: Path):
+    snap = _sample_main_snapshot()
+    report = analyzer_main.analyze_snapshot(snap, year=2026, min_user_minutes=5.0)
+    all_s, _ = analyzer_main.extract_sessions(snap, analyzer_main.CatalogIndex(snap))
+    s_cur = [s for s in all_s if s["year"] == 2026]
+    report["global"]["mp_ops"] = {
+        "has_data": True, "year": 2026, "transfer_total": 50, "transfer_success": 50,
+        "transfer_success_pct": 100.0, "volume_label": "800 GB", "download_total": 30,
+        "sub_completed_total": 5, "ingested_unique_titles": 10, "watched_ingested_count": 6,
+        "conversion_pct": 60.0, "untouched_pct": 40.0, "untouched_samples": ["冷宫样本"],
+        "sub_conversion_pct": 80.0, "top_sites": [{"name": "HDHome", "count": 18}],
+        "top_categories": [], "peak_ingest_month": {"month": 5, "count": 12},
+    }
+
+    # Fake LangChain LLM supporting bind_tools -> invokes get_day_diary once, then returns JSON
+    class FakeLLM:
+        def __init__(self):
+            self.calls = 0
+
+        def bind_tools(self, tools):
+            assert any(t.name == "get_day_diary" for t in tools)
+            return self
+
+        async def ainvoke(self, messages):
+            self.calls += 1
+            has_tool_msg = any(getattr(m, "type", "") == "tool" for m in messages)
+            sys_txt = str(getattr(messages[0], "content", ""))
+            if "第一阶段" in sys_txt and not has_tool_msg:
+                return SimpleNamespace(
+                    content="",
+                    tool_calls=[{"id": "tc1", "name": "get_day_diary", "args": {"date_str": "2026-05-17"}}],
+                )
+            if "第一阶段" in sys_txt:
+                return SimpleNamespace(
+                    content=json.dumps({
+                        "theme_mood": "midnight_gold",
+                        "persona_title": "双厅放映官",
+                        "editorial_angle": "跨屏与多厅并行的私人影院。",
+                        "discovered_stories": ["5 月 17 日双人同时在线观看星际穿越与凡人修仙传。"],
+                        "featured_dates": ["2026-05-17"],
+                        "featured_works": ["星际穿越"],
+                        "chapter_plan": [{"kicker": "第一章", "focus": "并发夜", "widgets": ["diary_timeline"]}],
+                    }, ensure_ascii=False),
+                    tool_calls=[],
+                )
+            return SimpleNamespace(
+                content=json.dumps({
+                    "theme_mood": "cinema_amber",
+                    "persona_title": f"影院策展人{self.calls}",
+                    "hero_headline": "二零二六私人影院年鉴",
+                    "hero_deck": "这一年从星际穿越一路看到凡人修仙传，客厅与移动屏幕轮流亮灯。",
+                    "sections": [{
+                        "kicker": "第一章 · 高光夜",
+                        "title": "五月十七日同时开场",
+                        "lead": "真实播放记录还原了五月十七日的并发时刻。",
+                        "blocks": [
+                            {"widget": "cinema_ticket", "hall": "SHIELD 巨幕厅", "seat": "05月17日", "featured": "星际穿越", "tagline": "好片值得反复开灯"},
+                            {"widget": "diary_timeline", "date": "2026-05-17", "title": "并发夜日记"},
+                            {"widget": "curated_gallery", "title": "年度精选", "items": [{"ref": "星际穿越", "note": "年度代表作"}]},
+                            {"widget": "mp_ops_pipeline", "title": "MoviePilot 搬运战绩"},
+                            {"widget": "concurrent_gantt", "title": "双厅并发排片"},
+                        ],
+                    }],
+                    "closing_kicker": "2027 观影签",
+                    "closing_letter": "明年继续看更多好片。",
+                }, ensure_ascii=False),
+                tool_calls=[],
+            )
+
+    fake_llm = FakeLLM()
+
+    async def _factory():
+        async def _close(_):
+            return None
+        return fake_llm, lambda c: str(c or ""), _close
+
+    runner = composer.HostLLMRunner(llm_factory=_factory)
+    stats1 = composer.compose_report_with_host_llm(
+        report=report, sessions_cur=s_cur, sessions_prev=[], snapshot=snap,
+        kind="main", cache_dir=tmp_path, force_refresh=False, llm_runner=runner,
+    )
+    assert stats1["generated"] == 3 and stats1["fallback"] == 0
+    assert stats1["tool_calls"] >= 1  # Global ran Stage 1 runtime tool calling!
+
+    # Render & verify HTML quality, zero external links, zero dup IDs, zero cross-user leaks, valid JS
+    out_dir = tmp_path / "html_out"
+    written = renderer.write_all_main_reports(report, {}, out_dir)
+    idx_html = (out_dir / "index.html").read_text(encoding="utf-8")
+    assert 'href="admin_2026.html"' in idx_html
+    admin_html = (out_dir / written["admin_rel"]).read_text(encoding="utf-8")
+    assert "MoviePilot 搬运战绩" in admin_html and "800 GB" in admin_html and "HDHome" in admin_html
+    assert "gantt-wrap" in admin_html
+
+    for f in out_dir.rglob("*.html"):
+        txt = f.read_text(encoding="utf-8")
+        ext = [u for u in re.findall(r'https?://[^\s"\'<>]+', txt) if "w3.org" not in u]
+        assert not ext, f"External URL in {f}: {ext}"
+        body = re.sub(r"<style[^>]*>.*?</style>|<script[^>]*>.*?</script>", "", txt, flags=re.S)
+        ids = re.findall(r'(?<![a-zA-Z0-9_-])id="([^"]+)"', body)
+        dups = {k: v for k, v in Counter(ids).items() if v > 1}
+        assert not dups, f"Duplicate IDs in {f}: {dups}"
+        for m in re.finditer(r"<script[^>]*>(.*?)</script>", txt, re.S):
+            code = m.group(1).strip()
+            if not code:
+                continue
+            with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as tf:
+                tf.write(code)
+                tpath = tf.name
+            proc = subprocess.run(["node", "--check", tpath], capture_output=True, text=True)
+            Path(tpath).unlink(missing_ok=True)
+            assert proc.returncode == 0, proc.stderr
+
+    # Strict cross-user isolation
+    alice_html = (out_dir / "users" / "alice_2026.html").read_text(encoding="utf-8")
+    assert "bob" not in alice_html.lower()
+    assert 'class="gantt-wrap"' not in alice_html
+
+    # Second run hits cache with 0 new LLM generations
+    stats2 = composer.compose_report_with_host_llm(
+        report=report, sessions_cur=s_cur, sessions_prev=[], snapshot=snap,
+        kind="main", cache_dir=tmp_path, force_refresh=False, llm_runner=runner,
+    )
+    assert stats2["cache_hits"] == 3 and stats2["generated"] == 0
+
+
+def test_plugin_lifecycle_security_and_zip(tmp_path: Path):
+    # Minimal MoviePilot SDK stubs for importing __init__.py cleanly offline
+    saved_modules = {}
+    def _stub(name: str, attrs: dict):
+        saved_modules[name] = sys.modules.get(name)
+        mod = types.ModuleType(name)
+        for k, v in attrs.items():
+            setattr(mod, k, v)
+        sys.modules[name] = mod
+
+    class _DummyPluginBase:
+        def __init__(self):
+            self._store = {}
+            self._data_path = tmp_path / "plugindata"
+            self._data_path.mkdir(parents=True, exist_ok=True)
+            self.messages = []
+
+        def get_data_path(self):
+            return self._data_path
+
+        def get_data(self, key):
+            return self._store.get(key)
+
+        def save_data(self, key, value):
+            self._store[key] = value
+
+        def post_message(self, **kwargs):
+            self.messages.append(kwargs)
+
+    class _DummyHelper:
+        def get_services(self):
+            return {}
+
+    _stub("app", {})
+    _stub("app.schemas", {})
+    _stub("app.schemas.types", {"MessageType": SimpleNamespace(Plugin="Plugin")})
+    _stub("app.sdk", {})
+    _stub("app.sdk.config", {"settings": SimpleNamespace(TZ="Asia/Shanghai", PROJECT_NAME="MoviePilot")})
+    _stub("app.sdk.logging", {"logger": SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None, error=lambda *a, **k: None)})
+    _stub("app.sdk.plugin", {"_PluginBase": _DummyPluginBase})
+    _stub("app.sdk.services", {"MediaServerHelper": _DummyHelper})
+
+    try:
+        plugin_mod = _load_mod("annualreport_testpkg.__init__", _PLUGIN_DIR / "__init__.py")
+        plug = plugin_mod.AnnualReport()
+        plug.init_plugin({"enabled": True, "year": 2026, "enable_llm": False, "notify": True})
+
+        form, defaults = plug.get_form()
+        assert form and defaults["enable_llm"] is True
+        apis = plug.get_api()
+        paths = {a["path"] for a in apis}
+        assert "/generate" in paths and "/download_zip/{server_slug}/{year}" in paths
+
+        # Mock EmbyReportClient for end-to-end plugin run
+        snap = _sample_main_snapshot()
+        class FakeClient:
+            def collect_main_snapshot(self, **kwargs):
+                return snap
+            def fetch_posters_base64(self, *a, **k):
+                return {}
+
+        res = plug.generate_reports(
+            refresh_data=True,
+            refresh_llm=False,
+            emby_client=FakeClient(),
+            mp_ops_override={
+                "has_data": True, "year": 2026, "transfer_total": 100, "transfer_success": 99,
+                "transfer_success_pct": 99.0, "volume_label": "1.2 TB", "download_total": 60,
+                "sub_completed_total": 8, "ingested_unique_titles": 20, "watched_ingested_count": 12,
+                "conversion_pct": 60.0, "untouched_pct": 40.0, "untouched_samples": ["冷宫片"],
+                "median_ingest_to_watch_days": 2.5,
+                "source_channels": [{"source": "智能淘片", "downloads": 10, "unique_titles": 8, "watched_count": 6, "conversion_pct": 75.0}],
+                "quality_profile": [{"label": "4K / 2160p", "count": 40, "pct": 66.7}],
+                "top_heavy_works": [{"title": "星际穿越", "gb": 88.5, "files": 1, "category": "外语电影"}],
+                "top_sites": [{"name": "憨憨", "count": 20}],
+            },
+        )
+        assert res["code"] == 0
+        manifest = res["manifest"]
+        assert manifest["users_count"] == 2
+        assert len(plug.messages) == 1
+
+        # Static fallback (enable_llm=False) MUST still render mp_ops metrics
+        resp_html = plug.api_view_report(manifest["server_slug"], 2026, manifest["admin_rel"])
+        assert resp_html.status_code == 200
+        body_txt = resp_html.body.decode("utf-8")
+        assert "智能淘片" in body_txt and "88.5 GB" in body_txt and "4K / 2160p" in body_txt and "憨憨" in body_txt
+        assert "X-Content-Type-Options" in resp_html.headers
+        assert "Content-Security-Policy" in resp_html.headers
+
+        # Verify excluded_users filters BEFORE analysis AND prunes stale bob_2026.html
+        plug.init_plugin({"enabled": True, "year": 2026, "enable_llm": False, "notify": False, "excluded_users": "bob"})
+        res2 = plug.generate_reports(
+            refresh_data=True,
+            refresh_llm=False,
+            emby_client=FakeClient(),
+            mp_ops_override={"has_data": False},
+        )
+        assert res2["code"] == 0
+        assert res2["manifest"]["users_count"] == 1
+        assert [u["username"] for u in res2["manifest"]["users"]] == ["alice"]
+        rep_dir = plug._reports_root() / res2["manifest"]["server_slug"] / "2026"
+        assert not (rep_dir / "users" / "bob_2026.html").exists()
+        assert 'href="admin_2026.html"' in (rep_dir / "index.html").read_text(encoding="utf-8")
+
+        # Word-boundary auto mode detection (FavEmby/David must NOT trigger emby18)
+        assert plug._detect_report_mode("FavEmby", "auto") == "main"
+        assert plug._detect_report_mode("David", "auto") == "main"
+        assert plug._detect_report_mode("私人库", "auto", "Emby18") == "emby18"
+
+        # Verify get_page renders 4 stat cards + member grid
+        page = plug.get_page()
+        assert page[0]["component"] == "VRow" and len(page[0]["content"]) == 4
+        assert any(n.get("component") == "div" and "grid-info-card" in str((n.get("props") or {}).get("class", "")) for n in page)
+
+        # Auth dependency tests: admin passes, non-admin -> 403, missing creds -> 401
+        from fastapi import HTTPException
+        _stub("app.sdk.security", {
+            "verify_resource_token": lambda tok: SimpleNamespace(super_user=(tok == "admin_cookie")) if tok in ("admin_cookie", "user_cookie") else (_ for _ in ()).throw(HTTPException(401, "bad")),
+            "verify_token": lambda **kw: SimpleNamespace(super_user=(kw.get("api_key") == "admin_key")) if kw.get("api_key") in ("admin_key", "user_key") else (_ for _ in ()).throw(HTTPException(401, "no cred")),
+        })
+        def _fake_req(cookies=None, headers=None):
+            return SimpleNamespace(cookies=cookies or {}, headers=headers or {}, query_params={})
+
+        assert plugin_mod._require_admin_report_access(_fake_req(cookies={"MoviePilot": "admin_cookie"}), SimpleNamespace()).super_user is True
+        with pytest.raises(HTTPException) as ei:
+            plugin_mod._require_admin_report_access(_fake_req(cookies={"MoviePilot": "user_cookie"}), SimpleNamespace())
+        assert ei.value.status_code == 403
+        # POST write guard rejects bare cookie (CSRF protection) and rejects non-admin key
+        with pytest.raises(HTTPException) as ei2:
+            plugin_mod._require_admin_api_access(_fake_req(cookies={"MoviePilot": "admin_cookie"}), SimpleNamespace())
+        assert ei2.value.status_code == 401
+        with pytest.raises(HTTPException) as ei3:
+            plugin_mod._require_admin_api_access(_fake_req(headers={"x-api-key": "user_key"}), SimpleNamespace())
+        assert ei3.value.status_code == 403
+        assert plugin_mod._require_admin_api_access(_fake_req(headers={"x-api-key": "admin_key"}), SimpleNamespace()).super_user is True
+
+        # Path traversal & extension safety checks
+        with pytest.raises(HTTPException):
+            plug._resolve_safe_report_file("../etc", 2026, "admin_2026.html")
+        with pytest.raises(HTTPException):
+            plug._resolve_safe_report_file(manifest["server_slug"], 2026, "../../etc/passwd")
+        with pytest.raises(HTTPException):
+            plug._resolve_safe_report_file(manifest["server_slug"], 2026, "secret.json")
+
+        resp_zip = plug.api_download_zip(res2["manifest"]["server_slug"], 2026)
+        assert resp_zip.media_type == "application/zip"
+    finally:
+        for k, prev in saved_modules.items():
+            if prev is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = prev

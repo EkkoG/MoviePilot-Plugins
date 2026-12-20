@@ -1,0 +1,1398 @@
+"""MoviePilot v3 native runtime tool-calling Two-Stage Report Composer.
+
+Architecture:
+- Reuses MoviePilot's host LLM (`LLMHelper.get_llm(streaming=False, thinking_level="auto")`)
+  on `main_loop_registry.current` (zero duplicate API keys, never hardcodes temperature,
+  always closes LLM in `finally`).
+- Stage 1 (Brainstorm + Runtime Tool Calling): Pre-injects deterministic `FactBundle`
+  and equips the model with read-only deep-dive tools via LangChain `bind_tools`
+  (`get_day_diary`, `get_work_timeline`, `search_sessions`, `get_taste_breakdown`)
+  to investigate real dates/timelines and output `EditorialBrief` JSON.
+- Stage 2 (Storyboard Composer): Takes `EditorialBrief` + locked `FactBundle` + Stage 1
+  findings and outputs complete dynamic `Storyboard` JSON.
+- Graceful 3-tier degradation:
+  1. `bind_tools` unsupported -> seamless 1-shot Stage 1/2 fallback with FactBundle.
+  2. Host LLM failure / timeout -> circuit breaker short-circuits remaining calls.
+  3. Pure deterministic Jinja2 static report fallback (zero crash, always produces HTML).
+"""
+
+from __future__ import annotations
+
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+import threading
+import time
+from typing import Any, Callable, Coroutine, Dict, List, Mapping, Optional, Sequence, Tuple, TypeVar
+
+from .report_tools import ReportToolbox
+
+_T = TypeVar("_T")
+
+STAGE1_PROMPT_VERSION = "mp_stage1_v1"
+STAGE2_PROMPT_VERSION = "mp_stage2_v1"
+
+VALID_MOODS = ("midnight_gold", "cinema_amber", "noir_rose", "emerald_slate", "violet_dusk")
+
+CREATIVE_WIDGETS_COMMON = (
+    "freshness_archaeology",
+    "device_receipts",
+    "behavior_forensics",
+    "constellation_map",
+    "next_prescription",
+    "self_quiz",
+    "share_card",
+)
+
+MAIN_USER_WIDGETS = (
+    "cinema_ticket", "trait_spectrum", "fun_equivalents",
+    "keyword_trio", "spotlight", "diary_timeline", "heatmap", "monthly_chart",
+    "hourly_clock", "weekday_chart", "curated_gallery", "ranking_bars",
+    "people_wall", "contrast_facts", "milestones_strip",
+) + CREATIVE_WIDGETS_COMMON
+
+MAIN_GLOBAL_WIDGETS = MAIN_USER_WIDGETS + (
+    "concurrent_gantt", "mp_ops_pipeline", "findings_ops", "shared_overlap",
+    "library_health", "awards_grid", "leaderboard",
+)
+
+EMBY18_USER_WIDGETS = (
+    "cinema_ticket", "trait_spectrum", "fun_equivalents",
+    "keyword_trio", "spotlight", "diary_timeline", "heatmap", "monthly_chart",
+    "hourly_clock", "weekday_chart", "duration_chart", "funnel_card",
+    "curated_gallery", "actress_wall", "ranking_bars", "contrast_facts", "milestones_strip",
+) + CREATIVE_WIDGETS_COMMON
+
+EMBY18_GLOBAL_WIDGETS = EMBY18_USER_WIDGETS + (
+    "findings_ops", "shared_overlap", "library_health", "leaderboard",
+)
+
+VALID_DIMENSIONS_MAIN = ("genres", "categories", "decades", "devices")
+VALID_DIMENSIONS_18 = ("xp_genres", "studios", "version_prefs", "decades", "devices")
+
+STAGE1_DEEP_TOOLS = {"get_day_diary", "get_work_timeline", "search_sessions", "get_taste_breakdown"}
+
+# Text sanitization helpers (zero emoji, zero markdown, plain Chinese)
+_EMOJI_RE = re.compile(
+    "["
+    "\U0001F300-\U0001F9FF"
+    "\U0001FA00-\U0001FAFF"
+    "\U00002600-\U000027BF"
+    "\U0000FE0F"
+    "]+",
+    flags=re.UNICODE,
+)
+_MD_DECOR_RE = re.compile(r"[`*_#>]+")
+
+
+def _clean_text(val: Any, max_len: int, *, append_period: bool = True) -> str:
+    s = str(val or "").replace("\r", " ").replace("\n", " ")
+    s = _EMOJI_RE.sub("", s)
+    s = _MD_DECOR_RE.sub("", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if not s:
+        return ""
+    if len(s) > max_len:
+        s = s[: max(1, max_len - 1)].rstrip("，,、;；:： ")
+        if append_period and s and s[-1] not in "。！？.!?…":
+            s += "。"
+    return s
+
+
+def _clean_str_list(val: Any, limit: int = 3, max_len: int = 120) -> List[str]:
+    if not isinstance(val, list):
+        return []
+    out: List[str] = []
+    for item in val:
+        cleaned = _clean_text(item, max_len)
+        if cleaned and cleaned not in out:
+            out.append(cleaned)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _clean_keywords(val: Any) -> List[Dict[str, str]]:
+    if not isinstance(val, list):
+        return []
+    out: List[Dict[str, str]] = []
+    for it in val[:3]:
+        if not isinstance(it, dict):
+            continue
+        w = _clean_text(it.get("word"), 12, append_period=False)
+        d = _clean_text(it.get("desc"), 90)
+        if w and d:
+            out.append({"word": w, "desc": d})
+    return out
+
+
+def _clean_findings(val: Any) -> List[Dict[str, str]]:
+    if not isinstance(val, list):
+        return []
+    out: List[Dict[str, str]] = []
+    for it in val[:4]:
+        if not isinstance(it, dict):
+            continue
+        t = _clean_text(it.get("title"), 30, append_period=False)
+        b = _clean_text(it.get("body"), 140)
+        if t and b:
+            out.append({"title": t, "body": b})
+    return out
+
+
+def _clean_note_map(val: Any, max_len: int = 64) -> Dict[str, str]:
+    if not isinstance(val, dict):
+        return {}
+    out: Dict[str, str] = {}
+    for k, v in val.items():
+        ks = str(k or "").strip()
+        vs = _clean_text(v, max_len)
+        if ks and vs:
+            out[ks] = vs
+    return out
+
+
+def _extract_json_object(text: str) -> Optional[Dict[str, Any]]:
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    # Strip fenced markdown blocks if present
+    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", raw, re.S | re.I)
+    if fenced:
+        raw = fenced.group(1).strip()
+    try:
+        obj = json.loads(raw)
+        if isinstance(obj, dict):
+            return obj
+    except Exception:
+        pass
+    # Brace-balanced scan fallback
+    start = raw.find("{")
+    while start != -1:
+        depth = 0
+        in_str = False
+        esc = False
+        for i in range(start, len(raw)):
+            ch = raw[i]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        try:
+                            obj = json.loads(raw[start : i + 1])
+                            if isinstance(obj, dict):
+                                return obj
+                        except Exception:
+                            break
+        start = raw.find("{", start + 1)
+    return None
+
+
+def _extract_lc_text(response: Any, extract_fn: Optional[Callable[[Any], str]] = None) -> str:
+    content = getattr(response, "content", response)
+    if extract_fn is not None:
+        try:
+            return str(extract_fn(content) or "").strip()
+        except Exception:
+            pass
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts: List[str] = []
+        for blk in content:
+            if isinstance(blk, str):
+                parts.append(blk)
+            elif isinstance(blk, Mapping) and blk.get("type") == "text":
+                parts.append(str(blk.get("text") or ""))
+        return "\n".join(p for p in parts if p).strip()
+    return str(content or "").strip()
+
+
+def _extract_tool_calls(response: Any) -> List[Dict[str, Any]]:
+    raw_calls = getattr(response, "tool_calls", None)
+    if not raw_calls and isinstance(getattr(response, "additional_kwargs", None), dict):
+        raw_calls = response.additional_kwargs.get("tool_calls")
+    out: List[Dict[str, Any]] = []
+    for idx, tc in enumerate(raw_calls or []):
+        if isinstance(tc, Mapping):
+            name = str(tc.get("name") or (tc.get("function") or {}).get("name") or "").strip()
+            cid = str(tc.get("id") or f"call_{idx}")
+            args = tc.get("args")
+            if args is None and isinstance(tc.get("function"), Mapping):
+                args = tc["function"].get("arguments")
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except Exception:
+                    args = {}
+            if name:
+                out.append({"id": cid, "name": name, "args": args if isinstance(args, dict) else {}})
+    return out
+
+
+def _build_lc_deep_tools(toolbox: ReportToolbox) -> List[Any]:
+    """Build LangChain StructuredTools for Stage 1 deep-dive investigation."""
+    from langchain_core.tools import StructuredTool
+    from pydantic import BaseModel, Field
+
+    class DayDiaryArgs(BaseModel):
+        date_str: str = Field(description="日期，格式 YYYY-MM-DD")
+        limit: int = Field(default=30, description="最多返回条数（默认 30）")
+
+    class WorkTimelineArgs(BaseModel):
+        query: str = Field(description="作品名或番号，例如 凡人修仙传 或 IPX-580")
+
+    class SearchSessionsArgs(BaseModel):
+        month: Optional[int] = Field(default=None, description="可选，1-12 指定月份")
+        hour_min: Optional[int] = Field(default=None, description="可选，0-23 起始小时")
+        hour_max: Optional[int] = Field(default=None, description="可选，0-23 结束小时")
+        keyword: Optional[str] = Field(default=None, description="可选，片名/番号/演员关键词")
+        min_minutes: Optional[float] = Field(default=None, description="可选，最低单次时长（分钟）")
+        sort_by: str = Field(default="duration", description="排序方式：duration / date_asc / date_desc")
+        limit: int = Field(default=12, description="最多返回条数（1-25）")
+
+    class TasteArgs(BaseModel):
+        dimension: str = Field(description="维度名称，如 genres/categories/actors/directors/decades/devices/top_series/top_movies/actresses/studios/xp_genres")
+
+    def _call(name: str, **kwargs: Any) -> str:
+        res = toolbox.call_tool(name, kwargs)
+        raw = json.dumps(res, ensure_ascii=False, separators=(",", ":"))
+        return raw[:3600]
+
+    return [
+        StructuredTool.from_function(
+            func=lambda date_str, limit=30: _call("get_day_diary", date_str=date_str, limit=limit),
+            name="get_day_diary",
+            description="查询某一天的完整逐条观影日记（时间、作品、时长、设备），用于确认真实日期故事并挂载 diary_timeline。",
+            args_schema=DayDiaryArgs,
+        ),
+        StructuredTool.from_function(
+            func=lambda query: _call("get_work_timeline", query=query),
+            name="get_work_timeline",
+            description="追踪某部电影、剧集或番号全年完整的观看轨迹（开看日、收官日、断更间隔、月度分布）。",
+            args_schema=WorkTimelineArgs,
+        ),
+        StructuredTool.from_function(
+            func=lambda month=None, hour_min=None, hour_max=None, keyword=None, min_minutes=None, sort_by="duration", limit=12: _call(
+                "search_sessions",
+                month=month,
+                hour_min=hour_min,
+                hour_max=hour_max,
+                keyword=keyword,
+                min_minutes=min_minutes,
+                sort_by=sort_by,
+                limit=limit,
+            ),
+            name="search_sessions",
+            description="按月份、小时区间、关键词或最小时长筛选真实播放记录，用于深挖峰值月、深夜观影或长片马拉松。",
+            args_schema=SearchSessionsArgs,
+        ),
+        StructuredTool.from_function(
+            func=lambda dimension: _call("get_taste_breakdown", dimension=dimension),
+            name="get_taste_breakdown",
+            description="按指定维度拉取详细排行数据。",
+            args_schema=TasteArgs,
+        ),
+    ]
+
+
+class HostLLMRunner:
+    """Thread-safe bridge invoking MoviePilot host LLMHelper with runtime tool calling & circuit breaker."""
+
+    def __init__(
+        self,
+        *,
+        llm_factory: Optional[Callable[[], Coroutine[Any, Any, Tuple[Any, Callable[[Any], str], Callable[[Any], Coroutine[Any, Any, None]]]]]] = None,
+        stop_event: Optional[threading.Event] = None,
+        turn_timeout: float = 90.0,
+    ) -> None:
+        self._llm_factory = llm_factory
+        self._stop_event = stop_event
+        self._turn_timeout = turn_timeout
+        self._lock = threading.Lock()
+        self._aborted = False
+        self._consecutive_errors = 0
+        self._model_label = "mp_host_llm"
+
+    @property
+    def model_label(self) -> str:
+        return self._model_label
+
+    @property
+    def aborted(self) -> bool:
+        with self._lock:
+            return self._aborted
+
+    @staticmethod
+    def _run_coro_sync(coro: Coroutine[Any, Any, _T], *, timeout: float) -> _T:
+        main_loop = None
+        try:
+            from app.runtime.loop import main_loop_registry
+
+            cand = main_loop_registry.current
+            if cand is not None and cand.is_running() and not cand.is_closed():
+                main_loop = cand
+        except Exception:
+            main_loop = None
+
+        running_loop = None
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        if main_loop is not None and running_loop is not main_loop:
+            fut = asyncio.run_coroutine_threadsafe(coro, main_loop)
+            try:
+                return fut.result(timeout=timeout)
+            except Exception:
+                fut.cancel()
+                raise
+        if running_loop is None:
+            return asyncio.run(coro)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(asyncio.run, coro).result(timeout=timeout)
+
+    async def _acquire_host_llm(self) -> Tuple[Any, Callable[[Any], str], Callable[[Any], Coroutine[Any, Any, None]]]:
+        if self._llm_factory is not None:
+            return await self._llm_factory()
+        from app.agent.llm.helper import LLMHelper
+
+        llm = await LLMHelper.get_llm(streaming=False, thinking_level="auto")
+        mname = str(getattr(llm, "model_name", None) or getattr(llm, "model", None) or "mp_host_llm")
+        self._model_label = mname
+        return llm, LLMHelper.extract_text_content, LLMHelper.close_llm
+
+    async def _invoke_async(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        toolbox: Optional[ReportToolbox],
+        max_rounds: int,
+    ) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+        llm, extract_fn, close_fn = await self._acquire_host_llm()
+        tool_records: List[Dict[str, Any]] = []
+        try:
+            from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
+
+            use_tools = toolbox is not None and max_rounds > 0 and hasattr(llm, "bind_tools")
+            bound_llm = None
+            if use_tools and toolbox is not None:
+                try:
+                    lc_tools = _build_lc_deep_tools(toolbox)
+                    bound_llm = llm.bind_tools(lc_tools)
+                except Exception:
+                    use_tools = False
+                    bound_llm = None
+
+            messages: List[Any] = [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)]
+
+            if use_tools and bound_llm is not None and toolbox is not None:
+                for r_idx in range(max_rounds + 1):
+                    if self._stop_event is not None and self._stop_event.is_set():
+                        return None, tool_records
+                    is_final = r_idx == max_rounds
+                    if is_final:
+                        messages.append(HumanMessage(content="工具调研已结束，请不要再调用工具，直接输出严格合法的 JSON 对象。"))
+                    try:
+                        resp = await asyncio.wait_for(bound_llm.ainvoke(messages), timeout=self._turn_timeout)
+                    except Exception:
+                        if r_idx == 0:
+                            # Seamless fallback to 1-shot invocation without tools
+                            use_tools = False
+                            break
+                        return None, tool_records
+
+                    calls = _extract_tool_calls(resp)
+                    if not calls or is_final:
+                        txt = _extract_lc_text(resp, extract_fn)
+                        parsed = _extract_json_object(txt)
+                        if parsed is not None:
+                            return parsed, tool_records
+                        if is_final:
+                            # Model emitted tool_calls or non-JSON on final bound turn -> clean plain-LLM synthesis
+                            summary_prompt = (
+                                f"{user_prompt}\n\n"
+                                f"已完成以下深挖调研结果（请勿再调用工具，直接输出严格合法 JSON）：\n"
+                                f"{json.dumps(tool_records[:8], ensure_ascii=False)}"
+                            )
+                            fallback_resp = await asyncio.wait_for(
+                                llm.ainvoke([SystemMessage(content=system_prompt), HumanMessage(content=summary_prompt)]),
+                                timeout=self._turn_timeout,
+                            )
+                            return _extract_json_object(_extract_lc_text(fallback_resp, extract_fn)), tool_records
+                        messages.append(resp)
+                        messages.append(HumanMessage(content="请直接输出严格合法的 JSON 对象，不要附带额外解释。"))
+                        continue
+
+                    messages.append(resp)
+                    for call_idx, call_obj in enumerate(calls):
+                        cid, cname, cargs = call_obj["id"], call_obj["name"], call_obj["args"]
+                        if call_idx >= 4:
+                            res_obj: Dict[str, Any] = {"status": "skipped", "message": "单轮并行工具数已达上限"}
+                        elif cname not in STAGE1_DEEP_TOOLS:
+                            res_obj = {"error": f"Tool not allowed in this stage: {cname}"}
+                        else:
+                            try:
+                                res_obj = await asyncio.to_thread(toolbox.call_tool, cname, cargs)
+                            except Exception as exc:
+                                res_obj = {"error": f"Tool execution error: {type(exc).__name__}"}
+                            tool_records.append({"tool": cname, "args": cargs, "result": res_obj})
+                        messages.append(
+                            ToolMessage(
+                                content=json.dumps(res_obj, ensure_ascii=False, separators=(",", ":"))[:3600],
+                                tool_call_id=cid,
+                                name=cname,
+                            )
+                        )
+
+            # Single-shot JSON composition (Stage 2 or fallback when tools unsupported)
+            if self._stop_event is not None and self._stop_event.is_set():
+                return None, tool_records
+            resp = await asyncio.wait_for(
+                llm.ainvoke([SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)]),
+                timeout=self._turn_timeout,
+            )
+            txt = _extract_lc_text(resp, extract_fn)
+            return _extract_json_object(txt), tool_records
+        finally:
+            try:
+                await close_fn(llm)
+            except Exception:
+                pass
+
+    def run_json_turn(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        toolbox: Optional[ReportToolbox] = None,
+        max_rounds: int = 0,
+    ) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+        with self._lock:
+            if self._aborted:
+                return None, []
+        if self._stop_event is not None and self._stop_event.is_set():
+            return None, []
+
+        total_budget = self._turn_timeout * max(1, max_rounds + 1) + 15.0
+        try:
+            parsed, records = self._run_coro_sync(
+                self._invoke_async(
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    toolbox=toolbox,
+                    max_rounds=max_rounds,
+                ),
+                timeout=total_budget,
+            )
+            if parsed is not None:
+                with self._lock:
+                    self._consecutive_errors = 0
+                return parsed, records
+            with self._lock:
+                self._consecutive_errors += 1
+                if self._consecutive_errors >= 3:
+                    self._aborted = True
+            return None, records
+        except Exception:
+            with self._lock:
+                self._consecutive_errors += 1
+                if self._consecutive_errors >= 2:
+                    self._aborted = True
+            return None, []
+
+
+def _classify_tier(kind: str, scope: str, scope_data: Dict[str, Any]) -> str:
+    if scope == "global":
+        return "flagship"
+    if kind == "emby18":
+        return "flagship"
+    hours = float(scope_data.get("total_hours") or 0.0)
+    if hours >= 100.0:
+        return "flagship"
+    if hours >= 20.0:
+        return "standard"
+    if hours >= 8.0:
+        return "postcard"
+    return "ticket"
+
+
+def _build_fact_bundle(toolbox: ReportToolbox) -> Dict[str, Any]:
+    bundle: Dict[str, Any] = {
+        "overview": toolbox.get_overview(),
+        "prev_year": toolbox.compare_with_prev_year(),
+        "freshness_archaeology": toolbox.get_freshness_archaeology(),
+        "device_personas": toolbox.get_device_personas(),
+        "behavior_forensics": toolbox.get_behavior_forensics(),
+        "constellation_insights": toolbox.get_constellation_insights(),
+        "next_year_prescription": toolbox.get_next_year_prescription(),
+    }
+    if toolbox.scope == "global":
+        bundle["compare_users"] = toolbox.compare_users()
+        bundle["library_health"] = toolbox.get_library_health()
+        if toolbox.kind == "main":
+            bundle["concurrent_moments"] = toolbox.get_concurrent_moments()
+        mp_ops = toolbox.get_mp_pipeline_insights()
+        if mp_ops.get("has_data"):
+            bundle["mp_ops"] = mp_ops
+    if toolbox.kind == "main":
+        bundle["top_series"] = (toolbox._scope_data.get("top_series") or [])[:6]
+        bundle["top_movies"] = (toolbox._scope_data.get("top_movies") or [])[:6]
+    else:
+        bundle["top_actresses"] = (toolbox._scope_data.get("top_actresses") or [])[:6]
+        bundle["top_works"] = (toolbox._scope_data.get("top_works") or [])[:6]
+        bundle["rewatch_works"] = (toolbox._scope_data.get("rewatch_works") or [])[:4]
+    return bundle
+
+
+def _compact_fact_bundle(bundle: Dict[str, Any]) -> Dict[str, Any]:
+    out = dict(bundle)
+    if isinstance(out.get("compare_users"), dict):
+        cu = dict(out["compare_users"])
+        cu["leaderboard"] = [
+            {k: r.get(k) for k in ("username", "hours", "deep_hours", "active_days", "movies_count", "series_count", "episodes_count", "peak_hour", "top_work", "top_actress") if k in r}
+            for r in (cu.get("leaderboard") or [])
+        ]
+        out["compare_users"] = cu
+    if isinstance(out.get("concurrent_moments"), dict):
+        cm = dict(out["concurrent_moments"])
+        if isinstance(cm.get("peak_night_schedule"), dict):
+            pns = dict(cm["peak_night_schedule"])
+            pns["tracks"] = (pns.get("tracks") or [])[:10]
+            cm["peak_night_schedule"] = pns
+        out["concurrent_moments"] = cm
+    return out
+
+
+def _build_stage1_prompt(kind: str, scope: str, tier: str, year: int) -> str:
+    if kind == "main":
+        tone = "MoviePilot + 家庭私有影院年度报告的【第一阶段 · 创意总监与事实调查员】"
+        mood_hint = "从 midnight_gold、cinema_amber、emerald_slate、violet_dusk 中挑最贴合的一套情绪。"
+        scope_note = (
+            "全局视角：融合 MoviePilot 自动搬运/下载/入库消化率（mp_ops）与 Emby 多厅并发夜（concurrent_moments）、片库体检、抢鲜与考古、跨片熟脸星图、灵魂拍档与平行宇宙。"
+            if scope == "global"
+            else "单人独立视角：绝不提及任何其他用户！挖出这位观众最具个人辨识度的反差（大屏 vs 小屏、抢鲜 vs 考古、手动标记/吃灰收藏/慢热真香、跨片熟脸、未完追剧悬案等）。"
+        )
+    else:
+        tone = "私密暗夜档案室（18+ 媒体库）年度报告的【第一阶段 · 暗夜策展总监与行为取证员】"
+        mood_hint = "从 noir_rose、violet_dusk、midnight_gold 中挑最贴合的一套暗夜情绪。"
+        scope_note = (
+            "全局视角：聚焦藏书阁消耗率、中文字幕执念、合集命中率与成员对比，克制高级、带冷幽默。"
+            if scope == "global"
+            else "单人独立视角：绝不提及任何其他用户！克制冷幽默深挖挑片纠结轨迹、嘴上常点 vs 身体诚实标签、厂牌单核带飞与未拆封遗珠。"
+        )
+    chapter_guide = {
+        "flagship": "5–7 章旗舰年鉴",
+        "standard": "4–5 章精装年鉴",
+        "postcard": "3 章高浓度个人切片",
+        "ticket": "2 章精致访客票根手记",
+    }.get(tier, "4–5 章")
+
+    return f"""你是{tone}。文风克制、犀利、有影评人眼光与冷幽默，严禁 AI 套话（禁用光影之旅/视觉盛宴/心灵栖息地/时光荏苒），严禁 emoji 和 Markdown。
+{scope_note}
+
+你的任务（第一阶段 · 挖料与立意）：
+核心事实包（FactBundle）已直接附在用户消息中。请用 1–3 轮只读工具调用集中深挖具体细节：
+- 用 `get_day_diary` 核查最沉浸日、最晚熬夜日或并发高光夜（供第二阶段放入 `diary_timeline`）；
+- 用 `get_work_timeline` 核查头号作品或慢热剧的追看起伏；
+- 按需用 `search_sessions` 或 `get_taste_breakdown` 补查细节。
+
+调研完成后输出严格合法的 JSON《策展创意简报 EditorialBrief》（{chapter_guide}）：
+{{
+  "theme_mood": "midnight_gold",
+  "persona_title": "4-9字独一无二的年度称号（不得含用户名，不得与 avoid_titles 重复）",
+  "editorial_angle": "40-90字核心叙事切口",
+  "discovered_stories": ["35-85字真实反差故事1", "故事2", "故事3"],
+  "featured_dates": ["YYYY-MM-DD"],
+  "featured_works": ["精确片名或番号code"],
+  "chapter_plan": [{{"kicker": "第一章 · 眉标", "focus": "本章故事", "widgets": ["积木名"]}}]
+}}
+{mood_hint} 绝不编造不存在的日期、片名、番号或数字。"""
+
+
+def _build_stage2_prompt(kind: str, scope: str, tier: str, year: int) -> str:
+    next_year = year + 1
+    if kind == "main":
+        widgets = MAIN_GLOBAL_WIDGETS if scope == "global" else MAIN_USER_WIDGETS
+        dims = VALID_DIMENSIONS_MAIN
+        tone = "MoviePilot + 家庭私有影院年度年鉴的总编辑兼版面设计师"
+        mood_hint = "主库情绪可选：midnight_gold / cinema_amber / emerald_slate / violet_dusk。"
+    else:
+        widgets = EMBY18_GLOBAL_WIDGETS if scope == "global" else EMBY18_USER_WIDGETS
+        dims = VALID_DIMENSIONS_18
+        tone = "私密暗夜档案室（18+）年度年鉴的特约总编（克制高级、带冷幽默、绝不低俗露骨）"
+        mood_hint = "18+ 情绪可选：noir_rose / violet_dusk / midnight_gold。"
+
+    tier_rules = {
+        "flagship": (
+            "【旗舰全本版】：编排 5–7 章，善用创意积木（`freshness_archaeology`、`device_receipts`、`behavior_forensics`、`constellation_map`、`next_prescription`、`diary_timeline`、`cinema_ticket`、`trait_spectrum`、`self_quiz`、`share_card`）"
+            + ("；管理员全局版必须包含 `mp_ops_pipeline`（若有 mp_ops 数据）、`concurrent_gantt`（主库）、`leaderboard`（附每位成员一句 `user_notes`）、`findings_ops`、`library_health`、`monthly_chart`、`heatmap`。" if scope == "global" else "。")
+        ),
+        "standard": "【精装标准版】：编排 4–5 章，重点启用 `cinema_ticket`、`device_receipts`、`freshness_archaeology`、`constellation_map`、`next_prescription`、`self_quiz`、`share_card` 及 1–2 个主力趋势图。",
+        "postcard": "【轻量明信片版】：精简为 3 章高浓度卡片！不要塞空白 heatmap/monthly_chart，改用 `cinema_ticket`、`keyword_trio`、`curated_gallery`、`device_receipts` 或 `freshness_archaeology`、`self_quiz`、`share_card`。",
+        "ticket": "【致谢票根版】：极简 2 章电影节特邀票根手记！用 `cinema_ticket`、`diary_timeline`、`curated_gallery`、`contrast_facts`、`share_card`。",
+    }[tier]
+
+    return f"""你是{tone}。文风鲜活克制、像精品纸媒专栏，零 AI 套话，零 emoji，零 Markdown。
+{tier_rules}
+{"严格隐私边界：这是单人独立报告，绝不可提及任何其他用户名或全服排名！" if scope == "user" else "管理员全局视角：把 MoviePilot 自动整理搬运战绩与 Emby 多人观影生态融为一体。"}
+
+请直接输出严格合法的 JSON 报告蓝图（不附带 Markdown 代码块）：
+- 绝不编造输入事实包以外的任何数字、日期、片名、番号、女优名或设备名。
+- `persona_title` 4–9 个汉字，不得包含用户名，不得与 `avoid_titles` 重复。
+- 可用 `widget` 仅限：{', '.join(widgets)}
+- `ranking_bars` 的 `dimension` 仅限：{', '.join(dims)}
+- `diary_timeline` 的 `date` 必须是事实包或深挖记录中真实存在的 `YYYY-MM-DD`。
+- `curated_gallery` 的 `ref` 必须严格使用真实作品名（主库）或原始番号 code（18+），每项配 16–34 字专属短评。
+- 不要重复放同一个图表；单章不超过 4 个积木。{mood_hint}
+
+输出 JSON 结构：
+{{
+  "theme_mood": "midnight_gold",
+  "persona_title": "4-9字专属称号",
+  "hero_headline": "10-22字专属年度大标题",
+  "hero_deck": "65-120字开篇导语",
+  "sections": [
+    {{
+      "kicker": "第一章 · 简短眉标",
+      "title": "个性化章节大标题",
+      "lead": "70-160字杂志专栏叙事段落",
+      "blocks": [
+        {{"widget": "cinema_ticket", "hall": "如 客厅巨幕厅", "seat": "如 年度主座", "featured": "头号作品名", "tagline": "18-36字票根印字"}}
+      ]
+    }}
+  ],
+  "closing_kicker": "{next_year} 观影签",
+  "closing_letter": "45-100字走心收官寄语"
+}}"""
+
+
+def _save_cache_atomic(cache_path: Path, data: Dict[str, Any]) -> None:
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".mp_ar_", suffix=".tmp", dir=str(cache_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, cache_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _load_cache(cache_path: Path) -> Dict[str, Any]:
+    if cache_path.exists():
+        try:
+            obj = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+    return {}
+
+
+def _is_valid_brief(b: Any) -> bool:
+    if not isinstance(b, dict):
+        return False
+    return bool(_clean_text(b.get("editorial_angle"), 200) or (isinstance(b.get("discovered_stories"), list) and b["discovered_stories"]))
+
+
+def _is_valid_storyboard(sb: Any) -> bool:
+    if not isinstance(sb, dict):
+        return False
+    headline = _clean_text(sb.get("hero_headline"), 60, append_period=False)
+    deck = _clean_text(sb.get("hero_deck"), 260)
+    sections = sb.get("sections")
+    if not headline or not deck or not isinstance(sections, list) or not sections:
+        return False
+    return any(isinstance(sec, dict) and (_clean_text(sec.get("title"), 60, append_period=False) or sec.get("blocks")) for sec in sections)
+
+
+def hydrate_storyboard(
+    raw_sb: Dict[str, Any],
+    toolbox: ReportToolbox,
+    fact_bundle: Dict[str, Any],
+    kind: str,
+    scope: str,
+) -> Dict[str, Any]:
+    """Deterministically bind every widget to ground-truth facts from FactBundle & ReportToolbox."""
+    allowed_widgets = (
+        (MAIN_GLOBAL_WIDGETS if scope == "global" else MAIN_USER_WIDGETS)
+        if kind == "main"
+        else (EMBY18_GLOBAL_WIDGETS if scope == "global" else EMBY18_USER_WIDGETS)
+    )
+    allowed_dims = VALID_DIMENSIONS_MAIN if kind == "main" else VALID_DIMENSIONS_18
+    default_mood = "noir_rose" if kind == "emby18" else "midnight_gold"
+
+    mood = str(raw_sb.get("theme_mood") or "").strip()
+    if mood not in VALID_MOODS:
+        mood = default_mood
+
+    persona_title = _clean_text(raw_sb.get("persona_title"), 24, append_period=False)
+    hero_headline = _clean_text(raw_sb.get("hero_headline"), 52, append_period=False)
+    hero_deck = _clean_text(raw_sb.get("hero_deck"), 260)
+    closing_kicker = _clean_text(raw_sb.get("closing_kicker"), 28, append_period=False) or f"{toolbox.year + 1} 观影签"
+    closing_letter = _clean_text(raw_sb.get("closing_letter"), 220)
+
+    hydrated_sections: List[Dict[str, Any]] = []
+    has_leaderboard = False
+    has_concurrent = False
+    has_mp_ops = False
+    has_quiz = False
+    has_share_card = False
+    user_notes_collected: Dict[str, str] = {}
+    used_singletons: set[str] = set()
+    singletons = {
+        "cinema_ticket", "trait_spectrum", "spotlight", "heatmap", "monthly_chart",
+        "hourly_clock", "weekday_chart", "duration_chart", "funnel_card",
+        "freshness_archaeology", "device_receipts", "behavior_forensics",
+        "constellation_map", "next_prescription", "concurrent_gantt", "mp_ops_pipeline",
+        "self_quiz", "share_card", "library_health", "awards_grid", "leaderboard", "findings_ops",
+    }
+    quiz_questions = toolbox.build_self_quiz() if scope == "user" else []
+
+    for idx, raw_sec in enumerate((raw_sb.get("sections") or [])[:8], 1):
+        if not isinstance(raw_sec, dict):
+            continue
+        kicker = _clean_text(raw_sec.get("kicker"), 32, append_period=False)
+        title = _clean_text(raw_sec.get("title"), 48, append_period=False)
+        lead = _clean_text(raw_sec.get("lead"), 360)
+
+        blocks: List[Dict[str, Any]] = []
+        for raw_blk in (raw_sec.get("blocks") or [])[:5]:
+            if not isinstance(raw_blk, dict):
+                continue
+            wtype = str(raw_blk.get("widget") or "").strip()
+            if wtype not in allowed_widgets:
+                continue
+            if wtype in singletons and wtype in used_singletons:
+                continue
+
+            if wtype == "cinema_ticket":
+                used_singletons.add(wtype)
+                blocks.append({
+                    "widget": "cinema_ticket",
+                    "hall": _clean_text(raw_blk.get("hall"), 30, append_period=False) or "私人放映厅",
+                    "seat": _clean_text(raw_blk.get("seat"), 24, append_period=False) or f"{toolbox.year} 年度座",
+                    "featured": _clean_text(raw_blk.get("featured"), 40, append_period=False),
+                    "tagline": _clean_text(raw_blk.get("tagline"), 80),
+                })
+            elif wtype == "trait_spectrum":
+                used_singletons.add(wtype)
+                blocks.append({
+                    "widget": "trait_spectrum",
+                    "title": _clean_text(raw_blk.get("title"), 36, append_period=False) or "观影性格光谱",
+                    "caption": _clean_text(raw_blk.get("caption"), 150),
+                })
+            elif wtype == "fun_equivalents":
+                eq_items = []
+                for it in (raw_blk.get("items") or [])[:3]:
+                    if not isinstance(it, dict):
+                        continue
+                    v = _clean_text(it.get("value"), 28, append_period=False)
+                    l = _clean_text(it.get("label"), 70)
+                    if v and l:
+                        eq_items.append({"value": v, "label": l})
+                if eq_items:
+                    blocks.append({
+                        "widget": "fun_equivalents",
+                        "title": _clean_text(raw_blk.get("title"), 36, append_period=False) or "换个尺度看这一年",
+                        "items": eq_items,
+                    })
+            elif wtype == "keyword_trio":
+                kws = _clean_keywords(raw_blk.get("items"))
+                if kws:
+                    blocks.append({"widget": "keyword_trio", "items": kws})
+            elif wtype == "contrast_facts":
+                facts = _clean_str_list(raw_blk.get("items"), limit=3, max_len=140)
+                if facts:
+                    blocks.append({"widget": "contrast_facts", "items": facts})
+            elif wtype == "spotlight":
+                used_singletons.add(wtype)
+                blocks.append({"widget": "spotlight", "comment": _clean_text(raw_blk.get("comment"), 220)})
+            elif wtype == "diary_timeline":
+                dstr = str(raw_blk.get("date") or "").strip()
+                diary = toolbox.resolve_diary_for_render(dstr)
+                if diary:
+                    blocks.append({
+                        "widget": "diary_timeline",
+                        "title": _clean_text(raw_blk.get("title"), 44, append_period=False) or f"{dstr} 观影实录",
+                        "caption": _clean_text(raw_blk.get("caption"), 160),
+                        "diary": diary,
+                    })
+            elif wtype == "curated_gallery":
+                resolved_items: List[Dict[str, Any]] = []
+                seen_keys: set[str] = set()
+                for gi in (raw_blk.get("items") or [])[:8]:
+                    if not isinstance(gi, dict):
+                        continue
+                    ref = str(gi.get("ref") or gi.get("title") or gi.get("code") or "").strip()
+                    work = toolbox.resolve_work_for_gallery(ref)
+                    if not work:
+                        continue
+                    dkey = str(work.get("item_id") or work.get("code") or work.get("title") or ref)
+                    if dkey in seen_keys:
+                        continue
+                    seen_keys.add(dkey)
+                    note = _clean_text(gi.get("note"), 80)
+                    if note:
+                        work["llm_note"] = note
+                    resolved_items.append(work)
+                if resolved_items:
+                    blocks.append({
+                        "widget": "curated_gallery",
+                        "title": _clean_text(raw_blk.get("title"), 44, append_period=False) or "精选片单",
+                        "caption": _clean_text(raw_blk.get("caption"), 160),
+                        "items": resolved_items,
+                    })
+            elif wtype == "ranking_bars":
+                dim = str(raw_blk.get("dimension") or "").strip().lower()
+                if dim in allowed_dims:
+                    blocks.append({
+                        "widget": "ranking_bars",
+                        "dimension": dim,
+                        "title": _clean_text(raw_blk.get("title"), 40, append_period=False),
+                        "caption": _clean_text(raw_blk.get("caption"), 160),
+                    })
+            elif wtype == "freshness_archaeology":
+                fa = fact_bundle.get("freshness_archaeology") or {}
+                if fa.get("has_data"):
+                    used_singletons.add(wtype)
+                    blocks.append({
+                        "widget": wtype,
+                        "title": _clean_text(raw_blk.get("title"), 40, append_period=False) or "NAS 抢鲜签与硬盘考古",
+                        "caption": _clean_text(raw_blk.get("caption"), 160),
+                        "data": fa,
+                    })
+            elif wtype == "device_receipts":
+                dp = fact_bundle.get("device_personas") or {}
+                if dp.get("has_data"):
+                    used_singletons.add(wtype)
+                    blocks.append({
+                        "widget": wtype,
+                        "title": _clean_text(raw_blk.get("title"), 40, append_period=False) or (
+                            "双屏人格分账单" if dp.get("mode") == "dual_screen" else "昼夜双面分账单"
+                        ),
+                        "caption": _clean_text(raw_blk.get("caption"), 160),
+                        "data": dp,
+                    })
+            elif wtype == "behavior_forensics":
+                bf = fact_bundle.get("behavior_forensics") or {}
+                if bf.get("has_data"):
+                    used_singletons.add(wtype)
+                    blocks.append({
+                        "widget": wtype,
+                        "title": _clean_text(raw_blk.get("title"), 40, append_period=False) or (
+                            "挑片黑匣子与嘴硬实录" if kind == "emby18" else "体面与拖延自首清单"
+                        ),
+                        "caption": _clean_text(raw_blk.get("caption"), 160),
+                        "data": bf,
+                    })
+            elif wtype == "constellation_map":
+                ci = fact_bundle.get("constellation_insights") or {}
+                if ci.get("has_data"):
+                    used_singletons.add(wtype)
+                    blocks.append({
+                        "widget": wtype,
+                        "title": _clean_text(raw_blk.get("title"), 40, append_period=False) or (
+                            "银幕熟脸星图与云游航线" if kind == "main" else "共演星图与厂牌归因"
+                        ),
+                        "caption": _clean_text(raw_blk.get("caption"), 160),
+                        "data": ci,
+                    })
+            elif wtype == "next_prescription":
+                np_data = fact_bundle.get("next_year_prescription") or {}
+                if np_data.get("has_data"):
+                    used_singletons.add(wtype)
+                    blocks.append({
+                        "widget": wtype,
+                        "title": _clean_text(raw_blk.get("title"), 40, append_period=False) or f"{toolbox.year + 1} 续命处方签",
+                        "caption": _clean_text(raw_blk.get("caption"), 160),
+                        "data": np_data,
+                    })
+            elif wtype == "concurrent_gantt" and scope == "global" and kind == "main":
+                cm = fact_bundle.get("concurrent_moments") or {}
+                if cm.get("has_data"):
+                    used_singletons.add(wtype)
+                    has_concurrent = True
+                    blocks.append({
+                        "widget": wtype,
+                        "title": _clean_text(raw_blk.get("title"), 40, append_period=False) or "多厅并行排片表与最长接力",
+                        "caption": _clean_text(raw_blk.get("caption"), 160),
+                        "data": cm,
+                    })
+            elif wtype == "mp_ops_pipeline" and scope == "global" and kind == "main":
+                mp_ops = fact_bundle.get("mp_ops") or {}
+                if mp_ops.get("has_data"):
+                    used_singletons.add(wtype)
+                    has_mp_ops = True
+                    blocks.append({
+                        "widget": wtype,
+                        "title": _clean_text(raw_blk.get("title"), 40, append_period=False) or "MoviePilot 自动化搬运与入库消化率",
+                        "caption": _clean_text(raw_blk.get("caption"), 160),
+                        "data": mp_ops,
+                    })
+            elif wtype == "self_quiz" and scope == "user":
+                if len(quiz_questions) >= 2:
+                    used_singletons.add(wtype)
+                    has_quiz = True
+                    blocks.append({
+                        "widget": wtype,
+                        "title": _clean_text(raw_blk.get("title"), 40, append_period=False) or "先别往下滑 · 三题个人自测",
+                        "caption": _clean_text(raw_blk.get("caption"), 160) or "测测你有多了解自己这一年的观影习惯",
+                        "questions": quiz_questions,
+                    })
+            elif wtype == "share_card":
+                used_singletons.add(wtype)
+                has_share_card = True
+                blocks.append({
+                    "widget": wtype,
+                    "title": _clean_text(raw_blk.get("title"), 40, append_period=False) or f"{toolbox.year} 竖版纪念卡",
+                    "caption": _clean_text(raw_blk.get("caption"), 160) or "手机一屏可截，支持完整版与暗号脱敏版切换",
+                })
+            elif wtype == "findings_ops" and scope == "global":
+                used_singletons.add(wtype)
+                findings = _clean_findings(raw_blk.get("findings"))
+                suggestions = _clean_str_list(raw_blk.get("suggestions"), limit=4, max_len=140)
+                if findings or suggestions:
+                    blocks.append({"widget": "findings_ops", "findings": findings, "suggestions": suggestions})
+            elif wtype == "leaderboard" and scope == "global":
+                used_singletons.add(wtype)
+                has_leaderboard = True
+                user_notes_collected.update(_clean_note_map(raw_blk.get("user_notes"), max_len=64))
+                blocks.append({"widget": "leaderboard", "caption": _clean_text(raw_blk.get("caption"), 160)})
+            else:
+                if wtype in singletons:
+                    used_singletons.add(wtype)
+                blocks.append({
+                    "widget": wtype,
+                    "title": _clean_text(raw_blk.get("title"), 40, append_period=False),
+                    "caption": _clean_text(raw_blk.get("caption"), 160),
+                })
+
+        if title or lead or blocks:
+            hydrated_sections.append({
+                "index": idx,
+                "kicker": kicker or f"第 {idx} 章",
+                "title": title,
+                "lead": lead,
+                "blocks": blocks,
+            })
+
+    if scope == "global" and kind == "main" and not has_mp_ops:
+        mp_ops = fact_bundle.get("mp_ops") or {}
+        if mp_ops.get("has_data"):
+            hydrated_sections.insert(min(1, len(hydrated_sections)), {
+                "index": 0,
+                "kicker": "自动化战绩",
+                "title": "MoviePilot 年度搬运与入库消化率",
+                "lead": "",
+                "blocks": [{
+                    "widget": "mp_ops_pipeline",
+                    "title": "MoviePilot 自动化搬运与入库消化率",
+                    "caption": "汇总本年度自动整理入库、下载、完结订阅与 Emby 实际观看转化表现",
+                    "data": mp_ops,
+                }],
+            })
+
+    if scope == "global" and kind == "main" and not has_concurrent:
+        cm = fact_bundle.get("concurrent_moments") or {}
+        if cm.get("has_data"):
+            hydrated_sections.insert(min(2, len(hydrated_sections)), {
+                "index": 0,
+                "kicker": "影院实况",
+                "title": "多厅并行排片表与全服不眠接力",
+                "lead": "",
+                "blocks": [{
+                    "widget": "concurrent_gantt",
+                    "title": "年度最高并发排片表与跨成员无缝接力",
+                    "caption": "真实时间线还原同一时刻多个房间的平行观影现场",
+                    "data": cm,
+                }],
+            })
+
+    if scope == "global" and not has_leaderboard:
+        hydrated_sections.append({
+            "index": 0,
+            "kicker": "成员档案",
+            "title": "活跃成员全景榜与个人下钻",
+            "lead": "",
+            "blocks": [{"widget": "leaderboard", "caption": "点击任意成员可原地切换至其专属档案"}],
+        })
+
+    if scope == "user" and not has_quiz and len(quiz_questions) >= 2:
+        hydrated_sections.append({
+            "index": 0,
+            "kicker": "互动自测",
+            "title": "你真的了解自己的观影习惯吗",
+            "lead": "",
+            "blocks": [{
+                "widget": "self_quiz",
+                "title": "先别往下滑 · 三题个人自测",
+                "caption": "题目全部来自你今年的真实观影记录，离线点击即出成绩单",
+                "questions": quiz_questions,
+            }],
+        })
+
+    hydrated: Dict[str, Any] = {
+        "theme_mood": mood,
+        "persona_title": persona_title,
+        "hero_headline": hero_headline,
+        "hero_deck": hero_deck,
+        "sections": hydrated_sections,
+        "closing_kicker": closing_kicker,
+        "closing_letter": closing_letter,
+        "user_notes": user_notes_collected,
+    }
+    share_data = toolbox.build_share_card_data(hydrated)
+    if has_share_card:
+        for sec in hydrated_sections:
+            for blk in sec["blocks"]:
+                if blk.get("widget") == "share_card":
+                    blk["data"] = share_data
+    else:
+        hydrated_sections.append({
+            "index": 0,
+            "kicker": "留念卡片",
+            "title": f"{toolbox.year} 竖版年度纪念卡",
+            "lead": "",
+            "blocks": [{
+                "widget": "share_card",
+                "title": f"{toolbox.year} 竖版纪念卡",
+                "caption": "按 3:4 手机截屏比例排版，可一键切换完整纪念版与暗号脱敏版",
+                "data": share_data,
+            }],
+        })
+
+    for i, sec in enumerate(hydrated_sections, 1):
+        sec["index"] = i
+    return hydrated
+
+
+def _fingerprint(version: str, fact_bundle: Dict[str, Any], scope: str = "user") -> str:
+    payload: Dict[str, Any] = {"v": version, "ov": fact_bundle.get("overview")}
+    if scope == "global":
+        mp = fact_bundle.get("mp_ops") or {}
+        if mp.get("has_data"):
+            payload["mp"] = {
+                "tr": mp.get("transfer_total"),
+                "dl": mp.get("download_total"),
+                "conv": mp.get("conversion_pct"),
+                "vol": mp.get("volume_label"),
+            }
+        cu = fact_bundle.get("compare_users") or {}
+        payload["users"] = [r.get("username") for r in (cu.get("leaderboard") or [])]
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def compose_report_with_host_llm(
+    *,
+    report: Dict[str, Any],
+    sessions_cur: List[Dict[str, Any]],
+    sessions_prev: List[Dict[str, Any]],
+    snapshot: Optional[Dict[str, Any]],
+    kind: str,
+    cache_dir: Path,
+    force_refresh: bool = False,
+    stop_event: Optional[threading.Event] = None,
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
+    llm_runner: Optional[HostLLMRunner] = None,
+) -> Dict[str, Any]:
+    """Run MoviePilot host LLM two-stage runtime tool-calling composition for every user + global."""
+    runner = llm_runner or HostLLMRunner(stop_event=stop_event)
+    stats: Dict[str, Any] = {
+        "cache_hits": 0,
+        "generated": 0,
+        "fallback": 0,
+        "tool_calls": 0,
+        "stage1_generated": 0,
+        "stage1_cache_hits": 0,
+    }
+
+    s1_cache_path = cache_dir / f"stage1_briefs_{kind}.json"
+    s2_cache_path = cache_dir / f"stage2_storyboards_{kind}.json"
+    s1_cache = _load_cache(s1_cache_path)
+    s2_cache = _load_cache(s2_cache_path)
+    s1_dirty = False
+    s2_dirty = False
+    year = report["year"]
+
+    used_titles: List[str] = []
+    lb_by_user = {r["username"]: r for r in (report["global"].get("leaderboard") or [])}
+    user_items = list((report.get("users") or {}).items())
+    total_targets = len(user_items) + 1
+    completed_count = 0
+
+    def _run_one(
+        target_key: str,
+        scope: str,
+        uname: Optional[str],
+        avoid: List[str],
+        s1_cached: Any,
+        s2_cached: Any,
+    ) -> Dict[str, Any]:
+        tb = ReportToolbox(
+            kind=kind,
+            scope=scope,
+            scope_user=uname,
+            year=year,
+            report=report,
+            sessions_cur=sessions_cur,
+            sessions_prev=sessions_prev,
+            snapshot=snapshot,
+        )
+        tier = _classify_tier(kind, scope, tb._scope_data)
+        fact_bundle = _build_fact_bundle(tb)
+        compact_facts = _compact_fact_bundle(fact_bundle)
+        fp1 = _fingerprint(STAGE1_PROMPT_VERSION, fact_bundle, scope=scope)
+        fp2 = _fingerprint(f"{STAGE1_PROMPT_VERSION}:{STAGE2_PROMPT_VERSION}:{tier}", fact_bundle, scope=scope)
+
+        if (
+            not force_refresh
+            and isinstance(s2_cached, dict)
+            and s2_cached.get("hash") == fp2
+            and _is_valid_storyboard(s2_cached.get("storyboard"))
+            and (
+                scope == "global"
+                or _clean_text(s2_cached["storyboard"].get("persona_title"), 24, append_period=False) not in avoid
+            )
+        ):
+            return {
+                "key": target_key, "uname": uname, "tb": tb, "facts": fact_bundle,
+                "tier": tier, "fp1": fp1, "fp2": fp2,
+                "s1_status": "skip", "s2_status": "cache",
+                "brief": s1_cached.get("brief") if isinstance(s1_cached, dict) else None,
+                "tool_records": s2_cached.get("tool_records") or [],
+                "raw_sb": s2_cached["storyboard"],
+            }
+
+        brief: Optional[Dict[str, Any]] = None
+        tool_records: List[Dict[str, Any]] = []
+        s1_status = "skip"
+
+        if tier in ("flagship", "standard"):
+            if (
+                not force_refresh
+                and isinstance(s1_cached, dict)
+                and s1_cached.get("hash") == fp1
+                and _is_valid_brief(s1_cached.get("brief"))
+            ):
+                brief = s1_cached["brief"]
+                tool_records = s1_cached.get("tool_records") or []
+                s1_status = "cache"
+            elif not runner.aborted:
+                s1_sys = _build_stage1_prompt(kind, scope, tier, year)
+                max_r = 3 if tier == "flagship" else 2
+                subject = f"片库 `{report['server_name']}` 管理员全局报告" if scope == "global" else f"观众 `{uname}` 的独立报告"
+                s1_user = (
+                    f"请为【{subject}】（档位：{tier}）执行第一阶段【脑洞调研与策展立意】。\n"
+                    f"已使用过的称号（绝不可重复）：{json.dumps(avoid, ensure_ascii=False)}\n\n"
+                    f"确定性核心事实包 FactBundle：\n{json.dumps(compact_facts, ensure_ascii=False)}"
+                )
+                cand_brief, tool_records = runner.run_json_turn(
+                    system_prompt=s1_sys,
+                    user_prompt=s1_user,
+                    toolbox=tb,
+                    max_rounds=max_r,
+                )
+                if _is_valid_brief(cand_brief):
+                    brief = cand_brief
+                    s1_status = "gen"
+                else:
+                    s1_status = "fallback"
+
+        if runner.aborted:
+            return {
+                "key": target_key, "uname": uname, "tb": tb, "facts": fact_bundle,
+                "tier": tier, "fp1": fp1, "fp2": fp2,
+                "s1_status": s1_status, "s2_status": "fallback",
+                "brief": brief, "tool_records": tool_records, "raw_sb": None,
+            }
+
+        s2_sys = _build_stage2_prompt(kind, scope, tier, year)
+        subject = f"片库 `{report['server_name']}` 管理员全局年鉴" if scope == "global" else f"观众 `{uname}` 的专属独立年鉴"
+        s2_payload: Dict[str, Any] = {
+            "target": subject,
+            "tier": tier,
+            "avoid_titles": avoid,
+            "fact_bundle": compact_facts,
+        }
+        if brief:
+            s2_payload["stage1_editorial_brief"] = brief
+        if tool_records:
+            s2_payload["stage1_deep_dive_findings"] = [
+                {"tool": r["tool"], "args": r["args"], "result": r["result"]}
+                for r in tool_records[:8]
+            ]
+        s2_user = f"请严格基于以下已锁定的真实数据与策展简报，输出最终的完整报告编排 JSON：\n{json.dumps(s2_payload, ensure_ascii=False)}"
+        raw_sb, _ = runner.run_json_turn(
+            system_prompt=s2_sys,
+            user_prompt=s2_user,
+            toolbox=None,
+            max_rounds=0,
+        )
+        s2_status = "gen" if _is_valid_storyboard(raw_sb) else "fallback"
+        return {
+            "key": target_key, "uname": uname, "tb": tb, "facts": fact_bundle,
+            "tier": tier, "fp1": fp1, "fp2": fp2,
+            "s1_status": s1_status, "s2_status": s2_status,
+            "brief": brief, "tool_records": tool_records,
+            "raw_sb": raw_sb if s2_status == "gen" else None,
+        }
+
+    def _run_one_safe(args_tuple: Tuple[Any, ...]) -> Dict[str, Any]:
+        target_key, _scope, uname = args_tuple[0], args_tuple[1], args_tuple[2]
+        try:
+            return _run_one(*args_tuple)
+        except Exception:
+            return {
+                "key": target_key, "uname": uname, "tb": None, "facts": {},
+                "tier": "fallback", "fp1": "", "fp2": "",
+                "s1_status": "fallback", "s2_status": "fallback",
+                "brief": None, "tool_records": [], "raw_sb": None,
+            }
+
+    wave_size = 3
+    for start_idx in range(0, len(user_items), wave_size):
+        if stop_event is not None and stop_event.is_set():
+            break
+        wave = user_items[start_idx : start_idx + wave_size]
+        avoid_snap = list(used_titles)
+        wave_args = [
+            (f"user:{uname}", "user", uname, avoid_snap, s1_cache.get(f"user:{uname}"), s2_cache.get(f"user:{uname}"))
+            for uname, _ in wave
+        ]
+        if progress_cb:
+            progress_cb(completed_count, total_targets, f"AI 编排中：{', '.join(u for u, _ in wave)}")
+
+        with ThreadPoolExecutor(max_workers=wave_size) as ex:
+            results = list(ex.map(_run_one_safe, wave_args))
+
+        for res in results:
+            completed_count += 1
+            uname = res["uname"]
+            if not uname or uname not in report["users"]:
+                continue
+            u = report["users"][uname]
+            key = res["key"]
+            if res["s1_status"] == "gen" and res["brief"]:
+                s1_cache[key] = {"hash": res["fp1"], "brief": res["brief"], "tool_records": res["tool_records"]}
+                s1_dirty = True
+                stats["stage1_generated"] += 1
+            elif res["s1_status"] == "cache":
+                stats["stage1_cache_hits"] += 1
+
+            tool_names = [r["tool"] for r in res["tool_records"] if isinstance(r, dict) and r.get("tool")]
+            stats["tool_calls"] += len(tool_names)
+
+            raw_sb = res["raw_sb"]
+            if raw_sb and res["tb"] is not None:
+                cand_title = _clean_text(raw_sb.get("persona_title"), 24, append_period=False)
+                if cand_title in used_titles:
+                    raw_sb = dict(raw_sb)
+                    suffix = f"·{u['peak_hour']:02d}点档"
+                    raw_sb["persona_title"] = f"{cand_title[: max(4, 24 - len(suffix))]}{suffix}"
+
+                hydrated = hydrate_storyboard(raw_sb, res["tb"], res["facts"], kind=kind, scope="user")
+                u["storyboard"] = hydrated
+                u["agent_tools_used"] = tool_names
+                u["report_tier"] = res["tier"]
+                if hydrated["persona_title"]:
+                    u["persona"]["title"] = hydrated["persona_title"]
+                if hydrated["hero_deck"]:
+                    u["persona"]["summary"] = hydrated["hero_deck"]
+
+                if res["s2_status"] == "cache":
+                    stats["cache_hits"] += 1
+                else:
+                    s2_cache[key] = {
+                        "hash": res["fp2"],
+                        "tier": res["tier"],
+                        "storyboard": raw_sb,
+                        "tool_records": res["tool_records"],
+                    }
+                    s2_dirty = True
+                    stats["generated"] += 1
+            else:
+                stats["fallback"] += 1
+
+            final_title = u["persona"]["title"]
+            if final_title and uname.lower() not in final_title.lower() and final_title not in used_titles:
+                used_titles.append(final_title)
+            if uname in lb_by_user and final_title:
+                lb_by_user[uname]["persona"] = final_title
+
+        if s1_dirty:
+            _save_cache_atomic(s1_cache_path, s1_cache)
+            s1_dirty = False
+        if s2_dirty:
+            _save_cache_atomic(s2_cache_path, s2_cache)
+            s2_dirty = False
+
+    # Global Admin Storyboard
+    if stop_event is None or not stop_event.is_set():
+        if progress_cb:
+            progress_cb(completed_count, total_targets, "AI 编排中：管理员全局特刊")
+        g_res = _run_one_safe(("global", "global", None, [], s1_cache.get("global"), s2_cache.get("global")))
+        completed_count += 1
+        if g_res["s1_status"] == "gen" and g_res["brief"]:
+            s1_cache["global"] = {"hash": g_res["fp1"], "brief": g_res["brief"], "tool_records": g_res["tool_records"]}
+            s1_dirty = True
+            stats["stage1_generated"] += 1
+        elif g_res["s1_status"] == "cache":
+            stats["stage1_cache_hits"] += 1
+
+        g_tools = [r["tool"] for r in g_res["tool_records"] if isinstance(r, dict) and r.get("tool")]
+        stats["tool_calls"] += len(g_tools)
+        if g_res["raw_sb"] and g_res["tb"] is not None:
+            g_hydrated = hydrate_storyboard(g_res["raw_sb"], g_res["tb"], g_res["facts"], kind=kind, scope="global")
+            report["global"]["storyboard"] = g_hydrated
+            report["global"]["agent_tools_used"] = g_tools
+            for row in report["global"].get("leaderboard") or []:
+                note = g_hydrated.get("user_notes", {}).get(row["username"])
+                if note:
+                    row["admin_note"] = note
+            if g_res["s2_status"] == "cache":
+                stats["cache_hits"] += 1
+            else:
+                s2_cache["global"] = {
+                    "hash": g_res["fp2"],
+                    "tier": g_res["tier"],
+                    "storyboard": g_res["raw_sb"],
+                    "tool_records": g_res["tool_records"],
+                }
+                s2_dirty = True
+                stats["generated"] += 1
+        else:
+            stats["fallback"] += 1
+
+    if s1_dirty:
+        _save_cache_atomic(s1_cache_path, s1_cache)
+    if s2_dirty:
+        _save_cache_atomic(s2_cache_path, s2_cache)
+    if progress_cb:
+        progress_cb(total_targets, total_targets, "AI 编排完成")
+    return stats
