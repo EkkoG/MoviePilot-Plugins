@@ -320,7 +320,7 @@ class HostLLMRunner:
         *,
         llm_factory: Optional[Callable[[], Coroutine[Any, Any, Tuple[Any, Callable[[Any], str], Callable[[Any], Coroutine[Any, Any, None]]]]]] = None,
         stop_event: Optional[threading.Event] = None,
-        turn_timeout: float = 90.0,
+        turn_timeout: float = 180.0,
     ) -> None:
         self._llm_factory = llm_factory
         self._stop_event = stop_event
@@ -492,7 +492,7 @@ class HostLLMRunner:
         if self._stop_event is not None and self._stop_event.is_set():
             return None, []
 
-        total_budget = self._turn_timeout * max(1, max_rounds + 1) + 15.0
+        total_budget = self._turn_timeout * max(1, max_rounds + 1) + 20.0
         try:
             parsed, records = self._run_coro_sync(
                 self._invoke_async(
@@ -507,15 +507,25 @@ class HostLLMRunner:
                 with self._lock:
                     self._consecutive_errors = 0
                 return parsed, records
+            try:
+                from app.sdk.logging import logger as _mp_log
+                _mp_log.warning(f"[AnnualReport] 宿主 LLM 返回空或非法 JSON（max_rounds={max_rounds}）")
+            except Exception:
+                pass
             with self._lock:
                 self._consecutive_errors += 1
-                if self._consecutive_errors >= 3:
+                if self._consecutive_errors >= 5:
                     self._aborted = True
             return None, records
-        except Exception:
+        except Exception as exc:
+            try:
+                from app.sdk.logging import logger as _mp_log
+                _mp_log.warning(f"[AnnualReport] 宿主 LLM 调用异常 ({type(exc).__name__}): {str(exc)[:180]}")
+            except Exception:
+                pass
             with self._lock:
                 self._consecutive_errors += 1
-                if self._consecutive_errors >= 2:
+                if self._consecutive_errors >= 4:
                     self._aborted = True
             return None, []
 
@@ -1243,10 +1253,15 @@ def compose_report_with_host_llm(
         if brief:
             s2_payload["stage1_editorial_brief"] = brief
         if tool_records:
-            s2_payload["stage1_deep_dive_findings"] = [
-                {"tool": r["tool"], "args": r["args"], "result": r["result"]}
-                for r in tool_records[:8]
-            ]
+            compact_findings = []
+            for r in tool_records[:6]:
+                raw_r = json.dumps(r.get("result"), ensure_ascii=False, separators=(",", ":"))
+                compact_findings.append({
+                    "tool": r.get("tool"),
+                    "args": r.get("args"),
+                    "result": r.get("result") if len(raw_r) <= 1400 else raw_r[:1400] + "...",
+                })
+            s2_payload["stage1_deep_dive_findings"] = compact_findings
         s2_user = f"请严格基于以下已锁定的真实数据与策展简报，输出最终的完整报告编排 JSON：\n{json.dumps(s2_payload, ensure_ascii=False)}"
         raw_sb, _ = runner.run_json_turn(
             system_prompt=s2_sys,
@@ -1275,7 +1290,7 @@ def compose_report_with_host_llm(
                 "brief": None, "tool_records": [], "raw_sb": None,
             }
 
-    wave_size = 3
+    wave_size = 2
     for start_idx in range(0, len(user_items), wave_size):
         if stop_event is not None and stop_event.is_set():
             break
