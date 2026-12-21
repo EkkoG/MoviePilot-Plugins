@@ -603,9 +603,9 @@ def _build_stage1_prompt(kind: str, scope: str, tier: str, year: int) -> str:
         tone = "MoviePilot + 家庭私有影院年度报告的【第一阶段 · 创意总监与事实调查员】"
         mood_hint = "从 midnight_gold、cinema_amber、emerald_slate、violet_dusk 中挑最贴合的一套情绪。"
         scope_note = (
-            "全局视角：融合 MoviePilot 自动搬运/下载/入库消化率、PT 站点年度上传与保种成长、全服点片带货生态（mp_ops）与 Emby 多厅并发夜（concurrent_moments）、片库体检、抢鲜与考古、跨片熟脸星图、灵魂拍档与平行宇宙。"
+            "全局视角：融合 MoviePilot 自动整理/下载/入库观看率、PT 站点年度上传与保种成长、全服点片贡献榜（mp_ops）与 Emby 多厅并发夜（concurrent_moments）、片库体检、最快首播与最老片单、高频影人与制片地分布、灵魂拍档与口味反差。"
             if scope == "global"
-            else "单人独立视角：绝不提及任何其他用户！结合 MoviePilot 个人点片兑现率/鸽片榜/带货力/蹭车比例（若有 mp_profile）与 Emby 个人反差（大屏 vs 小屏、抢鲜 vs 考古、吃灰收藏/慢热真香、跨片熟脸、未完追剧悬案等）深挖。"
+            else "单人独立视角：绝不提及任何其他用户！结合 MoviePilot 个人点片观看率/未看点片/带动他人观影时长/片源来源分布（若有 mp_profile）与 Emby 个人反差（大屏 vs 小屏、最快入库即看 vs 老片回顾、收藏未看/慢热长追、高频影人、未完追剧清单等）深挖。"
         )
     else:
         tone = "私密暗夜档案室（18+ 媒体库）年度报告的【第一阶段 · 暗夜策展总监与行为取证员】"
@@ -613,7 +613,7 @@ def _build_stage1_prompt(kind: str, scope: str, tier: str, year: int) -> str:
         scope_note = (
             "全局视角：聚焦藏书阁消耗率、中文字幕执念、合集命中率与成员对比，克制高级、带冷幽默。"
             if scope == "global"
-            else "单人独立视角：绝不提及任何其他用户！克制冷幽默深挖挑片纠结轨迹、嘴上常点 vs 身体诚实标签、厂牌单核带飞与未拆封遗珠。"
+            else "单人独立视角：绝不提及任何其他用户！克制冷幽默深挖选片切换轨迹、常点试看 vs 高留存深看标签、厂牌单人贡献主导与未深看遗珠。"
         )
     chapter_guide = {
         "flagship": "5–7 章旗舰年鉴",
@@ -660,7 +660,7 @@ def _build_stage2_prompt(kind: str, scope: str, tier: str, year: int) -> str:
     tier_rules = {
         "flagship": (
             "【旗舰全本版】：编排 5–7 章，善用创意积木（`mp_user_closure`（个人若有 mp_profile 必须使用）、`freshness_archaeology`、`device_receipts`、`behavior_forensics`、`constellation_map`、`next_prescription`、`diary_timeline`、`cinema_ticket`、`trait_spectrum`、`self_quiz`、`share_card`）"
-            + ("；管理员全局版必须包含 `mp_ops_pipeline`（若有 mp_ops 数据，讲透入库体积、PT 站上传成长、采买来源转化与全服带货生态）、`concurrent_gantt`（主库）、`leaderboard`（附每位成员一句 `user_notes`）、`findings_ops`、`library_health`、`monthly_chart`、`heatmap`。" if scope == "global" else "。")
+            + ("；管理员全局版必须包含 `mp_ops_pipeline`（若有 mp_ops 数据，讲透入库体积、PT 站上传成长、各来源观看转化率与全服点片贡献榜）、`concurrent_gantt`（主库）、`leaderboard`（附每位成员一句 `user_notes`）、`findings_ops`、`library_health`、`monthly_chart`、`heatmap`。" if scope == "global" else "。")
         ),
         "standard": "【精装标准版】：编排 4–5 章，重点启用 `mp_user_closure`（若有 mp_profile）、`cinema_ticket`、`device_receipts`、`freshness_archaeology`、`constellation_map`、`next_prescription`、`self_quiz`、`share_card` 及 1–2 个主力趋势图。",
         "postcard": "【轻量明信片版】：精简为 3 章高浓度卡片！不要塞空白 heatmap/monthly_chart，改用 `cinema_ticket`、`mp_user_closure`（若有 mp_profile）、`keyword_trio`、`curated_gallery`、`device_receipts` 或 `freshness_archaeology`、`self_quiz`、`share_card`。",
@@ -669,7 +669,8 @@ def _build_stage2_prompt(kind: str, scope: str, tier: str, year: int) -> str:
 
     return f"""你是{tone}。文风鲜活克制、像精品纸媒专栏，零 AI 套话，零 emoji，零 Markdown。
 {tier_rules}
-{"严格隐私边界：这是单人独立报告，绝不可提及任何其他用户名或全服排名！" if scope == "user" else "管理员全局视角：把 MoviePilot 自动整理搬运战绩与 Emby 多人观影生态融为一体。"}
+{"严格隐私边界：这是单人独立报告，绝不可提及任何其他用户名或全服排名！" if scope == "user" else "管理员全局视角：把 MoviePilot 自动整理入库表现与 Emby 多人观影数据自然结合。"}
+用词要求：保持平实自然、像精品纸媒专栏，禁用「带货」「蹭车」「白嫖」「冷宫」「巨无霸」「强迫症」「续命」「自首」「嘴硬」「吃灰」等生硬网梗或歧义词。
 
 请直接输出严格合法的 JSON 报告蓝图（不附带 Markdown 代码块）：
 - 绝不编造输入事实包以外的任何数字、日期、片名、番号、女优名或设备名。
@@ -900,7 +901,7 @@ def hydrate_storyboard(
                     used_singletons.add(wtype)
                     blocks.append({
                         "widget": wtype,
-                        "title": _clean_text(raw_blk.get("title"), 40, append_period=False) or "NAS 抢鲜签与硬盘考古",
+                        "title": _clean_text(raw_blk.get("title"), 40, append_period=False) or "最快首播与最老片单",
                         "caption": _clean_text(raw_blk.get("caption"), 160),
                         "data": fa,
                     })
@@ -923,7 +924,7 @@ def hydrate_storyboard(
                     blocks.append({
                         "widget": wtype,
                         "title": _clean_text(raw_blk.get("title"), 40, append_period=False) or (
-                            "挑片黑匣子与嘴硬实录" if kind == "emby18" else "体面与拖延自首清单"
+                            "选片习惯与偏好对照" if kind == "emby18" else "标记、收藏与慢热剧清单"
                         ),
                         "caption": _clean_text(raw_blk.get("caption"), 160),
                         "data": bf,
@@ -935,7 +936,7 @@ def hydrate_storyboard(
                     blocks.append({
                         "widget": wtype,
                         "title": _clean_text(raw_blk.get("title"), 40, append_period=False) or (
-                            "银幕熟脸星图与云游航线" if kind == "main" else "共演星图与厂牌归因"
+                            "高频影人与制片地区分布" if kind == "main" else "共演星图与厂牌归因"
                         ),
                         "caption": _clean_text(raw_blk.get("caption"), 160),
                         "data": ci,
@@ -946,7 +947,7 @@ def hydrate_storyboard(
                     used_singletons.add(wtype)
                     blocks.append({
                         "widget": wtype,
-                        "title": _clean_text(raw_blk.get("title"), 40, append_period=False) or f"{toolbox.year + 1} 续命处方签",
+                        "title": _clean_text(raw_blk.get("title"), 40, append_period=False) or f"{toolbox.year + 1} 待看清单",
                         "caption": _clean_text(raw_blk.get("caption"), 160),
                         "data": np_data,
                     })
@@ -980,7 +981,7 @@ def hydrate_storyboard(
                     blocks.append({
                         "widget": wtype,
                         "title": _clean_text(raw_blk.get("title"), 40, append_period=False) or (
-                            "MoviePilot 点片兑现与带货档案" if mp_prof.get("linked") else "MoviePilot 片源供给账单"
+                            "MoviePilot 点片与观影档案" if mp_prof.get("linked") else "MoviePilot 片源来源统计"
                         ),
                         "caption": _clean_text(raw_blk.get("caption"), 160),
                         "data": mp_prof,
@@ -1078,13 +1079,13 @@ def hydrate_storyboard(
         if mp_prof.get("has_data"):
             hydrated_sections.insert(min(2, len(hydrated_sections)), {
                 "index": 0,
-                "kicker": "MP 联动闭环",
-                "title": "点片兑现与片库供给档案" if mp_prof.get("linked") else "你的年度片库供给账单",
+                "kicker": "MP 联动",
+                "title": "点片与观影档案" if mp_prof.get("linked") else "年度片源来源统计",
                 "lead": "",
                 "blocks": [{
                     "widget": "mp_user_closure",
-                    "title": "MoviePilot 点片兑现与带货档案" if mp_prof.get("linked") else "MoviePilot 片源供给账单",
-                    "caption": "打通 MoviePilot 点片订阅与 Emby 真实观影记录，还原你的片源闭环",
+                    "title": "MoviePilot 点片与观影档案" if mp_prof.get("linked") else "MoviePilot 片源来源统计",
+                    "caption": "结合 MoviePilot 点片订阅与 Emby 真实观影记录，还原你的片源分布",
                     "data": mp_prof,
                 }],
             })

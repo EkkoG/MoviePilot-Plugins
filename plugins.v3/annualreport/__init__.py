@@ -224,7 +224,7 @@ class AnnualReport(_PluginBase):
         "复用宿主 AI 执行运行时工具调用与两阶段编排，生成管理员全局特刊与成员独立 HTML 年鉴，支持成员自助查阅与定向推送。"
     )
     plugin_icon = "statistic.png"
-    plugin_version = "1.1.0"
+    plugin_version = "1.1.1"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG"
     plugin_config_prefix = "annualreport_"
@@ -606,7 +606,7 @@ class AnnualReport(_PluginBase):
             detected_aliases: List[str] = []
 
             if mode == "main" and include_mp_ops:
-                self._set_progress("管线融合", "正在融合 MoviePilot 运维战绩、PT 站点成长与成员点片闭环...")
+                self._set_progress("数据融合", "正在汇总 MoviePilot 整理下载、PT 站点成长与成员点片数据...")
                 emby_active_users = list((report.get("users") or {}).keys())
                 user_identity_map = merge_identity_mappings(
                     emby_active_users,
@@ -939,7 +939,7 @@ class AnnualReport(_PluginBase):
             mp_line = ""
             if u.get("mp_requested_count"):
                 ful = u.get("mp_fulfillment_pct")
-                mp_line = f"\nMP 点片：{u['mp_requested_count']} 部" + (f" · 个人兑现率 {ful}%" if ful is not None else "")
+                mp_line = f"\nMP 点片：{u['mp_requested_count']} 部" + (f" · 已看率 {ful}%" if ful is not None else "")
             try:
                 ch = None
                 if NotificationChannel is not None:
@@ -1292,7 +1292,7 @@ class AnnualReport(_PluginBase):
                 "props": {"class": "text-caption text-medium-emphasis mb-3"},
                 "text": (
                     "为每位 Emby 成员多选关联其在 MoviePilot 中的账号、微信/TG ID 或豆瓣想看名称（支持合并多个身份，也可直接输入自定义别名）；"
-                    "同名账号已自动预选，保存后点「立即生成报告」即可打通个人点片兑现率与自助查阅。"
+                    "同名账号已自动预选，保存后点「立即生成报告」即可统计个人点片观看率并开通自助查阅。"
                 ),
             }
         ]
@@ -1594,7 +1594,7 @@ class AnnualReport(_PluginBase):
                 ]
                 if u.get("mp_linked"):
                     ful = u.get("mp_fulfillment_pct")
-                    mp_chip_txt = f"MP 兑现 {ful}%" if ful is not None else "已关联 MP"
+                    mp_chip_txt = f"MP 已看 {ful}%" if ful is not None else "已关联 MP"
                     chips.append(
                         {
                             "component": "VChip",

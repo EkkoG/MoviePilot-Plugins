@@ -261,7 +261,7 @@ class ReportToolbox:
             {
                 "type": "function",
                 "name": "get_freshness_archaeology",
-                "description": "挖出全年最烫手的「NAS 抢鲜」（刚入库几小时就被播）与最深的「硬盘考古」（沉睡最久唤醒或出品年代最早的老片），可配套渲染 freshness_archaeology 积木。",
+                "description": "查询全年最快入库即播记录与沉睡最久唤醒/出品最早的老片，可配套渲染 freshness_archaeology 组件。",
                 "parameters": {"type": "object", "properties": {}, "required": []},
             },
             {
@@ -273,19 +273,19 @@ class ReportToolbox:
             {
                 "type": "function",
                 "name": "get_behavior_forensics",
-                "description": "行为黑匣子取证：18+ 挖全年最纠结的挑片兜圈轨迹与「嘴上常点 vs 身体诚实」标签；主库挖只标已看未放清单、收藏吃灰清单与慢热真香剧，可配套渲染 behavior_forensics 积木。",
+                "description": "查询观影行为对照：18+ 查选片切换轨迹与常点试看 vs 高留存深看标签；主库查只标已看未放清单、收藏未看清单与慢热长追剧，可配套渲染 behavior_forensics 组件。",
                 "parameters": {"type": "object", "properties": {}, "required": []},
             },
             {
                 "type": "function",
                 "name": "get_constellation_insights",
-                "description": "银幕缘分星图：主库挖「跨片年度熟脸」演员/导演与制片地「云游航线」；18+ 挖「梦幻共演连线」与「厂牌依赖 vs 单女优带飞」归因，可配套渲染 constellation_map 积木。",
+                "description": "查询高频影人与地区分布：主库查跨片常看演员/导演与制片地区分布；18+ 查共演连线与厂牌单人贡献归因，可配套渲染 constellation_map 组件。",
                 "parameters": {"type": "object", "properties": {}, "required": []},
             },
             {
                 "type": "function",
                 "name": "get_next_year_prescription",
-                "description": "生成明年待看处方签：主库抓追到一半的未完悬案剧与吃灰收藏；18+ 抓试看过却未深看的精选遗珠与本命女优在库未拆封库存，可配套渲染 next_prescription 积木。",
+                "description": "生成明年待看清单：主库抓追到一半的未完剧集与收藏未看作品；18+ 抓试看过却未深看的遗珠与常看演员库内未看库存，可配套渲染 next_prescription 组件。",
                 "parameters": {"type": "object", "properties": {}, "required": []},
             },
         ]
@@ -294,7 +294,7 @@ class ReportToolbox:
             schemas.append({
                 "type": "function",
                 "name": "get_user_mp_profile",
-                "description": "仅个人视角可用：获取当前成员在 MoviePilot 中的点片下单/豆瓣想看兑现率、嘴上想看却鸽了的片单、选片带货力（带动其他成员观影小时数）、片库蹭车比例与微信/TG 找片足迹，可配套渲染 mp_user_closure 积木。",
+                "description": "仅个人视角可用：获取当前成员在 MoviePilot 中的点片观看率、已点片未看清单、带动其他成员观影时长、非自点片源占比与微信/TG 找片记录，可配套渲染 mp_user_closure 组件。",
                 "parameters": {"type": "object", "properties": {}, "required": []},
             })
 
@@ -330,7 +330,7 @@ class ReportToolbox:
                 schemas.append({
                     "type": "function",
                     "name": "get_mp_pipeline_insights",
-                    "description": "仅 MoviePilot 管理员全局可用：获取 MoviePilot 本年度自动整理/下载/完结订阅战绩、总搬运体积（TB/GB）、PT 站点全年上传与保种成长战报、全服点片供需与带货榜、微信/TG 催片与智能体互动以及入库消化率，可配套渲染 mp_ops_pipeline 积木。",
+                    "description": "仅 MoviePilot 管理员全局可用：获取 MoviePilot 本年度自动整理/下载/完结订阅统计、总整理体积（TB/GB）、PT 站点全年上传与保种成长、全服点片贡献榜、微信/TG 互动找片与智能体会话以及入库观看率，可配套渲染 mp_ops_pipeline 组件。",
                     "parameters": {"type": "object", "properties": {}, "required": []},
                 })
         return schemas
@@ -1327,7 +1327,7 @@ class ReportToolbox:
                 "works_count": len(studio_works[st]),
                 "top_actress": top_a,
                 "top_actress_share_pct": share_pct,
-                "verdict": "单人带飞" if share_pct >= 55.0 else "厂牌通吃",
+                "verdict": "单人贡献主导" if share_pct >= 55.0 else "整体厂牌偏好",
             })
 
         return {

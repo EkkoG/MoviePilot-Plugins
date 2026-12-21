@@ -708,10 +708,10 @@ def test_mp_user_closure_identity_graph_pt_growth_and_self_service(tmp_path: Pat
         out_dir = tmp_path / "render_v11"
         renderer.write_all_main_reports(report, {}, out_dir)
         alice_html = (out_dir / "users" / "alice_2026.html").read_text(encoding="utf-8")
-        assert "MoviePilot 点片兑现与带货档案" in alice_html and "沙丘" in alice_html and "50.0" in alice_html
+        assert "MoviePilot 点片与观影档案" in alice_html and "沙丘" in alice_html and "50.0" in alice_html
         assert "bob" not in alice_html.lower()
         admin_html = (out_dir / "admin_2026.html").read_text(encoding="utf-8")
-        assert "PT 站点年度成长战报" in admin_html and "+2.0 TB" in admin_html and "全服点片供需与带货生态榜" in admin_html
+        assert "PT 站点年度成长战报" in admin_html and "+2.0 TB" in admin_html and "全服点片贡献榜" in admin_html
 
         # 4. /my_report strict isolation test via plugin instance
         class _DummyPluginBase:
