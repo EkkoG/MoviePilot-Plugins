@@ -617,14 +617,15 @@ def test_mp_user_closure_identity_graph_pt_growth_and_self_service(tmp_path: Pat
         return SimpleNamespace(items=items, has_next=False)
 
     transfers = [
-        SimpleNamespace(status=True, src_fileitem={"size": 20 * 1024**3}, dest_fileitem=None, title="星际穿越", category="外语电影", type="电影", date="2026-01-08 10:00:00"),
-        SimpleNamespace(status=True, src_fileitem={"size": 10 * 1024**3}, dest_fileitem=None, title="盗梦空间", category="外语电影", type="电影", date="2026-06-10 10:00:00"),
-        SimpleNamespace(status=True, src_fileitem={"size": 15 * 1024**3}, dest_fileitem=None, title="沙丘", category="外语电影", type="电影", date="2026-03-01 10:00:00"),
+        SimpleNamespace(status=True, src_storage="local", dest_storage="u115", downloader="qb", errmsg=None, src_fileitem={"size": 20 * 1024**3}, dest_fileitem=None, title="星际穿越", category="外语电影", type="电影", date="2026-01-08 10:00:00"),
+        SimpleNamespace(status=True, src_storage="local", dest_storage="u115", downloader="qb", errmsg=None, src_fileitem={"size": 10 * 1024**3}, dest_fileitem=None, title="盗梦空间", category="外语电影", type="电影", date="2026-06-10 10:00:00"),
+        SimpleNamespace(status=True, src_storage="local", dest_storage="storage-abcdef1234567890", downloader="qb", errmsg=None, src_fileitem={"size": 15 * 1024**3}, dest_fileitem=None, title="沙丘", category="外语电影", type="电影", date="2026-03-01 10:00:00"),
+        SimpleNamespace(status=False, src_storage="local", dest_storage=None, downloader="qb", errmsg="无法确认目标文件状态：/vol1/secret/movie.mkv", src_fileitem=None, dest_fileitem=None, title="", category="", type="电影", date="2026-04-02 10:00:00"),
     ]
     downloads = [
-        SimpleNamespace(torrent_site="观众", title="星际穿越", username="alice", userid="wx_alice", date="2026-01-08 09:00:00", torrent_name="Interstellar.2160p.HDR"),
-        SimpleNamespace(torrent_site="观众", title="沙丘", username="alice", userid="wx_alice", date="2026-03-01 09:00:00", torrent_name="Dune.2160p.DV"),
-        SimpleNamespace(torrent_site="憨憨", title="盗梦空间", username="猫眼订阅", userid="", date="2026-06-10 09:00:00", torrent_name="Inception.1080p"),
+        SimpleNamespace(torrent_site="观众", downloader="qb", title="星际穿越", username="alice", userid="wx_alice", date="2026-01-08 09:00:00", torrent_name="Interstellar.2160p.HDR"),
+        SimpleNamespace(torrent_site="观众", downloader="qb", title="沙丘", username="alice", userid="wx_alice", date="2026-03-01 09:00:00", torrent_name="Dune.2160p.DV"),
+        SimpleNamespace(torrent_site="憨憨", downloader="tr", title="盗梦空间", username="猫眼订阅", userid="", date="2026-06-10 09:00:00", torrent_name="Inception.1080p"),
     ]
     sub_hist = [
         SimpleNamespace(name="沙丘", username="alice", date="2026-03-01 08:00:00"),
@@ -674,11 +675,30 @@ def test_mp_user_closure_identity_graph_pt_growth_and_self_service(tmp_path: Pat
                 "inbound_messages": [{"userid": "wx_alice", "channel": "微信", "reg_time": "2026-01-08 22:15:00"}],
                 "outbound_message_count": 42,
                 "agent_chats": [{"username": "89110715", "channel": "Telegram", "created_at": "2026-02-01 21:00:00"}],
+                "site_counts": {"active": 2, "total": 2},
+                "site_stats": [
+                    {"domain": "audiences.me", "name": "观众", "success": 1000, "fail": 5, "seconds": 1, "lst_state": 0},
+                    {"domain": "ourbits.club", "name": "我堡", "success": 800, "fail": 200, "seconds": 5, "lst_state": 1},
+                ],
+                "download_failures": [{"site_name": "AGSVPT", "error_message": "种子数据有误 https://secret.example/dl?id=1", "retry_count": 1}],
+                "pending_queues": {"transfer": 3, "download": 0},
+                "plugins_summary": {"enabled": 12, "total": 14},
+                "agent_invocations": {"total": 100, "succeeded": 98, "failed": 2},
             },
         )
         assert mp_ops is not None and mp_ops["has_data"] is True
         assert mp_ops["pt_growth"]["upload_delta_tb"] == 2.0
         assert mp_ops["bot_ops"]["inbound_total"] == 1 and mp_ops["bot_ops"]["agent_chat_total"] == 1
+        # Verify v1.2 MoviePilot ops health + path/URL/IP/cred redaction + non-overlapping watch/best sites
+        oh = mp_ops["ops_health"]
+        assert oh["has_data"] is True and oh["transfer_fail_count"] == 1
+        assert "/vol1/secret" not in json.dumps(oh, ensure_ascii=False)
+        assert "https://secret.example" not in json.dumps(oh, ensure_ascii=False)
+        assert oh["site_health"]["watch_sites"][0]["name"] == "我堡"
+        assert oh["site_health"]["best_sites"][0]["name"] == "观众"
+        assert oh["plugins_enabled"] == 12 and oh["agent_invocations"]["success_pct"] == 98.0
+        san = collector._sanitize_ops_reason("连接 192.168.33.120:8080 失败 smb://u:p@10.0.0.1/s passkey=abc123\n第二行隐私")
+        assert "192.168.33.120" not in san and "smb://" not in san and "abc123" not in san and "第二行隐私" not in san
         # Privacy: raw channel IDs are masked / resolved to Emby username in bot_ops, and system sources excluded from detected_aliases
         assert mp_ops["bot_ops"]["top_bot_requesters"][0]["actor"] == "alice"
         assert "猫眼订阅" not in mp_ops["detected_aliases"]
@@ -721,6 +741,8 @@ def test_mp_user_closure_identity_graph_pt_growth_and_self_service(tmp_path: Pat
         assert "bob" not in alice_html.lower()
         admin_html = (out_dir / "admin_2026.html").read_text(encoding="utf-8")
         assert "PT 站点年度成长战报" in admin_html and "+2.0 TB" in admin_html and "全服点片贡献榜" in admin_html
+        assert "MoviePilot 系统运维概况" in admin_html and "PT 站点连通健康度" in admin_html and "月度整理入库节奏" in admin_html
+        assert "账单" not in alice_html and "账单" not in admin_html
 
         # 4. /my_report strict isolation test via plugin instance
         class _DummyPluginBase:

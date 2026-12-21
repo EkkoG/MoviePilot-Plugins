@@ -711,7 +711,7 @@ def _build_stage2_prompt(kind: str, scope: str, tier: str, year: int) -> str:
     return f"""你是{tone}。文风鲜活克制、像精品纸媒专栏，零 AI 套话，零 emoji，零 Markdown。
 {tier_rules}
 {"严格隐私边界：这是单人独立报告，绝不可提及任何其他用户名或全服排名！" if scope == "user" else "管理员全局视角：把 MoviePilot 自动整理入库表现与 Emby 多人观影数据自然结合。"}
-用词要求：保持平实自然、像精品纸媒专栏，禁用「带货」「蹭车」「白嫖」「冷宫」「巨无霸」「强迫症」「续命」「自首」「嘴硬」「吃灰」等生硬网梗或歧义词。
+用词要求：保持平实自然、像精品纸媒专栏，禁用「带货」「蹭车」「白嫖」「冷宫」「巨无霸」「强迫症」「续命」「自首」「嘴硬」「吃灰」「账单」「分账单」等生硬网梗或容易引起误会的词。
 
 请直接输出严格合法的 JSON 报告蓝图（不附带 Markdown 代码块）：
 - 绝不编造输入事实包以外的任何数字、日期、片名、番号、女优名或设备名。
@@ -953,7 +953,7 @@ def hydrate_storyboard(
                     blocks.append({
                         "widget": wtype,
                         "title": _clean_text(raw_blk.get("title"), 40, append_period=False) or (
-                            "双屏人格分账单" if dp.get("mode") == "dual_screen" else "昼夜双面分账单"
+                            "双屏观影对比" if dp.get("mode") == "dual_screen" else "时段观影对比"
                         ),
                         "caption": _clean_text(raw_blk.get("caption"), 160),
                         "data": dp,
@@ -1187,6 +1187,8 @@ def _fingerprint(version: str, fact_bundle: Dict[str, Any], scope: str = "user")
         if mp.get("has_data"):
             ptg = mp.get("pt_growth") or {}
             bops = mp.get("bot_ops") or {}
+            ops_h = mp.get("ops_health") or {}
+            sh = ops_h.get("site_health") or {}
             payload["mp"] = {
                 "tr": mp.get("transfer_total"),
                 "dl": mp.get("download_total"),
@@ -1196,6 +1198,9 @@ def _fingerprint(version: str, fact_bundle: Dict[str, Any], scope: str = "user")
                 "pt_seed": ptg.get("seeding_count"),
                 "linked": mp.get("linked_users_count"),
                 "bot_in": bops.get("inbound_total"),
+                "ops_sites": sh.get("active_sites"),
+                "ops_dl_fail": (ops_h.get("download_failures") or {}).get("total"),
+                "ops_tr_fail": ops_h.get("transfer_fail_count"),
             }
         cu = fact_bundle.get("compare_users") or {}
         payload["users"] = [r.get("username") for r in (cu.get("leaderboard") or [])]

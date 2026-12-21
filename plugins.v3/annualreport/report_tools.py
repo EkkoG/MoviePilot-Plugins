@@ -267,7 +267,7 @@ class ReportToolbox:
             {
                 "type": "function",
                 "name": "get_device_personas",
-                "description": "拆解「双屏人格分账单」（大屏端 vs 小屏/桌面端消费反差及跨设备无缝接力；单设备用户自动切换为工作日夜 vs 周末白天分账），可配套渲染 device_receipts 积木。",
+                "description": "拆解「双屏观影对比」（大屏端 vs 小屏/桌面端观看差异及跨设备无缝接力；单设备用户自动切换为工作日晚间 vs 周末与白天对比），可配套渲染 device_receipts 组件。",
                 "parameters": {"type": "object", "properties": {}, "required": []},
             },
             {
@@ -809,12 +809,12 @@ class ReportToolbox:
 
         if len(big_s) >= 2 and len(small_s) >= 2 and min(big_sec, small_sec) / total_sec >= 0.08:
             mode = "dual_screen"
-            left_label, right_label = "客厅大屏账单", "随身小屏账单"
-            left_sub, right_sub = "电视 / 盒子正襟危坐", "手机 / 平板 / 电脑放飞模式"
+            left_label, right_label = "客厅大屏", "随身小屏"
+            left_sub, right_sub = "电视 / 盒子端", "手机 / 平板 / 电脑端"
             left_pool, right_pool = big_s, small_s
         else:
             mode = "time_split"
-            left_label, right_label = "工作日晚间账单", "周末与白昼账单"
+            left_label, right_label = "工作日晚间", "周末与白天"
             left_sub, right_sub = "周一至周五 18:00–05:59", "周末全天与工作日白天"
             left_pool = [
                 s for s in pool

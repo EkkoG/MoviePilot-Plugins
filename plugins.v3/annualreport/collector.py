@@ -809,8 +809,54 @@ def merge_identity_mappings(
     return {k: v for k, v in sorted(merged.items()) if v}
 
 
+def _format_storage_label(raw_storage: Any) -> str:
+    s = str(raw_storage or "").strip()
+    if not s:
+        return "未知存储"
+    sl = s.lower()
+    mapping = {
+        "local": "本地存储",
+        "u115": "115 网盘",
+        "alipan": "阿里云盘",
+        "rclone": "Rclone",
+        "smb": "SMB 共享",
+        "alist": "Alist 网盘",
+    }
+    if sl in mapping:
+        return mapping[sl]
+    if sl.startswith("storage-") and len(s) > 16:
+        return "扩展存储"
+    return s[:18]
+
+
+def _sanitize_ops_reason(raw_msg: Any) -> str:
+    """Group and redact private NAS paths, internal IPs, URLs, and credentials from error messages."""
+    s = str(raw_msg or "").replace("\r", "\n").split("\n", 1)[0].strip()
+    if not s:
+        return "未知原因"
+    # Strip any scheme URL (http/https/smb/socks5/ftp/etc.) and user:pass@ credentials
+    s = re.sub(r"[a-zA-Z][a-zA-Z0-9+.-]*://\S+", "", s)
+    s = re.sub(r"\b[^\s:@/]+:[^\s@/]+@[^\s/]+", "", s)
+    # Redact inline key/token/cookie/secret pairs
+    s = re.sub(r"(?i)\b(?:passkey|apikey|api_key|token|cookie|secret|password)\s*[=:]\s*\S+", "", s)
+    # Redact IPv4 addresses (with optional port) and host='...' / port=...
+    s = re.sub(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b", "[内网地址]", s)
+    s = re.sub(r"host=['\"][^'\"]+['\"]", "host='[已隐藏]'", s)
+    # Redact UNC paths, Windows paths, and generic Unix filesystem paths
+    s = re.sub(r"\\\\[^\s\\]+\\[^\s]+", "", s)
+    s = re.sub(r"[A-Za-z]:\\[^\s]+", "", s)
+    s = re.sub(r"(?:/[^\s/：:，,。\]）】]+){2,}.*", "", s)
+    s = s.replace("【u115】", "115 网盘：").strip(" ：:，,。")
+    s = re.sub(r"\s+", " ", s)
+    if not s:
+        return "目标存储访问或路径异常"
+    if len(s) > 36:
+        s = s[:36].rstrip("，,、:： ") + "…"
+    return s
+
+
 def _load_mp_auxiliary_tables(year: int) -> Dict[str, Any]:
-    """Read-only load of MoviePilot User, ChannelAuthorization, SiteUserData, Message, and AgentChat via host UoW.
+    """Read-only load of MoviePilot User, ChannelAuthorization, SiteUserData, Message, AgentChat & Ops Health.
 
     Strictly selects non-secret columns only; gracefully degrades to empty dicts outside MP host.
     """
@@ -821,6 +867,12 @@ def _load_mp_auxiliary_tables(year: int) -> Dict[str, Any]:
         "inbound_messages": [],
         "outbound_message_count": 0,
         "agent_chats": [],
+        "site_stats": [],
+        "site_counts": {"active": 0, "total": 0},
+        "download_failures": [],
+        "pending_queues": {"transfer": 0, "download": 0},
+        "plugins_summary": {"enabled": 0, "total": 0},
+        "agent_invocations": {"total": 0, "succeeded": 0, "failed": 0},
     }
     try:
         from sqlalchemy import func, select
@@ -830,8 +882,8 @@ def _load_mp_auxiliary_tables(year: int) -> Dict[str, Any]:
 
     y_start_day = f"{year}-01-01"
     y_end_day = f"{year}-12-31"
-    y_start_ts = f"{year}-01-01 00:00:00"
-    y_end_ts = f"{year}-12-31 23:59:59"
+    y_start_ts = f"{year}-01-01"
+    y_next_ts = f"{year + 1}-01-01"
 
     # 1. MoviePilot users (strictly non-secret identity fields only)
     try:
@@ -964,7 +1016,7 @@ def _load_mp_auxiliary_tables(year: int) -> Dict[str, Any]:
                 .where(
                     Message.action == 0,
                     Message.reg_time >= y_start_ts,
-                    Message.reg_time <= y_end_ts,
+                    Message.reg_time < y_next_ts,
                 )
             ).all()
             out_cnt = db.execute(
@@ -972,7 +1024,7 @@ def _load_mp_auxiliary_tables(year: int) -> Dict[str, Any]:
                 .where(
                     Message.action == 1,
                     Message.reg_time >= y_start_ts,
-                    Message.reg_time <= y_end_ts,
+                    Message.reg_time < y_next_ts,
                 )
             ).scalar() or 0
             return (
@@ -1003,7 +1055,7 @@ def _load_mp_auxiliary_tables(year: int) -> Dict[str, Any]:
                 select(AgentChat.username, AgentChat.channel, AgentChat.created_at)
                 .where(
                     AgentChat.created_at >= y_start_ts,
-                    AgentChat.created_at <= y_end_ts,
+                    AgentChat.created_at < y_next_ts,
                 )
             ).all()
             return [
@@ -1017,6 +1069,137 @@ def _load_mp_auxiliary_tables(year: int) -> Dict[str, Any]:
             ]
 
         out["agent_chats"] = run_sync_transaction(_q_chats)
+    except Exception:
+        pass
+
+    # 5. PT Site connectivity & health (Site + SiteStatistic, strictly non-secret columns)
+    try:
+        from app.db.models.site import Site
+        from app.db.models.sitestatistic import SiteStatistic
+
+        def _q_site_health(db: Any) -> Tuple[Dict[str, int], List[Dict[str, Any]]]:
+            sites_rows = db.execute(select(Site.domain, Site.name, Site.is_active)).all()
+            domain_to_name: Dict[str, str] = {}
+            active_domains: set[str] = set()
+            active_cnt = 0
+            for dom, sname, is_act in sites_rows:
+                ds = str(dom or "").strip().lower()
+                if ds:
+                    domain_to_name[ds] = str(sname or ds).strip()
+                    if is_act:
+                        active_domains.add(ds)
+                        active_cnt += 1
+            stat_rows = db.execute(
+                select(
+                    SiteStatistic.domain,
+                    SiteStatistic.success,
+                    SiteStatistic.fail,
+                    SiteStatistic.seconds,
+                    SiteStatistic.lst_state,
+                )
+            ).all()
+            stats_list: List[Dict[str, Any]] = []
+            for dom, succ, fail, secs, lst_st in stat_rows:
+                ds = str(dom or "").strip().lower()
+                if not ds or (sites_rows and ds not in active_domains):
+                    continue
+                s_n = int(succ or 0)
+                f_n = int(fail or 0)
+                if s_n + f_n <= 0:
+                    continue
+                stats_list.append({
+                    "domain": ds,
+                    "name": domain_to_name.get(ds) or ds,
+                    "success": s_n,
+                    "fail": f_n,
+                    "seconds": int(secs or 0),
+                    "lst_state": int(lst_st or 0),
+                })
+            return {"active": active_cnt, "total": len(sites_rows)}, stats_list
+
+        scounts, sstats = run_sync_transaction(_q_site_health)
+        out["site_counts"] = scounts
+        out["site_stats"] = sstats
+    except Exception:
+        pass
+
+    # 6. DownloadFailure records in `year`
+    try:
+        from app.db.models.downloadfailure import DownloadFailure
+
+        def _q_dl_fail(db: Any) -> List[Dict[str, Any]]:
+            rows = db.execute(
+                select(
+                    DownloadFailure.site_name,
+                    DownloadFailure.error_message,
+                    DownloadFailure.retry_count,
+                    DownloadFailure.first_failed_at,
+                ).where(
+                    DownloadFailure.first_failed_at >= y_start_ts,
+                    DownloadFailure.first_failed_at < y_next_ts,
+                )
+            ).all()
+            return [
+                {
+                    "site_name": str(r[0] or "").strip(),
+                    "error_message": str(r[1] or "").strip(),
+                    "retry_count": int(r[2] or 0),
+                }
+                for r in rows
+            ]
+
+        out["download_failures"] = run_sync_transaction(_q_dl_fail)
+    except Exception:
+        pass
+
+    # 7. Pending queues + enabled plugins + AI agent tool invocations (each isolated so missing models never break others)
+    try:
+        from app.db.models.transferpending import TransferPending
+
+        def _q_pending_tr(db: Any) -> int:
+            return int(db.execute(select(func.count(TransferPending.id))).scalar() or 0)
+
+        out["pending_queues"]["transfer"] = run_sync_transaction(_q_pending_tr)
+    except Exception:
+        pass
+
+    try:
+        from app.db.models.plugininstance import PluginInstance
+
+        def _q_plugins(db: Any) -> Dict[str, int]:
+            rows = db.execute(select(PluginInstance.is_enabled)).all()
+            en = sum(1 for (x,) in rows if x)
+            return {"enabled": en, "total": len(rows)}
+
+        out["plugins_summary"] = run_sync_transaction(_q_plugins)
+    except Exception:
+        pass
+
+    try:
+        from app.db.models.agentinvocation import AgentInvocation
+
+        def _q_agent_inv(db: Any) -> Dict[str, int]:
+            rows = db.execute(
+                select(AgentInvocation.status, func.count(AgentInvocation.id))
+                .where(
+                    AgentInvocation.created_at >= y_start_ts,
+                    AgentInvocation.created_at < y_next_ts,
+                )
+                .group_by(AgentInvocation.status)
+            ).all()
+            tot = 0
+            succ = 0
+            fail = 0
+            for st, cnt in rows:
+                c = int(cnt or 0)
+                tot += c
+                if str(st or "").lower() == "succeeded":
+                    succ += c
+                elif str(st or "").lower() == "failed":
+                    fail += c
+            return {"total": tot, "succeeded": succ, "failed": fail}
+
+        out["agent_invocations"] = run_sync_transaction(_q_agent_inv)
     except Exception:
         pass
 
@@ -1523,11 +1706,25 @@ def collect_mp_ops_stats(
     tr_title_cat: Dict[str, str] = {}
     tr_by_cat: Counter = Counter()
     tr_by_month: Counter = Counter()
+    tr_storage_routes: Counter = Counter()
+    tr_downloaders: Counter = Counter()
+    tr_fail_reasons: Counter = Counter()
+    tr_fail_count = 0
 
     for it in transfers:
         tr_count += 1
         if getattr(it, "status", False):
             tr_success += 1
+        else:
+            tr_fail_count += 1
+            tr_fail_reasons[_sanitize_ops_reason(getattr(it, "errmsg", None))] += 1
+        src_st = getattr(it, "src_storage", None)
+        dst_st = getattr(it, "dest_storage", None)
+        if src_st and dst_st:
+            tr_storage_routes[f"{_format_storage_label(src_st)} → {_format_storage_label(dst_st)}"] += 1
+        dlr_tr = str(getattr(it, "downloader", None) or "").strip()
+        if dlr_tr:
+            tr_downloaders[dlr_tr] += 1
         sz = _extract_file_size_bytes(getattr(it, "src_fileitem", None)) or _extract_file_size_bytes(
             getattr(it, "dest_fileitem", None)
         )
@@ -1552,6 +1749,7 @@ def collect_mp_ops_stats(
 
     dl_count = 0
     dl_sites: Counter = Counter()
+    dl_downloaders: Counter = Counter()
     dl_titles: set[str] = set()
     source_dl_counts: Counter = Counter()
     source_titles: Dict[str, set[str]] = defaultdict(set)
@@ -1581,6 +1779,9 @@ def collect_mp_ops_stats(
         site = str(getattr(it, "torrent_site", None) or "").strip()
         if site:
             dl_sites[site] += 1
+        dlr_dl = str(getattr(it, "downloader", None) or "").strip()
+        if dlr_dl:
+            dl_downloaders[dlr_dl] += 1
         title = str(getattr(it, "title", None) or "").strip()
         raw_u = str(getattr(it, "username", None) or "").strip()
         raw_uid = str(getattr(it, "userid", None) or "").strip()
@@ -1946,6 +2147,111 @@ def collect_mp_ops_stats(
         else None
     )
 
+    # MoviePilot System Operations & Health Telemetry (Admin Global ONLY)
+    site_stats_raw = list(aux.get("site_stats") or [])
+    site_counts = dict(aux.get("site_counts") or {})
+    site_health: Optional[Dict[str, Any]] = None
+    if site_stats_raw or site_counts.get("total"):
+        tot_req = sum(int(s.get("success", 0)) + int(s.get("fail", 0)) for s in site_stats_raw)
+        tot_succ = sum(int(s.get("success", 0)) for s in site_stats_raw)
+        enriched_sites = []
+        for s in site_stats_raw:
+            reqs = int(s.get("success", 0)) + int(s.get("fail", 0))
+            spct = round(int(s.get("success", 0)) / max(reqs, 1) * 100.0, 1)
+            enriched_sites.append({
+                "name": s.get("name") or s.get("domain") or "",
+                "requests": reqs,
+                "fail": int(s.get("fail", 0)),
+                "success_pct": spct,
+                "seconds": int(s.get("seconds", 0)),
+            })
+        watch_sites = sorted(
+            [s for s in enriched_sites if s["requests"] >= 50 and (s["success_pct"] < 95.0 or s["seconds"] >= 4)],
+            key=lambda x: (x["success_pct"], -x["fail"]),
+        )[:4]
+        watch_names = {s["name"] for s in watch_sites}
+        best_sites = sorted(
+            [
+                s for s in enriched_sites
+                if s["requests"] >= 50 and s["success_pct"] >= 98.0 and s["seconds"] < 4 and s["name"] not in watch_names
+            ],
+            key=lambda x: (-x["requests"], -x["success_pct"]),
+        )[:4]
+        site_health = {
+            "active_sites": int(site_counts.get("active") or 0),
+            "total_sites": int(site_counts.get("total") or 0),
+            "total_requests": tot_req,
+            "overall_success_pct": round(tot_succ / max(tot_req, 1) * 100.0, 1) if tot_req else 0.0,
+            "best_sites": best_sites,
+            "watch_sites": watch_sites,
+        }
+
+    dl_fail_rows = list(aux.get("download_failures") or [])
+    dl_fail_reasons: Counter = Counter()
+    dl_fail_sites: Counter = Counter()
+    for df in dl_fail_rows:
+        dl_fail_reasons[_sanitize_ops_reason(df.get("error_message"))] += 1
+        sname = str(df.get("site_name") or "").strip()
+        if sname:
+            dl_fail_sites[sname] += 1
+    download_failures = (
+        {
+            "total": len(dl_fail_rows),
+            "top_reasons": [{"reason": k, "count": v} for k, v in dl_fail_reasons.most_common(4)],
+            "top_sites": [{"name": k, "count": v} for k, v in dl_fail_sites.most_common(4)],
+        }
+        if dl_fail_rows
+        else None
+    )
+
+    dlr_counter = dl_downloaders if dl_downloaders else tr_downloaders
+    dlr_total = sum(dlr_counter.values()) or 1
+    route_total = sum(tr_storage_routes.values()) or 1
+    pending_q = dict(aux.get("pending_queues") or {})
+    plugins_s = dict(aux.get("plugins_summary") or {})
+    agent_inv = dict(aux.get("agent_invocations") or {})
+    agent_inv_tot = int(agent_inv.get("total") or 0)
+    agent_inv_succ = int(agent_inv.get("succeeded") or 0)
+
+    ops_health = (
+        {
+            "has_data": True,
+            "site_health": site_health,
+            "transfer_fail_count": tr_fail_count,
+            "transfer_fail_reasons": [{"reason": k, "count": v} for k, v in tr_fail_reasons.most_common(4)],
+            "download_failures": download_failures,
+            "storage_routes": [
+                {"route": k, "count": v, "pct": round(v / route_total * 100.0, 1)}
+                for k, v in tr_storage_routes.most_common(4)
+            ],
+            "downloader_split": [
+                {"name": k, "count": v, "pct": round(v / dlr_total * 100.0, 1)}
+                for k, v in dlr_counter.most_common(4)
+            ],
+            "pending_transfer": int(pending_q.get("transfer") or 0),
+            "pending_download": int(pending_q.get("download") or 0),
+            "plugins_enabled": int(plugins_s.get("enabled") or 0),
+            "plugins_total": int(plugins_s.get("total") or 0),
+            "agent_invocations": {
+                "total": agent_inv_tot,
+                "succeeded": agent_inv_succ,
+                "failed": int(agent_inv.get("failed") or 0),
+                "success_pct": round(agent_inv_succ / max(agent_inv_tot, 1) * 100.0, 1) if agent_inv_tot else 0.0,
+            } if agent_inv_tot > 0 else None,
+        }
+        if (
+            site_health
+            or tr_storage_routes
+            or dlr_counter
+            or tr_fail_count
+            or dl_fail_rows
+            or pending_q.get("transfer")
+            or plugins_s.get("total")
+            or agent_inv_tot
+        )
+        else None
+    )
+
     return {
         "has_data": True,
         "year": year,
@@ -1975,6 +2281,7 @@ def collect_mp_ops_stats(
         "pt_growth": pt_growth,
         "requester_impact": requester_impact,
         "bot_ops": bot_ops,
+        "ops_health": ops_health,
         "linked_users_count": sum(1 for v in per_user_mp.values() if v.get("linked")),
         "per_user_mp": per_user_mp,
         "mp_user_to_emby": mp_user_to_emby,
