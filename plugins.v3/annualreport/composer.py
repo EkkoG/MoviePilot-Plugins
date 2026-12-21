@@ -22,6 +22,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -35,7 +36,7 @@ from .report_tools import ReportToolbox
 _T = TypeVar("_T")
 
 STAGE1_PROMPT_VERSION = "mp_stage1_v1"
-STAGE2_PROMPT_VERSION = "mp_stage2_v1"
+STAGE2_PROMPT_VERSION = "mp_stage2_v2"
 
 VALID_MOODS = ("midnight_gold", "cinema_amber", "noir_rose", "emerald_slate", "violet_dusk")
 
@@ -167,11 +168,23 @@ def _clean_keywords(val: Any) -> List[Dict[str, str]]:
     for it in val[:3]:
         if not isinstance(it, dict):
             continue
-        w = _clean_text(it.get("word"), 12, append_period=False)
-        d = _clean_text(it.get("desc"), 90)
+        w = _clean_text(it.get("word"), 10, append_period=False)
+        d = _clean_text(it.get("desc"), 42, append_period=False)
         if w and d:
             out.append({"word": w, "desc": d})
     return out
+
+
+def _first_present(mapping: Mapping[str, Any], *keys: str) -> Any:
+    """Return the first non-None, non-empty-string value (preserving numeric 0 / 0.0)."""
+    for k in keys:
+        v = mapping.get(k)
+        if v is None:
+            continue
+        if isinstance(v, str) and not v.strip():
+            continue
+        return v
+    return None
 
 
 def _clean_findings(val: Any) -> List[Dict[str, str]]:
@@ -181,10 +194,99 @@ def _clean_findings(val: Any) -> List[Dict[str, str]]:
     for it in val[:4]:
         if not isinstance(it, dict):
             continue
-        t = _clean_text(it.get("title"), 30, append_period=False)
-        b = _clean_text(it.get("body"), 140)
-        if t and b:
-            out.append({"title": t, "body": b})
+        t = _clean_text(it.get("title"), 24, append_period=False)
+        m_raw = _first_present(it, "metric", "stat", "value")
+        m = _clean_text(m_raw, 20, append_period=False) if m_raw is not None else ""
+        b = _clean_text(it.get("body"), 64)
+        if t and (b or m):
+            item: Dict[str, str] = {"title": t, "body": b}
+            if m:
+                item["metric"] = m
+            out.append(item)
+    return out
+
+
+_METRIC_LINE_RE = re.compile(
+    r"^([^：:]{2,18}?)(?:：\s*|(?<!\d):\s*)([^\s（(]+(?:\s+[A-Za-z%℃°\u4e00-\u9fff/]{1,8})?)(?:\s*[（(]([^）)]{1,36})[）)])?$"
+)
+
+
+def _clean_contrast_facts(val: Any, limit: int = 4) -> List[Dict[str, Any]]:
+    """Normalize contrast_facts into structured visual UI cards (compare bar / metric tile / short note)."""
+    if not isinstance(val, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw in val:
+        if len(out) >= limit:
+            break
+        item: Optional[Dict[str, Any]] = None
+        if isinstance(raw, Mapping):
+            l_lbl = _clean_text(raw.get("left_label"), 14, append_period=False)
+            r_lbl = _clean_text(raw.get("right_label"), 14, append_period=False)
+            l_raw = _first_present(raw, "left_val", "left", "before")
+            r_raw = _first_present(raw, "right_val", "right", "after")
+            l_val = _clean_text(l_raw, 20, append_period=False) if l_raw is not None else ""
+            r_val = _clean_text(r_raw, 20, append_period=False) if r_raw is not None else ""
+            if (l_lbl or l_val) and (r_lbl or r_val):
+                pct_raw = raw.get("left_pct")
+                left_pct: Optional[int] = None
+                if pct_raw is not None and not isinstance(pct_raw, bool):
+                    try:
+                        pct_in = pct_raw.strip().rstrip("%").strip() if isinstance(pct_raw, str) else pct_raw
+                        pct_f = float(pct_in)
+                        if math.isfinite(pct_f):
+                            left_pct = max(8, min(92, int(round(pct_f))))
+                    except (TypeError, ValueError, OverflowError):
+                        left_pct = None
+                item = {
+                    "mode": "compare",
+                    "label": _clean_text(_first_present(raw, "label", "title"), 18, append_period=False) or "核心对比",
+                    "left_label": l_lbl or "左侧",
+                    "left_val": l_val if l_val != "" else (l_lbl or "0"),
+                    "right_label": r_lbl or "右侧",
+                    "right_val": r_val if r_val != "" else (r_lbl or "0"),
+                    "left_pct": left_pct if left_pct is not None else 50,
+                }
+            else:
+                lbl = _clean_text(_first_present(raw, "label", "title", "name", "key"), 18, append_period=False)
+                val_raw = _first_present(raw, "value", "val", "stat")
+                val_s = _clean_text(val_raw, 24, append_period=False) if val_raw is not None else ""
+                det_raw = _first_present(raw, "detail", "sub", "note", "caption", "desc")
+                det = _clean_text(det_raw, 38, append_period=False) if det_raw is not None else ""
+                delta_raw = _first_present(raw, "delta", "change", "badge")
+                delta = _clean_text(delta_raw, 16, append_period=False) if delta_raw is not None else ""
+                if lbl and val_s != "":
+                    item = {"mode": "metric", "label": lbl, "value": val_s, "detail": det, "delta": delta}
+                else:
+                    txt = _clean_text(raw, 54, append_period=False)
+                    if txt:
+                        item = {"mode": "note", "text": txt}
+        else:
+            txt = _clean_text(raw, 64, append_period=False)
+            if txt:
+                m = _METRIC_LINE_RE.match(txt)
+                if (
+                    m
+                    and not re.fullmatch(r"[\d\s.\-]+", m.group(1).strip())
+                    and re.search(r"\d", m.group(2))
+                    and len(m.group(2).strip()) <= 24
+                ):
+                    item = {
+                        "mode": "metric",
+                        "label": m.group(1).strip(),
+                        "value": m.group(2).strip(),
+                        "detail": (m.group(3) or "").strip(),
+                        "delta": "",
+                    }
+                else:
+                    item = {"mode": "note", "text": _clean_text(txt, 54, append_period=False)}
+        if not item:
+            continue
+        sig = json.dumps(item, ensure_ascii=False, sort_keys=True)
+        if sig not in seen:
+            seen.add(sig)
+            out.append(item)
     return out
 
 
@@ -708,38 +810,43 @@ def _build_stage2_prompt(kind: str, scope: str, tier: str, year: int) -> str:
         "ticket": "【轻量致谢版】：极简 2 章轻量手记！用 `cinema_ticket`、`diary_timeline`、`curated_gallery`、`contrast_facts`、`share_card`。",
     }[tier]
 
-    return f"""你是{tone}。文风鲜活克制、像精品纸媒专栏，零 AI 套话，零 emoji，零 Markdown。
+    return f"""你是{tone}。采用【UI 视觉优先、极简短文】风格：能用图表、指标卡、比例条、海报墙表达的，绝不用长段落文字复述！零 AI 套话，零 emoji，零 Markdown。
 {tier_rules}
 {"严格隐私边界：这是单人独立报告，绝不可提及任何其他用户名或全服排名！" if scope == "user" else "管理员全局视角：把 MoviePilot 自动整理入库表现与 Emby 多人观影数据自然结合。"}
-用词要求：保持平实自然、像精品纸媒专栏，禁用「订单」「下单」「采买」「结账」「营业」「账单」「分账单」「带货」「蹭车」「白嫖」「冷宫」「巨无霸」「强迫症」「搬运」「消化」「主理人」「下钻」「续命」「自首」「嘴硬」「吃灰」等电商/物流/黑话/生硬网梗。
+用词要求：平实精炼，禁用「订单」「下单」「采买」「结账」「营业」「账单」「分账单」「带货」「蹭车」「白嫖」「冷宫」「巨无霸」「强迫症」「搬运」「消化」「主理人」「下钻」「续命」「自首」「嘴硬」「吃灰」等电商/物流/黑话/生硬网梗。
 
 请直接输出严格合法的 JSON 报告蓝图（不附带 Markdown 代码块）：
 - 绝不编造输入事实包以外的任何数字、日期、片名、番号、女优名或设备名。
-- `persona_title` 4–9 个汉字，不得包含用户名，不得与 `avoid_titles` 重复。
+- `persona_title` 4–8 个汉字，不得包含用户名，不得与 `avoid_titles` 重复。
+- 严格控字：不要在 `hero_deck` 或 `section.lead` 里罗列下面图表已展示的数字；`section.lead` 可留空 `""` 或只写 1 句 28 字内短眉评；每个 widget 的 `caption` 可留空或 ≤ 18 字。
 - 可用 `widget` 仅限：{', '.join(widgets)}
 - `ranking_bars` 的 `dimension` 仅限：{', '.join(dims)}
 - `diary_timeline` 的 `date` 必须是事实包或深挖记录中真实存在的 `YYYY-MM-DD`。
-- `curated_gallery` 的 `ref` 必须严格使用真实作品名（主库）或原始番号 code（18+），每项配 16–34 字专属短评。
+- `curated_gallery` 的 `ref` 必须严格使用真实作品名（主库）或原始番号 code（18+），每项 `note` 仅 6–18 字短评。
+- `contrast_facts` 优先使用结构化视觉卡片（不要写长句子）：
+  - 指标卡：`{{"label": "6-12字指标名", "value": "核心大字数值", "detail": "可选12字内补充", "delta": "可选如 +18%"}}`
+  - 比例对比条：`{{"label": "对比标题", "left_label": "左项", "left_val": "数值", "right_label": "右项", "right_val": "数值", "left_pct": 72}}`
+- `findings_ops`（仅全局）每条 `finding` 带 `metric` 大字徽章 + 28 字内精炼结论，每条 `suggestion` ≤ 30 字。
 - 不要重复放同一个图表；单章不超过 4 个模块。{mood_hint}
 
 输出 JSON 结构：
 {{
   "theme_mood": "midnight_gold",
-  "persona_title": "4-9字专属称号",
-  "hero_headline": "10-22字专属年度大标题",
-  "hero_deck": "65-120字开篇导语",
+  "persona_title": "4-8字专属称号",
+  "hero_headline": "8-18字专属年度大标题",
+  "hero_deck": "16-38字单句副标题（不复述下方KPI数字）",
   "sections": [
     {{
       "kicker": "第一章 · 简短眉标",
-      "title": "个性化章节大标题",
-      "lead": "70-160字杂志专栏叙事段落",
+      "title": "8-16字章节大标题",
+      "lead": "可选0-28字一句短评（图表已自解释则留空）",
       "blocks": [
-        {{"widget": "cinema_ticket", "hall": "如 客厅巨幕厅", "seat": "如 年度主座", "featured": "头号作品名", "tagline": "18-36字票根印字"}}
+        {{"widget": "cinema_ticket", "hall": "如 客厅巨幕厅", "seat": "如 年度主座", "featured": "头号作品名", "tagline": "8-22字票根印字"}}
       ]
     }}
   ],
   "closing_kicker": "{next_year} 观影签",
-  "closing_letter": "45-100字走心收官寄语"
+  "closing_letter": "14-36字利落收官寄语"
 }}"""
 
 
@@ -808,11 +915,11 @@ def hydrate_storyboard(
     if mood not in VALID_MOODS:
         mood = default_mood
 
-    persona_title = _clean_text(raw_sb.get("persona_title"), 24, append_period=False)
-    hero_headline = _clean_text(raw_sb.get("hero_headline"), 52, append_period=False)
-    hero_deck = _clean_text(raw_sb.get("hero_deck"), 260)
-    closing_kicker = _clean_text(raw_sb.get("closing_kicker"), 28, append_period=False) or f"{toolbox.year + 1} 观影签"
-    closing_letter = _clean_text(raw_sb.get("closing_letter"), 220)
+    persona_title = _clean_text(raw_sb.get("persona_title"), 20, append_period=False)
+    hero_headline = _clean_text(raw_sb.get("hero_headline"), 36, append_period=False)
+    hero_deck = _clean_text(raw_sb.get("hero_deck"), 68)
+    closing_kicker = _clean_text(raw_sb.get("closing_kicker"), 24, append_period=False) or f"{toolbox.year + 1} 观影签"
+    closing_letter = _clean_text(raw_sb.get("closing_letter"), 72)
 
     hydrated_sections: List[Dict[str, Any]] = []
     has_leaderboard = False
@@ -836,9 +943,9 @@ def hydrate_storyboard(
     for idx, raw_sec in enumerate((raw_sb.get("sections") or [])[:8], 1):
         if not isinstance(raw_sec, dict):
             continue
-        kicker = _clean_text(raw_sec.get("kicker"), 32, append_period=False)
-        title = _clean_text(raw_sec.get("title"), 48, append_period=False)
-        lead = _clean_text(raw_sec.get("lead"), 360)
+        kicker = _clean_text(raw_sec.get("kicker"), 24, append_period=False)
+        title = _clean_text(raw_sec.get("title"), 32, append_period=False)
+        lead = _clean_text(raw_sec.get("lead"), 56)
 
         blocks: List[Dict[str, Any]] = []
         for raw_blk in (raw_sec.get("blocks") or [])[:5]:
@@ -854,31 +961,31 @@ def hydrate_storyboard(
                 used_singletons.add(wtype)
                 blocks.append({
                     "widget": "cinema_ticket",
-                    "hall": _clean_text(raw_blk.get("hall"), 30, append_period=False) or "私人放映厅",
-                    "seat": _clean_text(raw_blk.get("seat"), 24, append_period=False) or f"{toolbox.year} 年度座",
-                    "featured": _clean_text(raw_blk.get("featured"), 40, append_period=False),
-                    "tagline": _clean_text(raw_blk.get("tagline"), 80),
+                    "hall": _clean_text(raw_blk.get("hall"), 24, append_period=False) or "私人放映厅",
+                    "seat": _clean_text(raw_blk.get("seat"), 20, append_period=False) or f"{toolbox.year} 年度座",
+                    "featured": _clean_text(raw_blk.get("featured"), 36, append_period=False),
+                    "tagline": _clean_text(raw_blk.get("tagline"), 44, append_period=False),
                 })
             elif wtype == "trait_spectrum":
                 used_singletons.add(wtype)
                 blocks.append({
                     "widget": "trait_spectrum",
-                    "title": _clean_text(raw_blk.get("title"), 36, append_period=False) or "观影性格光谱",
-                    "caption": _clean_text(raw_blk.get("caption"), 150),
+                    "title": _clean_text(raw_blk.get("title"), 28, append_period=False) or "观影性格光谱",
+                    "caption": _clean_text(raw_blk.get("caption"), 44, append_period=False),
                 })
             elif wtype == "fun_equivalents":
                 eq_items = []
                 for it in (raw_blk.get("items") or [])[:3]:
                     if not isinstance(it, dict):
                         continue
-                    v = _clean_text(it.get("value"), 28, append_period=False)
-                    l = _clean_text(it.get("label"), 70)
+                    v = _clean_text(it.get("value"), 24, append_period=False)
+                    l = _clean_text(it.get("label"), 36, append_period=False)
                     if v and l:
                         eq_items.append({"value": v, "label": l})
                 if eq_items:
                     blocks.append({
                         "widget": "fun_equivalents",
-                        "title": _clean_text(raw_blk.get("title"), 36, append_period=False) or "换个尺度看这一年",
+                        "title": _clean_text(raw_blk.get("title"), 28, append_period=False) or "换个尺度看这一年",
                         "items": eq_items,
                     })
             elif wtype == "keyword_trio":
@@ -886,20 +993,20 @@ def hydrate_storyboard(
                 if kws:
                     blocks.append({"widget": "keyword_trio", "items": kws})
             elif wtype == "contrast_facts":
-                facts = _clean_str_list(raw_blk.get("items"), limit=3, max_len=140)
+                facts = _clean_contrast_facts(raw_blk.get("items"), limit=4)
                 if facts:
                     blocks.append({"widget": "contrast_facts", "items": facts})
             elif wtype == "spotlight":
                 used_singletons.add(wtype)
-                blocks.append({"widget": "spotlight", "comment": _clean_text(raw_blk.get("comment"), 220)})
+                blocks.append({"widget": "spotlight", "comment": _clean_text(raw_blk.get("comment"), 60)})
             elif wtype == "diary_timeline":
                 dstr = str(raw_blk.get("date") or "").strip()
                 diary = toolbox.resolve_diary_for_render(dstr)
                 if diary:
                     blocks.append({
                         "widget": "diary_timeline",
-                        "title": _clean_text(raw_blk.get("title"), 44, append_period=False) or f"{dstr} 观影实录",
-                        "caption": _clean_text(raw_blk.get("caption"), 160),
+                        "title": _clean_text(raw_blk.get("title"), 32, append_period=False) or f"{dstr} 观影实录",
+                        "caption": _clean_text(raw_blk.get("caption"), 44, append_period=False),
                         "diary": diary,
                     })
             elif wtype == "curated_gallery":
@@ -916,15 +1023,15 @@ def hydrate_storyboard(
                     if dkey in seen_keys:
                         continue
                     seen_keys.add(dkey)
-                    note = _clean_text(gi.get("note"), 80)
+                    note = _clean_text(gi.get("note"), 36, append_period=False)
                     if note:
                         work["llm_note"] = note
                     resolved_items.append(work)
                 if resolved_items:
                     blocks.append({
                         "widget": "curated_gallery",
-                        "title": _clean_text(raw_blk.get("title"), 44, append_period=False) or "精选片单",
-                        "caption": _clean_text(raw_blk.get("caption"), 160),
+                        "title": _clean_text(raw_blk.get("title"), 32, append_period=False) or "精选片单",
+                        "caption": _clean_text(raw_blk.get("caption"), 44, append_period=False),
                         "items": resolved_items,
                     })
             elif wtype == "ranking_bars":
@@ -933,8 +1040,8 @@ def hydrate_storyboard(
                     blocks.append({
                         "widget": "ranking_bars",
                         "dimension": dim,
-                        "title": _clean_text(raw_blk.get("title"), 40, append_period=False),
-                        "caption": _clean_text(raw_blk.get("caption"), 160),
+                        "title": _clean_text(raw_blk.get("title"), 28, append_period=False),
+                        "caption": _clean_text(raw_blk.get("caption"), 44, append_period=False),
                     })
             elif wtype == "freshness_archaeology":
                 fa = fact_bundle.get("freshness_archaeology") or {}
@@ -942,8 +1049,8 @@ def hydrate_storyboard(
                     used_singletons.add(wtype)
                     blocks.append({
                         "widget": wtype,
-                        "title": _clean_text(raw_blk.get("title"), 40, append_period=False) or "最快首播与最老片单",
-                        "caption": _clean_text(raw_blk.get("caption"), 160),
+                        "title": _clean_text(raw_blk.get("title"), 28, append_period=False) or "最快首播与最老片单",
+                        "caption": _clean_text(raw_blk.get("caption"), 44, append_period=False),
                         "data": fa,
                     })
             elif wtype == "device_receipts":
@@ -952,10 +1059,10 @@ def hydrate_storyboard(
                     used_singletons.add(wtype)
                     blocks.append({
                         "widget": wtype,
-                        "title": _clean_text(raw_blk.get("title"), 40, append_period=False) or (
+                        "title": _clean_text(raw_blk.get("title"), 28, append_period=False) or (
                             "双屏观影对比" if dp.get("mode") == "dual_screen" else "时段观影对比"
                         ),
-                        "caption": _clean_text(raw_blk.get("caption"), 160),
+                        "caption": _clean_text(raw_blk.get("caption"), 44, append_period=False),
                         "data": dp,
                     })
             elif wtype == "behavior_forensics":
@@ -964,10 +1071,10 @@ def hydrate_storyboard(
                     used_singletons.add(wtype)
                     blocks.append({
                         "widget": wtype,
-                        "title": _clean_text(raw_blk.get("title"), 40, append_period=False) or (
-                            "选片习惯与偏好对照" if kind == "emby18" else "标记、收藏与慢热剧清单"
+                        "title": _clean_text(raw_blk.get("title"), 28, append_period=False) or (
+                            "选片习惯与偏好对照" if kind == "emby18" else "标记、收藏与慢热剧"
                         ),
-                        "caption": _clean_text(raw_blk.get("caption"), 160),
+                        "caption": _clean_text(raw_blk.get("caption"), 44, append_period=False),
                         "data": bf,
                     })
             elif wtype == "constellation_map":
@@ -976,10 +1083,10 @@ def hydrate_storyboard(
                     used_singletons.add(wtype)
                     blocks.append({
                         "widget": wtype,
-                        "title": _clean_text(raw_blk.get("title"), 40, append_period=False) or (
-                            "高频影人与制片地区分布" if kind == "main" else "共演星图与厂牌归因"
+                        "title": _clean_text(raw_blk.get("title"), 28, append_period=False) or (
+                            "高频影人与制片地区" if kind == "main" else "共演星图与厂牌"
                         ),
-                        "caption": _clean_text(raw_blk.get("caption"), 160),
+                        "caption": _clean_text(raw_blk.get("caption"), 44, append_period=False),
                         "data": ci,
                     })
             elif wtype == "next_prescription":
@@ -988,8 +1095,8 @@ def hydrate_storyboard(
                     used_singletons.add(wtype)
                     blocks.append({
                         "widget": wtype,
-                        "title": _clean_text(raw_blk.get("title"), 40, append_period=False) or f"{toolbox.year + 1} 待看清单",
-                        "caption": _clean_text(raw_blk.get("caption"), 160),
+                        "title": _clean_text(raw_blk.get("title"), 28, append_period=False) or f"{toolbox.year + 1} 待看清单",
+                        "caption": _clean_text(raw_blk.get("caption"), 44, append_period=False),
                         "data": np_data,
                     })
             elif wtype == "concurrent_gantt" and scope == "global" and kind == "main":
@@ -999,8 +1106,8 @@ def hydrate_storyboard(
                     has_concurrent = True
                     blocks.append({
                         "widget": wtype,
-                        "title": _clean_text(raw_blk.get("title"), 40, append_period=False) or "多厅并行排片表与最长接力",
-                        "caption": _clean_text(raw_blk.get("caption"), 160),
+                        "title": _clean_text(raw_blk.get("title"), 28, append_period=False) or "多厅并行与全服接力",
+                        "caption": _clean_text(raw_blk.get("caption"), 44, append_period=False),
                         "data": cm,
                     })
             elif wtype == "mp_ops_pipeline" and scope == "global" and kind == "main":
@@ -1010,8 +1117,8 @@ def hydrate_storyboard(
                     has_mp_ops = True
                     blocks.append({
                         "widget": wtype,
-                        "title": _clean_text(raw_blk.get("title"), 40, append_period=False) or "MoviePilot 年度整理与入库观看率",
-                        "caption": _clean_text(raw_blk.get("caption"), 160),
+                        "title": _clean_text(raw_blk.get("title"), 28, append_period=False) or "MoviePilot 整理与观看率",
+                        "caption": _clean_text(raw_blk.get("caption"), 44, append_period=False),
                         "data": mp_ops,
                     })
             elif wtype == "mp_user_closure" and scope == "user" and kind == "main":
@@ -1021,10 +1128,10 @@ def hydrate_storyboard(
                     has_mp_user = True
                     blocks.append({
                         "widget": wtype,
-                        "title": _clean_text(raw_blk.get("title"), 40, append_period=False) or (
-                            "MoviePilot 点片与观影档案" if mp_prof.get("linked") else "MoviePilot 片源来源统计"
+                        "title": _clean_text(raw_blk.get("title"), 28, append_period=False) or (
+                            "MP 点片与观影档案" if mp_prof.get("linked") else "MP 片源来源统计"
                         ),
-                        "caption": _clean_text(raw_blk.get("caption"), 160),
+                        "caption": _clean_text(raw_blk.get("caption"), 44, append_period=False),
                         "data": mp_prof,
                     })
             elif wtype == "self_quiz" and scope == "user":
@@ -1033,8 +1140,8 @@ def hydrate_storyboard(
                     has_quiz = True
                     blocks.append({
                         "widget": wtype,
-                        "title": _clean_text(raw_blk.get("title"), 40, append_period=False) or "先别往下滑 · 三题个人自测",
-                        "caption": _clean_text(raw_blk.get("caption"), 160) or "测测你有多了解自己这一年的观影习惯",
+                        "title": _clean_text(raw_blk.get("title"), 28, append_period=False) or "三题观影自测",
+                        "caption": _clean_text(raw_blk.get("caption"), 44, append_period=False),
                         "questions": quiz_questions,
                     })
             elif wtype == "share_card":
@@ -1042,27 +1149,27 @@ def hydrate_storyboard(
                 has_share_card = True
                 blocks.append({
                     "widget": wtype,
-                    "title": _clean_text(raw_blk.get("title"), 40, append_period=False) or f"{toolbox.year} 竖版纪念卡",
-                    "caption": _clean_text(raw_blk.get("caption"), 160) or "手机一屏可截，支持完整版与暗号脱敏版切换",
+                    "title": _clean_text(raw_blk.get("title"), 28, append_period=False) or f"{toolbox.year} 竖版纪念卡",
+                    "caption": _clean_text(raw_blk.get("caption"), 44, append_period=False),
                 })
             elif wtype == "findings_ops" and scope == "global":
                 used_singletons.add(wtype)
                 findings = _clean_findings(raw_blk.get("findings"))
-                suggestions = _clean_str_list(raw_blk.get("suggestions"), limit=4, max_len=140)
+                suggestions = _clean_str_list(raw_blk.get("suggestions"), limit=4, max_len=52)
                 if findings or suggestions:
                     blocks.append({"widget": "findings_ops", "findings": findings, "suggestions": suggestions})
             elif wtype == "leaderboard" and scope == "global":
                 used_singletons.add(wtype)
                 has_leaderboard = True
-                user_notes_collected.update(_clean_note_map(raw_blk.get("user_notes"), max_len=64))
-                blocks.append({"widget": "leaderboard", "caption": _clean_text(raw_blk.get("caption"), 160)})
+                user_notes_collected.update(_clean_note_map(raw_blk.get("user_notes"), max_len=36))
+                blocks.append({"widget": "leaderboard", "caption": _clean_text(raw_blk.get("caption"), 44, append_period=False)})
             else:
                 if wtype in singletons:
                     used_singletons.add(wtype)
                 blocks.append({
                     "widget": wtype,
-                    "title": _clean_text(raw_blk.get("title"), 40, append_period=False),
-                    "caption": _clean_text(raw_blk.get("caption"), 160),
+                    "title": _clean_text(raw_blk.get("title"), 28, append_period=False),
+                    "caption": _clean_text(raw_blk.get("caption"), 44, append_period=False),
                 })
 
         if title or lead or blocks:
@@ -1080,12 +1187,12 @@ def hydrate_storyboard(
             hydrated_sections.insert(min(1, len(hydrated_sections)), {
                 "index": 0,
                 "kicker": "自动化统计",
-                "title": "MoviePilot 年度整理与入库观看率",
+                "title": "MoviePilot 整理与观看率",
                 "lead": "",
                 "blocks": [{
                     "widget": "mp_ops_pipeline",
-                    "title": "MoviePilot 年度整理与入库观看率",
-                    "caption": "汇总本年度自动整理入库、下载、完结订阅与 Emby 实际观看转化表现",
+                    "title": "MoviePilot 整理与观看率",
+                    "caption": "",
                     "data": mp_ops,
                 }],
             })
@@ -1096,12 +1203,12 @@ def hydrate_storyboard(
             hydrated_sections.insert(min(2, len(hydrated_sections)), {
                 "index": 0,
                 "kicker": "影院实况",
-                "title": "多厅并行排片表与全服不眠接力",
+                "title": "多厅并行与全服接力",
                 "lead": "",
                 "blocks": [{
                     "widget": "concurrent_gantt",
-                    "title": "年度最高并发排片表与跨成员无缝接力",
-                    "caption": "真实时间线还原同一时刻多个房间的平行观影现场",
+                    "title": "多厅并行排片表",
+                    "caption": "",
                     "data": cm,
                 }],
             })
@@ -1110,9 +1217,9 @@ def hydrate_storyboard(
         hydrated_sections.append({
             "index": 0,
             "kicker": "成员档案",
-            "title": "活跃成员全景榜与个人报告",
+            "title": "活跃成员排行榜",
             "lead": "",
-            "blocks": [{"widget": "leaderboard", "caption": "点击任意成员可原地切换至其个人报告"}],
+            "blocks": [{"widget": "leaderboard", "caption": ""}],
         })
 
     if scope == "user" and kind == "main" and not has_mp_user:
@@ -1121,12 +1228,12 @@ def hydrate_storyboard(
             hydrated_sections.insert(min(2, len(hydrated_sections)), {
                 "index": 0,
                 "kicker": "MP 联动",
-                "title": "点片与观影档案" if mp_prof.get("linked") else "年度片源来源统计",
+                "title": "点片与观影档案" if mp_prof.get("linked") else "片源来源统计",
                 "lead": "",
                 "blocks": [{
                     "widget": "mp_user_closure",
                     "title": "MoviePilot 点片与观影档案" if mp_prof.get("linked") else "MoviePilot 片源来源统计",
-                    "caption": "结合 MoviePilot 点片订阅与 Emby 真实观影记录，还原你的片源分布",
+                    "caption": "",
                     "data": mp_prof,
                 }],
             })
@@ -1135,12 +1242,12 @@ def hydrate_storyboard(
         hydrated_sections.append({
             "index": 0,
             "kicker": "互动自测",
-            "title": "你真的了解自己的观影习惯吗",
+            "title": "三题观影自测",
             "lead": "",
             "blocks": [{
                 "widget": "self_quiz",
-                "title": "先别往下滑 · 三题个人自测",
-                "caption": "题目全部来自你今年的真实观影记录，离线点击即出成绩单",
+                "title": "三题观影自测",
+                "caption": "",
                 "questions": quiz_questions,
             }],
         })
@@ -1165,12 +1272,12 @@ def hydrate_storyboard(
         hydrated_sections.append({
             "index": 0,
             "kicker": "留念卡片",
-            "title": f"{toolbox.year} 竖版年度纪念卡",
+            "title": f"{toolbox.year} 竖版纪念卡",
             "lead": "",
             "blocks": [{
                 "widget": "share_card",
                 "title": f"{toolbox.year} 竖版纪念卡",
-                "caption": "按 3:4 手机截屏比例排版，可一键切换完整纪念版与暗号脱敏版",
+                "caption": "",
                 "data": share_data,
             }],
         })

@@ -1033,3 +1033,255 @@ def test_emby_49_410_411_playback_activity_compat():
     }
     rep18 = analyzer_18.analyze_emby18_snapshot(snap18, year=2026, min_user_minutes=5.0)
     assert "dong" in rep18["users"] and rep18["global"]["deep_hours"] >= 0.3
+
+
+def test_v140_visual_first_contrast_cards_rings_and_history_strip(tmp_path: Path):
+    """Verify v1.4.0 visual-first UI upgrades across Main and 18+ renderers & composer."""
+    # 1. Structured contrast_facts parsing (compare bar, metric tile, string auto-promotion, note fallback)
+    parsed = composer._clean_contrast_facts([
+        {"label": "屏端占比", "left_label": "大屏", "left_val": "72%", "right_label": "移动", "right_val": "28%", "left_pct": 120},
+        {"label": "2025 同期", "value": "99.3h", "delta": "-45.6%", "detail": "同比波动"},
+        "入库观看率：64.2%（高于全服均值）",
+        "深夜观影集中在周五和周六",
+    ])
+    assert len(parsed) == 4
+    assert parsed[0]["mode"] == "compare" and parsed[0]["left_pct"] == 92
+    assert parsed[1] == {"mode": "metric", "label": "2025 同期", "value": "99.3h", "detail": "同比波动", "delta": "-45.6%"}
+    assert parsed[2] == {"mode": "metric", "label": "入库观看率", "value": "64.2%", "detail": "高于全服均值", "delta": ""}
+    assert parsed[3]["mode"] == "note"
+
+    # 2. Findings with metric badge + tightened prose limits
+    cleaned_f = composer._clean_findings([
+        {"title": "新片转化偏低", "metric": "38.2%", "body": "a" * 90},
+    ])
+    assert cleaned_f[0]["metric"] == "38.2%"
+    assert len(cleaned_f[0]["body"]) <= 64
+
+    # 3. Render Main global + user with visual widgets & verify zero notice-box prose
+    snap = _sample_main_snapshot()
+    report = analyzer_main.analyze_snapshot(snap, year=2026, min_user_minutes=5.0)
+    all_s, _ = analyzer_main.extract_sessions(snap, analyzer_main.CatalogIndex(snap))
+    s_cur = [s for s in all_s if s["year"] == 2026]
+
+    tb_u = report_tools.ReportToolbox(
+        kind="main", scope="user", scope_user="alice", year=2026,
+        report=report, sessions_cur=s_cur, sessions_prev=[], snapshot=snap,
+    )
+    fb_u = composer._build_fact_bundle(tb_u)
+    raw_u = {
+        "theme_mood": "midnight_gold",
+        "persona_title": "深夜影迷",
+        "hero_headline": "全年银幕清单",
+        "hero_deck": "超长导语" * 30,
+        "sections": [{
+            "kicker": "第一章",
+            "title": "视觉对比",
+            "lead": "超长段落" * 30,
+            "blocks": [
+                {"widget": "contrast_facts", "items": [
+                    {"label": "电影 vs 剧集", "left_label": "电影", "left_val": "65%", "right_label": "剧集", "right_val": "35%", "left_pct": 65},
+                    {"label": "2025 同期", "value": "99.3h", "delta": "-45.6%"},
+                    "旧版纯文本提示",
+                ]},
+                {"widget": "monthly_chart"},
+                {"widget": "hourly_clock"},
+                {"widget": "behavior_forensics"},
+            ],
+        }],
+        "closing_letter": "来年继续看。" * 25,
+    }
+    sb_u = composer.hydrate_storyboard(raw_u, tb_u, fb_u, kind="main", scope="user")
+    assert len(sb_u["hero_deck"]) <= 68
+    assert len(sb_u["sections"][0]["lead"]) <= 56
+    assert len(sb_u["closing_letter"]) <= 72
+    report["users"]["alice"]["storyboard"] = sb_u
+
+    tb_g = report_tools.ReportToolbox(
+        kind="main", scope="global", scope_user=None, year=2026,
+        report=report, sessions_cur=s_cur, sessions_prev=[], snapshot=snap,
+    )
+    fb_g = composer._build_fact_bundle(tb_g)
+    raw_g = {
+        "theme_mood": "midnight_gold",
+        "persona_title": "全服总览",
+        "hero_headline": "年度影院看板",
+        "hero_deck": "全年片库视觉总览。",
+        "sections": [{
+            "kicker": "第一章",
+            "title": "片库覆盖与发现",
+            "lead": "",
+            "blocks": [
+                {"widget": "library_health"},
+                {"widget": "findings_ops", "findings": [
+                    {"title": "科幻领跑", "metric": "72%", "body": "高分科幻影片占绝对主力。"},
+                ], "suggestions": ["补充年度高分纪录片"]},
+            ],
+        }],
+        "closing_letter": "明年见。",
+    }
+    report["global"]["storyboard"] = composer.hydrate_storyboard(raw_g, tb_g, fb_g, kind="main", scope="global")
+
+    out_main = tmp_path / "main"
+    written_m = renderer.write_all_main_reports(report, {}, out_main)
+    alice_html = (out_main / [u["rel_path"] for u in written_m["users"] if u["username"] == "alice"][0]).read_text(encoding="utf-8")
+    admin_html = (out_main / written_m["admin_rel"]).read_text(encoding="utf-8")
+
+    assert 'class="fact-compare-card"' in alice_html
+    assert 'class="fact-metric-card"' in alice_html
+    assert 'class="fact-delta num"' in alice_html
+    assert 'class="history-strip"' in alice_html
+    assert 'class="notice-box"' not in alice_html
+    assert "{'label'" not in alice_html
+    assert 'class="ring-tile"' in admin_html
+    assert 'class="ring-svg"' in admin_html
+    assert 'class="finding-metric num"' in admin_html
+    assert 'class="ops-grid"' in admin_html
+
+    # 4. Render 18+ global + user with visual rings & history-strip
+    snap18 = _sample_18_snapshot()
+    rep18 = analyzer_18.analyze_emby18_snapshot(snap18, year=2026, min_user_minutes=2.0)
+    s18_all, _ = analyzer_18.extract_sessions18(snap18, analyzer_18.Catalog18Index(snap18))
+    s18_cur = [s for s in s18_all if s["year"] == 2026]
+    tb18_g = report_tools.ReportToolbox(
+        kind="emby18", scope="global", scope_user=None, year=2026,
+        report=rep18, sessions_cur=s18_cur, sessions_prev=[], snapshot=snap18,
+    )
+    fb18_g = composer._build_fact_bundle(tb18_g)
+    raw18_g = {
+        "theme_mood": "noir_rose",
+        "persona_title": "暗夜总览",
+        "hero_headline": "年度私密看板",
+        "hero_deck": "精炼视觉总览。",
+        "sections": [{
+            "kicker": "第一章",
+            "title": "馆藏覆盖",
+            "lead": "",
+            "blocks": [
+                {"widget": "library_health"},
+                {"widget": "contrast_facts", "items": ["平均时长：12.5m（同比+8%）"]},
+            ],
+        }],
+        "closing_letter": "来年再会。",
+    }
+    rep18["global"]["storyboard"] = composer.hydrate_storyboard(raw18_g, tb18_g, fb18_g, kind="emby18", scope="global")
+    out_18 = tmp_path / "emby18"
+    written_18 = renderer.write_all_emby18_reports(rep18, {}, out_18)
+    admin18_html = (out_18 / written_18["admin_rel"]).read_text(encoding="utf-8")
+    assert 'class="ring-tile"' in admin18_html
+    assert 'class="fact-metric-card"' in admin18_html
+    assert 'class="notice-box"' not in admin18_html
+
+    # 5. Edge-case regressions from cold audit:
+    # 5a. Malformed left_pct (inf/-inf/nan/bool/"72%"/-50/"abc") never throws OverflowError
+    edge_facts = composer._clean_contrast_facts([
+        {"label": "Inf", "left_label": "A", "left_val": 0, "right_label": "B", "right_val": 10, "left_pct": float("inf")},
+        {"label": "NegInf", "left_label": "A", "left_val": "1", "right_label": "B", "right_val": "2", "left_pct": "-inf"},
+        {"label": "NaN", "left_label": "A", "left_val": "1", "right_label": "B", "right_val": "2", "left_pct": float("nan")},
+        {"label": "PctStr", "left_label": "A", "left_val": "72%", "right_label": "B", "right_val": "28%", "left_pct": "72%"},
+        {"label": "BoolVal", "left_label": "A", "left_val": "1", "right_label": "B", "right_val": "2", "left_pct": True},
+        {"label": "NegClamp", "left_label": "A", "left_val": "1", "right_label": "B", "right_val": "2", "left_pct": -50},
+        {"label": "BadStr", "left_label": "A", "left_val": "1", "right_label": "B", "right_val": "2", "left_pct": "abc"},
+    ], limit=10)
+    assert edge_facts[0]["left_pct"] == 50 and edge_facts[0]["left_val"] == "0"
+    assert edge_facts[1]["left_pct"] == 50
+    assert edge_facts[2]["left_pct"] == 50
+    assert edge_facts[3]["left_pct"] == 72
+    assert edge_facts[4]["left_pct"] == 50
+    assert edge_facts[5]["left_pct"] == 8
+    assert edge_facts[6]["left_pct"] == 50
+
+    # 5b. Falsy 0 values preserved in metric cards & findings; timestamps/ratios not split by _METRIC_LINE_RE
+    zero_and_time = composer._clean_contrast_facts([
+        {"label": "失败次数", "value": 0, "delta": 0},
+        "最晚观影时间 03:45",
+        "电影剧集比 3:2",
+        "文件转移量：19.4 TB（全年）",
+    ], limit=10)
+    assert zero_and_time[0] == {"mode": "metric", "label": "失败次数", "value": "0", "detail": "", "delta": "0"}
+    assert zero_and_time[1] == {"mode": "note", "text": "最晚观影时间 03:45"}
+    assert zero_and_time[2] == {"mode": "note", "text": "电影剧集比 3:2"}
+    assert zero_and_time[3] == {"mode": "metric", "label": "文件转移量", "value": "19.4 TB", "detail": "全年", "delta": ""}
+
+    zero_finding = composer._clean_findings([{"title": "失败数", "metric": 0, "body": "零失败"}])
+    assert zero_finding[0]["metric"] == "0"
+
+    # 5c. XSS escaping in contrast_facts & findings_ops + 0% ring_gauge omits stray arc
+    xss_rep = analyzer_main.analyze_snapshot(snap, year=2026, min_user_minutes=5.0)
+    xss_rep["global"]["storyboard"] = {
+        "theme_mood": "midnight_gold", "persona_title": "安全", "hero_headline": "测试", "hero_deck": "测试",
+        "sections": [{"kicker": "1", "title": "XSS", "lead": "", "blocks": [
+            {"widget": "contrast_facts", "items": [
+                {"mode": "metric", "label": "<script>x</script>", "value": "1", "delta": "", "detail": "<img onerror=1>"},
+                {"mode": "compare", "label": "C", "left_label": "L", "left_val": "1", "right_label": "R", "right_val": "2", "left_pct": 50},
+            ]},
+            {"widget": "findings_ops", "findings": [{"title": "<b>T</b>", "metric": "<svg/onload=1>", "body": "ok"}], "suggestions": []},
+            {"widget": "library_health"},
+        ]}],
+        "closing_kicker": "签", "closing_letter": "好",
+    }
+    xss_rep["global"]["library"]["added_movies"] = 10
+    xss_rep["global"]["library"]["added_movies_watched"] = 0
+    out_xss = tmp_path / "xss"
+    w_xss = renderer.write_all_main_reports(xss_rep, {}, out_xss)
+    xss_html = (out_xss / w_xss["admin_rel"]).read_text(encoding="utf-8")
+    assert "<script>x</script>" not in xss_html and "&lt;script&gt;x&lt;/script&gt;" in xss_html
+    assert "<svg/onload=1>" not in xss_html
+    # 0% ring omits ring-arc (so 3 of 4 rings have arcs, not 4)
+    assert 'stroke-dasharray="0.0 163.36"' not in xss_html
+
+    # 5d. 18+ library_health without `bursts` (or bursts=None) does not raise UndefinedError; 18+ user history-strip & mini-meter render
+    from jinja2 import DictLoader, Environment, select_autoescape
+    env18 = Environment(loader=DictLoader(templates_18.TEMPLATES_18), autoescape=select_autoescape(["html", "xml"]))
+    render_18_block = env18.get_template("macros.html").module.render_18_block
+    lib_only_scope = {"year": 2026, "library": {"movies_total": 100, "browsed_unique": 40, "deep_watched_unique": 25, "deep_coverage_pct": 25.0, "added_cur": 20, "added_watched": 10}}
+    html_no_bursts = str(render_18_block({"widget": "library_health"}, lib_only_scope, {}, {}, True, None))
+    assert html_no_bursts.count('class="ring-tile"') == 3
+    html_none_bursts = str(render_18_block({"widget": "library_health"}, {**lib_only_scope, "bursts": None}, {}, {}, True, None))
+    assert html_none_bursts.count('class="ring-tile"') == 3
+
+    rep18_nb = analyzer_18.analyze_emby18_snapshot(snap18, year=2026, min_user_minutes=2.0)
+    rep18_nb["global"]["storyboard"] = {
+        "theme_mood": "noir_rose", "persona_title": "全览", "hero_headline": "全览", "hero_deck": "全览",
+        "sections": [{"kicker": "1", "title": "覆盖", "lead": "", "blocks": [{"widget": "library_health"}]}],
+        "closing_kicker": "签", "closing_letter": "好",
+    }
+    rep18_nb["users"]["alice"]["userdata_summary"] = {"all_time_played": 12, "favorites_count": 3}
+    rep18_nb["users"]["alice"]["storyboard"] = {
+        "theme_mood": "noir_rose", "persona_title": "个人", "hero_headline": "个人", "hero_deck": "个人",
+        "sections": [{"kicker": "1", "title": "习惯", "lead": "", "blocks": [
+            {"widget": "behavior_forensics", "data": {
+                "has_data": True,
+                "mouth_tags": [{"tag": "剧情", "previews": 4, "deeps": 1, "drop_pct": 80.0}],
+                "body_tags": [{"tag": "经典", "previews": 1, "deeps": 5, "retention_pct": 83.3}],
+            }},
+        ]}],
+        "closing_kicker": "签", "closing_letter": "好",
+    }
+    out_18_nb = tmp_path / "emby18_nb"
+    w18_nb = renderer.write_all_emby18_reports(rep18_nb, {}, out_18_nb)
+    u18_html = (out_18_nb / w18_nb["users"][0]["rel_path"]).read_text(encoding="utf-8")
+    assert 'class="history-strip"' in u18_html
+    assert 'class="mini-meter-fill"' in u18_html and "4试/1深" in u18_html and "5深/1试" in u18_html
+
+    # 5e. SVG peak label boundary alignment (h=0 -> start, h=23 -> end; empty/zero draws no peak label)
+    svg_h0 = renderer._svg_hourly_main([5.0] + [0.0] * 23)
+    svg_h23 = renderer._svg_hourly_main([0.0] * 23 + [125.4])
+    svg_h_zero = renderer._svg_hourly_main([0.0] * 24)
+    assert 'text-anchor="start">00:00 · 5.0h</text>' in svg_h0
+    assert 'text-anchor="end">23:00 · 125.4h</text>' in svg_h23
+    assert "· 0.0h</text>" not in svg_h_zero
+    svg_h23_18 = renderer._svg_hourly18([0.0] * 23 + [42.0])
+    assert 'text-anchor="end">23:00 · 42.0h</text>' in svg_h23_18
+    assert ">12.5h</text>" in renderer._svg_monthly_main(
+        [{"month": m, "hours": 12.5 if m == 12 else 0.0, "prev_hours": 0.0, "sessions": 1, "prev_sessions": 0} for m in range(1, 13)],
+        2026, 2025, "g1",
+    )
+
+    # 5f. Version parity
+    pkg_json = json.loads((_PLUGIN_DIR.parents[1] / "package.v3.json").read_text(encoding="utf-8"))
+    init_src = (_PLUGIN_DIR / "__init__.py").read_text(encoding="utf-8")
+    assert pkg_json["AnnualReport"]["version"] == "1.4.0"
+    assert 'plugin_version = "1.4.0"' in init_src
+    assert composer.STAGE2_PROMPT_VERSION == "mp_stage2_v2"
+
+

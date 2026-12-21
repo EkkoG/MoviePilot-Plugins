@@ -168,9 +168,11 @@ def _svg_heatmap_main(calendar_days: Dict[str, Dict[str, Any]], year: int, end_d
 
 
 def _svg_monthly_main(monthly: List[Dict[str, Any]], year: int, prev_year: int, grad_id: str) -> str:
-    W, H, padL, padR, padT, padB = 680, 230, 38, 16, 18, 30
+    W, H, padL, padR, padT, padB = 680, 236, 38, 16, 24, 30
     cw, ch = W - padL - padR, H - padT - padB
     max_val = max(1.0, *(max(m["hours"], m["prev_hours"]) for m in monthly)) if monthly else 1.0
+    peak_cur = max((m["hours"] for m in monthly), default=0.0)
+    peak_idx = next((i for i, m in enumerate(monthly) if m["hours"] == peak_cur and peak_cur > 0), -1)
     step_w = cw / 12.0
     has_prev = any(m["prev_hours"] > 0 for m in monthly)
 
@@ -199,10 +201,17 @@ def _svg_monthly_main(monthly: List[Dict[str, Any]], year: int, prev_year: int, 
                 f'<rect x="{cx + 1.5:.1f}" y="{y_cur:.1f}" width="{bar_w:.1f}" '
                 f'height="{max(0.0, h_cur):.1f}" rx="3" fill="url(#{grad_id})" />'
             )
+            cur_center = cx + 1.5 + bar_w / 2.0
         else:
             bars.append(
                 f'<rect x="{cx - bar_w / 2.0:.1f}" y="{y_cur:.1f}" width="{bar_w:.1f}" '
                 f'height="{max(0.0, h_cur):.1f}" rx="4" fill="url(#{grad_id})" />'
+            )
+            cur_center = cx
+        if idx == peak_idx:
+            bars.append(
+                f'<text x="{cur_center:.1f}" y="{max(13.0, y_cur - 6):.1f}" fill="#f2cc84" '
+                f'font-size="10" font-weight="600" text-anchor="middle">{m["hours"]}h</text>'
             )
         tip_lines = [f'{year} 年：{m["hours"]} 小时（{m["sessions"]} 次有效播放）']
         if has_prev:
@@ -232,9 +241,11 @@ def _svg_monthly_main(monthly: List[Dict[str, Any]], year: int, prev_year: int, 
 
 
 def _svg_hourly_main(hourly: List[float]) -> str:
-    W, H, padL, padR, padT, padB = 560, 185, 32, 10, 14, 26
+    W, H, padL, padR, padT, padB = 560, 192, 32, 10, 22, 26
     cw, ch = W - padL - padR, H - padT - padB
     max_val = max(0.5, *hourly) if hourly else 0.5
+    peak_val = max(hourly) if hourly else 0.0
+    peak_h = next((i for i, v in enumerate(hourly) if v == peak_val and peak_val > 0), -1)
     step = cw / 24.0
     parts = []
     for i in range(4):
@@ -247,6 +258,17 @@ def _svg_hourly_main(hourly: List[float]) -> str:
         y = padT + ch - bh
         color = "#e07a64" if h < 5 else ("#e5b567" if h >= 19 else "#70a8e2")
         parts.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{bw:.1f}" height="{max(1.0, bh):.1f}" rx="3" fill="{color}" opacity="0.9" />')
+        if h == peak_h:
+            if h >= 21:
+                tx, anchor = W - padR, "end"
+            elif h <= 2:
+                tx, anchor = padL, "start"
+            else:
+                tx, anchor = x + bw / 2.0, "middle"
+            parts.append(
+                f'<text x="{tx:.1f}" y="{max(13.0, y - 6):.1f}" fill="{color}" '
+                f'font-size="10" font-weight="600" text-anchor="{anchor}">{h:02d}:00 · {val:.1f}h</text>'
+            )
         label = f"{h:02d}:00 - {(h + 1) % 24:02d}:00"
         line = f"累计观影：{val:.1f} 小时"
         parts.append(
@@ -605,9 +627,11 @@ def _svg_heatmap18(calendar_days: Dict[str, Dict[str, Any]], year: int, end_date
 
 
 def _svg_monthly18(monthly: List[Dict[str, Any]], year: int, prev_year: int, grad_id: str) -> str:
-    W, H, padL, padR, padT, padB = 640, 215, 38, 14, 16, 28
+    W, H, padL, padR, padT, padB = 640, 224, 38, 14, 24, 28
     cw, ch = W - padL - padR, H - padT - padB
     max_val = max(0.5, *(max(m["hours"], m["prev_hours"]) for m in monthly)) if monthly else 1.0
+    peak_cur = max((m["hours"] for m in monthly), default=0.0)
+    peak_idx = next((i for i, m in enumerate(monthly) if m["hours"] == peak_cur and peak_cur > 0), -1)
     step_w = cw / 12.0
     has_prev = any(m["prev_hours"] > 0 for m in monthly)
 
@@ -636,10 +660,17 @@ def _svg_monthly18(monthly: List[Dict[str, Any]], year: int, prev_year: int, gra
                 f'<rect x="{cx + 1.5:.1f}" y="{y_cur:.1f}" width="{bar_w:.1f}" '
                 f'height="{max(0.0, h_cur):.1f}" rx="3" fill="url(#{grad_id})" />'
             )
+            cur_center = cx + 1.5 + bar_w / 2.0
         else:
             bars.append(
                 f'<rect x="{cx - bar_w / 2.0:.1f}" y="{y_cur:.1f}" width="{bar_w:.1f}" '
                 f'height="{max(0.0, h_cur):.1f}" rx="4" fill="url(#{grad_id})" />'
+            )
+            cur_center = cx
+        if idx == peak_idx:
+            bars.append(
+                f'<text x="{cur_center:.1f}" y="{max(13.0, y_cur - 6):.1f}" fill="#f283a4" '
+                f'font-size="10" font-weight="600" text-anchor="middle">{m["hours"]}h</text>'
             )
         tip_lines = [f'{year} 年：{m["hours"]} 小时（{m["sessions"]} 次深度观看）']
         if has_prev:
@@ -669,9 +700,11 @@ def _svg_monthly18(monthly: List[Dict[str, Any]], year: int, prev_year: int, gra
 
 
 def _svg_hourly18(hourly: List[float]) -> str:
-    W, H, padL, padR, padT, padB = 560, 190, 32, 10, 14, 26
+    W, H, padL, padR, padT, padB = 560, 198, 32, 10, 22, 26
     cw, ch = W - padL - padR, H - padT - padB
     max_val = max(0.2, *hourly) if hourly else 0.5
+    peak_val = max(hourly) if hourly else 0.0
+    peak_h = next((i for i, v in enumerate(hourly) if v == peak_val and peak_val > 0), -1)
     step = cw / 24.0
     parts = []
     for i in range(4):
@@ -684,6 +717,17 @@ def _svg_hourly18(hourly: List[float]) -> str:
         y = padT + ch - bh
         color = "#e06388" if h < 5 else ("#e6b07e" if h >= 19 else "#9f7fe8")
         parts.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{bw:.1f}" height="{max(1.0, bh):.1f}" rx="3" fill="{color}" opacity="0.92" />')
+        if h == peak_h:
+            if h >= 21:
+                tx, anchor = W - padR, "end"
+            elif h <= 2:
+                tx, anchor = padL, "start"
+            else:
+                tx, anchor = x + bw / 2.0, "middle"
+            parts.append(
+                f'<text x="{tx:.1f}" y="{max(13.0, y - 6):.1f}" fill="{color}" '
+                f'font-size="10" font-weight="600" text-anchor="{anchor}">{h:02d}:00 · {val:.1f}h</text>'
+            )
         label = f"{h:02d}:00 - {(h + 1) % 24:02d}:00"
         mins = round(val * 60)
         line = f"累计深度观看：{val:.1f} 小时（{mins} 分钟）"
