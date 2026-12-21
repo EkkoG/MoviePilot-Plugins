@@ -363,10 +363,19 @@ def test_composer_runtime_tool_calling_and_cache(tmp_path: Path):
             Path(tpath).unlink(missing_ok=True)
             assert proc.returncode == 0, proc.stderr
 
-    # Strict cross-user isolation
+    # Strict cross-user isolation + regression check for dict-shaped contrast_facts never rendering Python repr
     alice_html = (out_dir / "users" / "alice_2026.html").read_text(encoding="utf-8")
     assert "bob" not in alice_html.lower()
     assert 'class="gantt-wrap"' not in alice_html
+    assert composer._clean_str_list([
+        {"label": "2025年同期", "value": "99.3小时"},
+        {"label": "文件转移量", "value": "19.4 TB", "detail": "年度总整理体积。"},
+        {"label": "年度首次开场", "value": "23:47", "note": "6月13日首播"},
+    ]) == [
+        "2025年同期：99.3小时",
+        "文件转移量：19.4 TB（年度总整理体积）",
+        "年度首次开场：23:47（6月13日首播）",
+    ]
 
     # Second run hits cache with 0 new LLM generations
     stats2 = composer.compose_report_with_host_llm(

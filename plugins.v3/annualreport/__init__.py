@@ -224,7 +224,7 @@ class AnnualReport(_PluginBase):
         "复用宿主 AI 执行运行时工具调用与两阶段编排，生成管理员全局特刊与成员独立 HTML 年鉴，支持成员自助查阅与定向推送。"
     )
     plugin_icon = "statistic.png"
-    plugin_version = "1.1.1"
+    plugin_version = "1.1.2"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG"
     plugin_config_prefix = "annualreport_"

@@ -92,8 +92,49 @@ _EMOJI_RE = re.compile(
 _MD_DECOR_RE = re.compile(r"[`*_#>]+")
 
 
+def _flatten_to_plain_text(val: Any) -> str:
+    """Safely turn str / dict / list LLM outputs into clean Chinese prose (never raw Python repr)."""
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        return val
+    if isinstance(val, Mapping):
+        label = str(val.get("label") or val.get("title") or val.get("name") or val.get("key") or "").strip()
+        value = str(val.get("value") or val.get("val") or val.get("stat") or "").strip()
+        detail = str(
+            val.get("detail")
+            or val.get("caption")
+            or val.get("note")
+            or val.get("desc")
+            or val.get("description")
+            or val.get("sub")
+            or val.get("text")
+            or val.get("fact")
+            or val.get("content")
+            or ""
+        ).strip()
+        if label and value and detail:
+            return f"{label}：{value}（{detail.rstrip('。')}）"
+        if label and value:
+            return f"{label}：{value}"
+        if label and detail:
+            return f"{label}：{detail}"
+        if value and detail:
+            return f"{value}（{detail.rstrip('。')}）"
+        left = str(val.get("left") or val.get("before") or "").strip()
+        right = str(val.get("right") or val.get("after") or "").strip()
+        if left and right:
+            return f"{left} 对比 {right}"
+        parts = [_flatten_to_plain_text(v).strip() for v in val.values() if v not in (None, "", [], {})]
+        return " · ".join(p for p in parts if p)
+    if isinstance(val, (list, tuple)):
+        parts = [_flatten_to_plain_text(x).strip() for x in val if x not in (None, "", [], {})]
+        return "、".join(p for p in parts if p)
+    return str(val)
+
+
 def _clean_text(val: Any, max_len: int, *, append_period: bool = True) -> str:
-    s = str(val or "").replace("\r", " ").replace("\n", " ")
+    s = _flatten_to_plain_text(val).replace("\r", " ").replace("\n", " ")
     s = _EMOJI_RE.sub("", s)
     s = _MD_DECOR_RE.sub("", s)
     s = re.sub(r"\s+", " ", s).strip()
