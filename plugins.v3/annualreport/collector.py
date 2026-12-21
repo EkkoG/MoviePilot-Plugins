@@ -1437,11 +1437,16 @@ def _compute_pt_growth(site_rows: List[Dict[str, Any]]) -> Optional[Dict[str, An
     }
 
 
+def _is_wechat_channel(ch_low: str) -> bool:
+    return ("wechat" in ch_low or "微信" in ch_low) and "clawbot" not in ch_low
+
+
 def _build_identity_graph(
     emby_users: List[str],
     mp_users: List[Dict[str, Any]],
     user_identity_map: Any = "",
     channel_auths: Optional[List[Dict[str, Any]]] = None,
+    inbound_channel_index: Optional[Dict[str, Tuple[str, str]]] = None,
 ) -> Tuple[Dict[str, set[str]], Dict[str, str], Dict[str, str], Dict[str, Dict[str, Any]]]:
     """Resolve Emby user <-> MoviePilot user & alias graph.
 
@@ -1502,6 +1507,28 @@ def _build_identity_graph(
         emby_aliases.setdefault(emby_u, set()).add(al)
         return True
 
+    inbound_idx = inbound_channel_index or {}
+
+    def _attach_inbound_sender(emby_u: str, al_cf: str) -> None:
+        """Attach an inbound WeChat/TG sender as push contact ONLY for explicitly admin-mapped aliases."""
+        info = inbound_idx.get(al_cf)
+        if not info:
+            return
+        ch_low, sid = info
+        is_tg = "telegram" in ch_low
+        is_wx = _is_wechat_channel(ch_low)
+        if not (is_tg or is_wx):
+            return
+        if not _claim_alias(emby_u, sid):
+            return
+        contact = emby_to_mp_contact.setdefault(
+            emby_u, {"mp_user": "", "telegram_userid": "", "wechat_userid": "", "aliases": []}
+        )
+        if is_tg and not contact["telegram_userid"]:
+            contact["telegram_userid"] = sid
+        elif is_wx and not contact["wechat_userid"]:
+            contact["wechat_userid"] = sid
+
     def _attach_channel_sender(emby_u: str, al_cf: str) -> None:
         info = auth_sender_index.get(al_cf)
         if not info:
@@ -1516,7 +1543,7 @@ def _build_identity_graph(
         )
         if "telegram" in ch_low and not contact["telegram_userid"]:
             contact["telegram_userid"] = sid
-        elif ("wechat" in ch_low or "微信" in ch_low) and not contact["wechat_userid"]:
+        elif _is_wechat_channel(ch_low) and not contact["wechat_userid"]:
             contact["wechat_userid"] = sid
 
     def _attach_mp_user(emby_u: str, mu: Dict[str, Any]) -> bool:
@@ -1561,6 +1588,7 @@ def _build_identity_graph(
             elif al in mp_by_channel_id:
                 _attach_mp_user(emby_u, mp_by_channel_id[al])
             _attach_channel_sender(emby_u, al)
+            _attach_inbound_sender(emby_u, al)
 
     # Pass 2: automatic matching by Emby username == MP user.name / channel ID (only for non-manually-bound users)
     for emby_u in emby_users:
@@ -1680,7 +1708,7 @@ def collect_mp_ops_stats(
             ids = dict(target_u.get("identities") or {})
             if "telegram" in ch_low and not ids.get("telegram_userid"):
                 ids["telegram_userid"] = sid
-            elif ("wechat" in ch_low or "微信" in ch_low) and not ids.get("wechat_userid"):
+            elif _is_wechat_channel(ch_low) and not ids.get("wechat_userid"):
                 ids["wechat_userid"] = sid
             target_u["identities"] = ids
     inbound_messages = list(aux.get("inbound_messages") or [])
@@ -1688,12 +1716,20 @@ def collect_mp_ops_stats(
     agent_chats = list(aux.get("agent_chats") or [])
     pt_growth = _compute_pt_growth(list(aux.get("site_userdata_rows") or []))
 
+    inbound_channel_index: Dict[str, Tuple[str, str]] = {}
+    for m in inbound_messages:
+        uid_s = str(m.get("userid") or "").strip()
+        ch_low = str(m.get("channel") or "").strip().lower()
+        if uid_s and ("telegram" in ch_low or _is_wechat_channel(ch_low)):
+            inbound_channel_index.setdefault(uid_s.casefold(), (ch_low, uid_s))
+
     emby_user_list = list(emby_users or (list((per_user_watched or {}).keys())))
     emby_aliases, alias_to_emby, mp_user_to_emby, emby_to_mp_contact = _build_identity_graph(
         emby_user_list,
         mp_users,
         user_identity_map,
         channel_auths=list(aux.get("channel_auths") or []),
+        inbound_channel_index=inbound_channel_index,
     )
 
     tr_count = 0

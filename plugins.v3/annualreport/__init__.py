@@ -224,7 +224,7 @@ class AnnualReport(_PluginBase):
         "复用宿主 AI 编排生成管理员全局年度报告与成员独立 HTML 年鉴，支持成员自助查阅与定向推送。"
     )
     plugin_icon = "statistic.png"
-    plugin_version = "1.2.2"
+    plugin_version = "1.3.0"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG"
     plugin_config_prefix = "annualreport_"
@@ -339,12 +339,20 @@ class AnnualReport(_PluginBase):
                 "summary": "清理临时数据与 AI 缓存（仅管理员，保留已生成的报告）",
             },
             {
+                "path": "/push_user/{username}",
+                "endpoint": self.api_push_single_user,
+                "allow_anonymous": True,
+                "dependencies": admin_write_dep,
+                "methods": ["POST"],
+                "summary": "向单个已绑定微信/TG 的成员发送离线 HTML 年度报告附件（仅管理员触发）",
+            },
+            {
                 "path": "/push_users",
                 "endpoint": self.api_push_users,
                 "allow_anonymous": True,
                 "dependencies": admin_write_dep,
                 "methods": ["POST"],
-                "summary": "向已绑定微信/TG 的 MP 成员定向推送各自的年度报告摘要（仅管理员触发）",
+                "summary": "批量向所有已绑定微信/TG 的成员发送各自离线 HTML 年度报告附件（仅管理员触发）",
             },
             {
                 "path": "/my_report",
@@ -631,7 +639,7 @@ class AnnualReport(_PluginBase):
                             if (
                                 isinstance(cached_mp, dict)
                                 and cached_mp.get("has_data")
-                                and cached_mp.get("schema_version") == 5
+                                and cached_mp.get("schema_version") == 6
                                 and cached_mp.get("user_identity_map_hash") == map_hash
                             ):
                                 mp_ops_raw = cached_mp
@@ -670,7 +678,7 @@ class AnnualReport(_PluginBase):
                             stop_event=self._stop_event,
                         )
                         if mp_ops_raw and mp_ops_raw.get("has_data"):
-                            mp_ops_raw["schema_version"] = 5
+                            mp_ops_raw["schema_version"] = 6
                             mp_ops_raw["user_identity_map_hash"] = map_hash
                             try:
                                 from .collector import _atomic_write_json
@@ -908,71 +916,172 @@ class AnnualReport(_PluginBase):
             },
         )
 
-    def api_push_users(self) -> Dict[str, Any]:
-        """管理员手动触发：向已绑定微信/TG 的 MP 成员定向推送各自的年度报告摘要与自助查看入口。"""
-        manifest: Dict[str, Any] = dict(self.get_data("latest_manifest") or {})
-        contacts: Dict[str, Dict[str, Any]] = dict(self.get_data("mp_user_contacts") or {})
-        users_list: List[Dict[str, Any]] = list(manifest.get("users") or [])
-        if not manifest.get("year") or not users_list:
-            return {"code": 1, "msg": "尚未生成年度报告，无法推送"}
+    def _push_single_user_report(
+        self,
+        manifest: Dict[str, Any],
+        contacts: Dict[str, Dict[str, Any]],
+        u_entry: Dict[str, Any],
+        *,
+        preferred_channel: str = "",
+    ) -> Tuple[bool, str]:
+        """向单个成员发送其独立离线 HTML 年度报告附件与摘要（严格校验文件路径与绑定渠道）。"""
+        uname = str(u_entry.get("username") or "").strip()
+        slug = str(manifest.get("server_slug") or "")
+        year = manifest.get("year")
+        rel_path = str(u_entry.get("rel_path") or "")
+        if not uname or not slug or not isinstance(year, int) or not rel_path:
+            return False, "缺少报告文件信息"
+
+        c = contacts.get(uname) or {}
+        tg_uid = str(c.get("telegram_userid") or "").strip()
+        wx_uid = str(c.get("wechat_userid") or "").strip()
+        pref = (preferred_channel or "").strip().lower()
+
+        if pref and pref not in ("wechat", "telegram"):
+            return False, f"不支持的推送渠道：{preferred_channel}"
+
+        if pref == "wechat":
+            if not wx_uid:
+                return False, f"{uname} 未绑定微信接收标识"
+            target_uid, ch_kind, ch_label = wx_uid, "wechat", "微信"
+        elif pref == "telegram":
+            if not tg_uid:
+                return False, f"{uname} 未绑定 Telegram 接收标识"
+            target_uid, ch_kind, ch_label = tg_uid, "telegram", "Telegram"
+        elif tg_uid:
+            target_uid, ch_kind, ch_label = tg_uid, "telegram", "Telegram"
+        elif wx_uid:
+            target_uid, ch_kind, ch_label = wx_uid, "wechat", "微信"
+        else:
+            return False, f"{uname} 未绑定微信或 Telegram 接收标识"
+
+        try:
+            target_file = self._resolve_safe_report_file(slug, year, rel_path)
+        except HTTPException:
+            return False, f"{uname} 的离线报告文件不存在，请重新生成后再推送"
+
+        try:
+            fsize = target_file.stat().st_size
+        except OSError:
+            return False, f"无法读取 {uname} 的离线报告文件"
+        max_bytes = 20 * 1024 * 1024 if ch_kind == "wechat" else 50 * 1024 * 1024
+        if fsize <= 5 or fsize > max_bytes:
+            limit_mb = max_bytes // (1024 * 1024)
+            return False, f"{uname} 的离线报告体积（{round(fsize / (1024 * 1024), 1)} MB）超出 {ch_label} 附件上限（{limit_mb} MB），请改用直接下载"
 
         try:
             from app.schemas.types import NotificationChannel
         except Exception:
             NotificationChannel = None
 
-        sent: List[str] = []
-        skipped = 0
-        year = manifest["year"]
+        ch_enum = (
+            getattr(NotificationChannel, "Telegram", None)
+            if ch_kind == "telegram"
+            else getattr(NotificationChannel, "Wechat", None)
+        ) if NotificationChannel is not None else None
+        if ch_enum is None:
+            return False, f"目标通知渠道（{ch_label}）当前不可用"
+
+        safe_uname = re.sub(r'[\\/:*?"<>|\r\n]+', "_", uname).strip("._") or "member"
+        attach_name = f"{safe_uname}_{year}年度观影报告.html"
         sname = manifest.get("server_name") or "Emby"
-        plugin_id = self.__class__.__name__
-        my_report_url = f"/api/v1/plugin/{plugin_id}/my_report"
+        mp_line = ""
+        if u_entry.get("mp_requested_count"):
+            ful = u_entry.get("mp_fulfillment_pct")
+            mp_line = f"\nMP 点片：{u_entry['mp_requested_count']} 部" + (
+                f" · 已看率 {ful}%" if ful is not None else ""
+            )
+
+        try:
+            self.post_message(
+                channel=ch_enum,
+                mtype=MessageType.Plugin,
+                userid=target_uid,
+                username=str(c.get("mp_user") or uname),
+                file_path=str(target_file),
+                file_name=attach_name,
+                private_delivery=True,
+                title=f"【{year} 个人年度观影报告】你的年度称号：{u_entry.get('persona', '年度观众')}",
+                text=(
+                    f"{uname}，你的 {sname} {year} 年度观影报告已生成。\n"
+                    f"全年观影：{u_entry.get('hours', 0)} 小时 · 活跃 {u_entry.get('active_days', 0)} 天\n"
+                    f"年度代表作：{u_entry.get('top_work') or '年度精选'}{mp_line}\n"
+                    "直接点开附带的离线 HTML 文件即可在手机或电脑浏览器中查看完整报告（无需登录）。"
+                ),
+            )
+            return True, f"{ch_label}（{attach_name}）"
+        except Exception as exc:
+            logger.warning(f"[AnnualReport] 定向推送成员 {uname} 失败: {exc}")
+            return False, f"发送异常：{type(exc).__name__}"
+
+    def api_push_single_user(self, username: str, channel: str = "") -> Dict[str, Any]:
+        """管理员手动触发：向单个已绑定成员发送离线 HTML 年度报告附件。"""
+        manifest: Dict[str, Any] = dict(self.get_data("latest_manifest") or {})
+        contacts: Dict[str, Dict[str, Any]] = dict(self.get_data("mp_user_contacts") or {})
+        users_list: List[Dict[str, Any]] = list(manifest.get("users") or [])
+        if not manifest.get("year") or not users_list:
+            msg = "尚未生成年度报告，无法推送"
+            self._set_progress("推送失败", msg, running=False, level="warning")
+            return {"code": 1, "msg": msg}
+
+        target_cf = (username or "").strip().casefold()
+        matched = next(
+            (u for u in users_list if str(u.get("username") or "").strip().casefold() == target_cf),
+            None,
+        )
+        if matched is None:
+            msg = f"未找到成员「{username}」的年度报告"
+            self._set_progress("推送失败", msg, running=False, level="warning")
+            return {"code": 1, "msg": msg}
+
+        ok, info = self._push_single_user_report(
+            manifest, contacts, matched, preferred_channel=channel
+        )
+        if not ok:
+            msg = f"推送失败：{info}"
+            self._set_progress("推送失败", msg, running=False, level="warning")
+            return {"code": 1, "msg": msg}
+        msg = f"已向 {matched['username']} 发送离线年度报告：{info}"
+        self._set_progress("推送完成", msg, running=False, level="success")
+        return {"code": 0, "msg": msg}
+
+    def api_push_users(self) -> Dict[str, Any]:
+        """管理员手动触发：批量向所有已绑定微信/TG 的成员发送各自的离线 HTML 年度报告附件。"""
+        manifest: Dict[str, Any] = dict(self.get_data("latest_manifest") or {})
+        contacts: Dict[str, Dict[str, Any]] = dict(self.get_data("mp_user_contacts") or {})
+        users_list: List[Dict[str, Any]] = list(manifest.get("users") or [])
+        if not manifest.get("year") or not users_list:
+            msg = "尚未生成年度报告，无法推送"
+            self._set_progress("推送失败", msg, running=False, level="warning")
+            return {"code": 1, "msg": msg}
+
+        sent: List[str] = []
+        failed: List[str] = []
+        skipped = 0
         for u in users_list:
             uname = str(u.get("username") or "")
             c = contacts.get(uname) or {}
-            tg_uid = str(c.get("telegram_userid") or "").strip()
-            wx_uid = str(c.get("wechat_userid") or "").strip()
-            target_uid = tg_uid or wx_uid
-            if not target_uid:
+            if not (str(c.get("telegram_userid") or "").strip() or str(c.get("wechat_userid") or "").strip()):
                 skipped += 1
                 continue
-            mp_line = ""
-            if u.get("mp_requested_count"):
-                ful = u.get("mp_fulfillment_pct")
-                mp_line = f"\nMP 点片：{u['mp_requested_count']} 部" + (f" · 已看率 {ful}%" if ful is not None else "")
-            try:
-                ch = None
-                if NotificationChannel is not None:
-                    ch = (
-                        getattr(NotificationChannel, "Telegram", None)
-                        if tg_uid
-                        else getattr(NotificationChannel, "Wechat", None)
-                    )
-                self.post_message(
-                    channel=ch,
-                    mtype=MessageType.Plugin,
-                    userid=target_uid,
-                    username=str(c.get("mp_user") or uname),
-                    link=my_report_url,
-                    title=f"【{year} 个人年度观影报告】你的年度称号：{u.get('persona', '年度观众')}",
-                    text=(
-                        f"{uname}，你的 {sname} {year} 年度观影档案已生成。\n"
-                        f"全年观影：{u.get('hours', 0)} 小时 · 活跃 {u.get('active_days', 0)} 天\n"
-                        f"年度代表作：{u.get('top_work') or '年度精选'}{mp_line}\n"
-                        f"登录 MoviePilot 后访问 {my_report_url} 即可直接打开属于你的完整离线年鉴。"
-                    ),
-                )
-                sent.append(uname)
-            except Exception as exc:
-                logger.warning(f"[AnnualReport] 定向推送成员 {uname} 失败: {exc}")
-                skipped += 1
+            ok, info = self._push_single_user_report(manifest, contacts, u)
+            if ok:
+                sent.append(f"{uname}[{info.split('（', 1)[0]}]")
+            else:
+                failed.append(uname)
 
+        if not sent and not failed:
+            msg = "未检测到绑定了微信或 Telegram 的对应成员，请在插件设置「Emby 与 MP 身份映射」中完成绑定后重试"
+            self._set_progress("推送失败", msg, running=False, level="warning")
+            return {"code": 1, "msg": msg}
         if not sent:
-            return {
-                "code": 1,
-                "msg": "未检测到绑定了微信或 Telegram 的对应成员，请在插件设置「Emby 与 MP 用户映射」中完成绑定后重试",
-            }
-        return {"code": 0, "msg": f"已向 {len(sent)} 位绑定成员定向推送个人年鉴（{'、'.join(sent)}），跳过未绑定 {skipped} 人"}
+            msg = f"批量推送失败（{'、'.join(failed)}），请检查消息通道配置"
+            self._set_progress("推送失败", msg, running=False, level="error")
+            return {"code": 1, "msg": msg}
+        tail = f"，失败 {len(failed)} 人" if failed else ""
+        msg = f"已向 {len(sent)} 位成员发送离线 HTML 报告（{'、'.join(sent)}），跳过未绑定 {skipped} 人{tail}"
+        self._set_progress("推送完成", msg, running=False, level="warning" if failed else "success")
+        return {"code": 0, "msg": msg}
 
     def api_view_report(self, server_slug: str, year: int, filepath: str) -> HTMLResponse:
         target = self._resolve_safe_report_file(server_slug, year, filepath)
@@ -1483,14 +1592,18 @@ class AnnualReport(_PluginBase):
                 "events": {"click": {"api": f"plugin/{plugin_id}/clear_cache", "method": "post"}},
             }
         ]
+        contacts_map = dict(self.get_data("mp_user_contacts") or {})
         if slug and year and admin_rel:
-            contacts_map = dict(self.get_data("mp_user_contacts") or {})
-            has_pushable = any(
-                (c.get("telegram_userid") or c.get("wechat_userid"))
-                for c in contacts_map.values()
-                if isinstance(c, dict)
-            )
-            if has_pushable:
+            pushable_users = [
+                str(u.get("username") or "")
+                for u in (manifest.get("users") or [])
+                if isinstance(contacts_map.get(str(u.get("username") or "")), dict)
+                and (
+                    str((contacts_map.get(str(u.get("username") or "")) or {}).get("telegram_userid") or "").strip()
+                    or str((contacts_map.get(str(u.get("username") or "")) or {}).get("wechat_userid") or "").strip()
+                )
+            ]
+            if pushable_users:
                 action_btns.append({
                     "component": "VBtn",
                     "props": {
@@ -1499,7 +1612,7 @@ class AnnualReport(_PluginBase):
                         "rounded": "lg",
                         "prepend-icon": "mdi-send-outline",
                     },
-                    "text": "推送成员年鉴",
+                    "text": f"批量推送 ({len(pushable_users)}人)",
                     "events": {"click": {"api": f"plugin/{plugin_id}/push_users", "method": "post"}},
                 })
             action_btns.extend([
@@ -1545,6 +1658,11 @@ class AnnualReport(_PluginBase):
 
         head_left = (
             f"管理员全局与成员档案 · 生成于 {str(manifest.get('generated_at', ''))[5:16]}"
+            + (
+                f" · {progress['detail']}"
+                if (not is_running and progress.get("stage") == "推送完成" and progress.get("detail"))
+                else ""
+            )
             if manifest.get("generated_at")
             else "点击右侧「立即生成报告」，读取 Emby 观影与 MoviePilot 运维统计生成离线 HTML 年鉴"
         )
@@ -1603,6 +1721,74 @@ class AnnualReport(_PluginBase):
                         }
                     )
                 sub_line = f"代表作：{top_w} · {size_kb} KB" if top_w else f"单文件大小：{size_kb} KB"
+                card_actions: List[dict] = [
+                    {
+                        "component": "VBtn",
+                        "props": {
+                            "size": "x-small",
+                            "variant": "tonal",
+                            "color": "primary",
+                            "rounded": "lg",
+                            "prepend-icon": "mdi-eye-outline",
+                            "href": f"/api/v1/plugin/{plugin_id}/view/{slug}/{year}/{quote(rel, safe='/')}",
+                            "target": "_blank",
+                        },
+                        "text": "预览",
+                    },
+                    {
+                        "component": "VBtn",
+                        "props": {
+                            "size": "x-small",
+                            "variant": "outlined",
+                            "rounded": "lg",
+                            "prepend-icon": "mdi-download-outline",
+                            "href": f"/api/v1/plugin/{plugin_id}/download/{slug}/{year}/{quote(rel, safe='/')}",
+                            "target": "_blank",
+                        },
+                        "text": "下载 HTML",
+                    },
+                ]
+                u_contact = contacts_map.get(uname) if isinstance(contacts_map.get(uname), dict) else {}
+                if str((u_contact or {}).get("telegram_userid") or "").strip():
+                    card_actions.append(
+                        {
+                            "component": "VBtn",
+                            "props": {
+                                "size": "x-small",
+                                "variant": "tonal",
+                                "color": "teal",
+                                "rounded": "lg",
+                                "prepend-icon": "mdi-send-outline",
+                            },
+                            "text": "推送 TG",
+                            "events": {
+                                "click": {
+                                    "api": f"plugin/{plugin_id}/push_user/{quote(uname, safe='')}?channel=telegram",
+                                    "method": "post",
+                                }
+                            },
+                        }
+                    )
+                if str((u_contact or {}).get("wechat_userid") or "").strip():
+                    card_actions.append(
+                        {
+                            "component": "VBtn",
+                            "props": {
+                                "size": "x-small",
+                                "variant": "tonal",
+                                "color": "teal",
+                                "rounded": "lg",
+                                "prepend-icon": "mdi-send-outline",
+                            },
+                            "text": "推送微信",
+                            "events": {
+                                "click": {
+                                    "api": f"plugin/{plugin_id}/push_user/{quote(uname, safe='')}?channel=wechat",
+                                    "method": "post",
+                                }
+                            },
+                        }
+                    )
                 cards.append(
                     {
                         "component": "VCard",
@@ -1625,34 +1811,8 @@ class AnnualReport(_PluginBase):
                             },
                             {
                                 "component": "div",
-                                "props": {"class": "d-flex ga-2"},
-                                "content": [
-                                    {
-                                        "component": "VBtn",
-                                        "props": {
-                                            "size": "x-small",
-                                            "variant": "tonal",
-                                            "color": "primary",
-                                            "rounded": "lg",
-                                            "prepend-icon": "mdi-eye-outline",
-                                            "href": f"/api/v1/plugin/{plugin_id}/view/{slug}/{year}/{quote(rel, safe='/')}",
-                                            "target": "_blank",
-                                        },
-                                        "text": "预览",
-                                    },
-                                    {
-                                        "component": "VBtn",
-                                        "props": {
-                                            "size": "x-small",
-                                            "variant": "outlined",
-                                            "rounded": "lg",
-                                            "prepend-icon": "mdi-download-outline",
-                                            "href": f"/api/v1/plugin/{plugin_id}/download/{slug}/{year}/{quote(rel, safe='/')}",
-                                            "target": "_blank",
-                                        },
-                                        "text": "下载 HTML",
-                                    },
-                                ],
+                                "props": {"class": "d-flex flex-wrap ga-2"},
+                                "content": card_actions,
                             },
                         ],
                     }

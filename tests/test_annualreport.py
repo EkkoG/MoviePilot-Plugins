@@ -810,13 +810,44 @@ def test_mp_user_closure_identity_graph_pt_growth_and_self_service(tmp_path: Pat
             plug.api_my_report(payload=SimpleNamespace(username="bob", super_user=False))
         assert ei_hijack.value.status_code == 404
 
-        # Admin manual push sends ONLY to bound users (alice -> Wechat, bob -> Telegram) with my_report link
+        # Admin batch push sends offline HTML file attachments ONLY to bound users (private_delivery=True, str file_path)
         push_res = plug.api_push_users()
         assert push_res["code"] == 0 and len(plug.messages) == 2
         by_uid = {m["userid"]: m for m in plug.messages}
         assert by_uid["wx_alice"]["channel"] == "Wechat"
         assert by_uid["89110715"]["channel"] == "Telegram"
-        assert by_uid["wx_alice"]["link"].endswith("/my_report")
+        assert by_uid["wx_alice"]["private_delivery"] is True and by_uid["89110715"]["private_delivery"] is True
+        assert isinstance(by_uid["wx_alice"]["file_path"], str) and Path(by_uid["wx_alice"]["file_path"]).is_file()
+        assert by_uid["wx_alice"]["file_name"] == "alice_2026年度观影报告.html"
+        assert isinstance(by_uid["89110715"]["file_path"], str) and Path(by_uid["89110715"]["file_path"]).is_file()
+        assert by_uid["89110715"]["file_name"] == "bob_2026年度观影报告.html"
+
+        # Single-user push sends ONLY that member's file, respects preferred channel, rejects invalid channel
+        plug.messages.clear()
+        single_res = plug.api_push_single_user("alice", channel="wechat")
+        assert single_res["code"] == 0 and len(plug.messages) == 1
+        assert plug.messages[0]["userid"] == "wx_alice" and plug.messages[0]["file_name"] == "alice_2026年度观影报告.html"
+        assert plug.api_push_single_user("alice", channel="telegram")["code"] == 1
+        assert plug.api_push_single_user("alice", channel="invalid_ch")["code"] == 1
+        assert plug.api_push_single_user("nobody")["code"] == 1
+
+        # Explicitly mapped inbound WeChat sender populates push contact; unmapped & ClawBot excluded!
+        _, _, _, c_inb = collector._build_identity_graph(
+            ["liya", "claw", "stranger"],
+            [],
+            {"liya": ["tassel"], "claw": ["cb_id"]},
+            inbound_channel_index={
+                "tassel": ("微信", "tassel"),
+                "cb_id": ("微信clawbot", "cb_id"),
+                "stranger": ("微信", "stranger"),
+            },
+        )
+        assert c_inb["liya"]["wechat_userid"] == "tassel"
+        assert "claw" not in c_inb and "stranger" not in c_inb
+
+        # Verify per-card push buttons appear in get_page()
+        page_json = json.dumps(plug.get_page(), ensure_ascii=False)
+        assert "推送微信" in page_json and "推送 TG" in page_json and "批量推送 (2人)" in page_json
 
         # 5. VExpansionPanels + per-Emby-user VCombobox dropdown form & merging test
         opts = collector.discover_mp_identity_options(
