@@ -1775,6 +1775,64 @@ def collect_mp_ops_stats(
                 return alias_to_emby[cs]
         return None
 
+    # Pre-scan subscriptions to separate quality-upgrade ("洗版", best_version=True) from new-title requests
+    src_wash_cnt: Counter = Counter()
+    src_normal_cnt: Counter = Counter()
+    wash_src_title_pairs: set[Tuple[str, str]] = set()
+    normal_src_title_pairs: set[Tuple[str, str]] = set()
+    wash_titles_low: set[str] = set()
+    normal_sub_titles_low: set[str] = set()
+    wash_sub_completed_count = 0
+    wash_sub_active_count = 0
+    wash_sources_counter: Counter = Counter()
+
+    for it in sub_hist:
+        name = str(getattr(it, "name", None) or "").strip()
+        raw_u = str(getattr(it, "username", None) or "").strip()
+        src_lbl = _normalize_source_label(raw_u)
+        is_wash = bool(getattr(it, "best_version", False))
+        if is_wash:
+            wash_sub_completed_count += 1
+            src_wash_cnt[src_lbl.casefold()] += 1
+            wash_sources_counter[src_lbl] += 1
+            if name:
+                tlow = name.lower()
+                wash_src_title_pairs.add((src_lbl.casefold(), tlow))
+                wash_titles_low.add(tlow)
+        else:
+            src_normal_cnt[src_lbl.casefold()] += 1
+            if name:
+                tlow = name.lower()
+                normal_src_title_pairs.add((src_lbl.casefold(), tlow))
+                normal_sub_titles_low.add(tlow)
+
+    for it in active_subs:
+        name = str(getattr(it, "name", None) or "").strip()
+        raw_u = str(getattr(it, "username", None) or "").strip()
+        src_lbl = _normalize_source_label(raw_u)
+        is_wash = bool(getattr(it, "best_version", False))
+        if is_wash:
+            wash_sub_active_count += 1
+            src_wash_cnt[src_lbl.casefold()] += 1
+            wash_sources_counter[src_lbl] += 1
+            if name:
+                tlow = name.lower()
+                wash_src_title_pairs.add((src_lbl.casefold(), tlow))
+                wash_titles_low.add(tlow)
+        else:
+            src_normal_cnt[src_lbl.casefold()] += 1
+            if name:
+                tlow = name.lower()
+                normal_src_title_pairs.add((src_lbl.casefold(), tlow))
+                normal_sub_titles_low.add(tlow)
+
+    # Any source where 100% of its subscriptions are best_version=True (e.g. 订阅助手 / 订阅助手-Ekko修改版)
+    pure_wash_sources: set[str] = {
+        sl for sl, wc in src_wash_cnt.items() if wc > 0 and src_normal_cnt.get(sl, 0) == 0
+    }
+    wash_only_pairs: set[Tuple[str, str]] = wash_src_title_pairs - normal_src_title_pairs
+    wash_dl_count = 0
+
     for it in downloads:
         dl_count += 1
         site = str(getattr(it, "torrent_site", None) or "").strip()
@@ -1783,10 +1841,26 @@ def collect_mp_ops_stats(
         dlr_dl = str(getattr(it, "downloader", None) or "").strip()
         if dlr_dl:
             dl_downloaders[dlr_dl] += 1
+        tname = str(getattr(it, "torrent_name", None) or "").strip()
+        if tname:
+            dl_named_total += 1
+            for qf in _detect_torrent_quality_flags(tname):
+                quality_hits[qf] += 1
+
         title = str(getattr(it, "title", None) or "").strip()
         raw_u = str(getattr(it, "username", None) or "").strip()
         raw_uid = str(getattr(it, "userid", None) or "").strip()
         src_lbl = _normalize_source_label(raw_u or raw_uid)
+        src_cf = src_lbl.casefold()
+        tlow = title.lower() if title else ""
+
+        is_wash_dl = (src_cf in pure_wash_sources) or (bool(tlow) and (src_cf, tlow) in wash_only_pairs)
+        if is_wash_dl:
+            wash_dl_count += 1
+            if tlow:
+                wash_titles_low.add(tlow)
+            continue
+
         source_dl_counts[src_lbl] += 1
         if raw_u:
             detected_requester_counter[raw_u] += 1
@@ -1799,7 +1873,6 @@ def collect_mp_ops_stats(
 
         dstr = _extract_date_str(getattr(it, "date", None))
         if title:
-            tlow = title.lower()
             dl_titles.add(title)
             title_display_name.setdefault(tlow, title)
             source_titles[src_lbl].add(title)
@@ -1811,15 +1884,11 @@ def collect_mp_ops_stats(
                 title_emby_owners[tlow].add(owner_emby)
                 emby_req_titles[owner_emby].add(title)
 
-        tname = str(getattr(it, "torrent_name", None) or "").strip()
-        if tname:
-            dl_named_total += 1
-            for qf in _detect_torrent_quality_flags(tname):
-                quality_hits[qf] += 1
-
     sub_completed_count = 0
     sub_titles: set[str] = set()
     for it in sub_hist:
+        if bool(getattr(it, "best_version", False)):
+            continue
         sub_completed_count += 1
         name = str(getattr(it, "name", None) or "").strip()
         raw_u = str(getattr(it, "username", None) or "").strip()
@@ -1843,14 +1912,18 @@ def collect_mp_ops_stats(
                 emby_req_titles[owner_emby].add(name)
 
     active_sub_by_emby: Dict[str, List[str]] = defaultdict(list)
+    active_normal_sub_count = 0
     for it in active_subs:
+        if bool(getattr(it, "best_version", False)):
+            continue
+        active_normal_sub_count += 1
         name = str(getattr(it, "name", None) or "").strip()
         raw_u = str(getattr(it, "username", None) or "").strip()
         owner_emby = _resolve_emby_owner(raw_u)
         if owner_emby and name and name not in active_sub_by_emby[owner_emby]:
             active_sub_by_emby[owner_emby].append(name)
 
-    if tr_count == 0 and dl_count == 0 and sub_completed_count == 0 and not pt_growth:
+    if tr_count == 0 and dl_count == 0 and sub_completed_count == 0 and wash_sub_completed_count == 0 and not pt_growth:
         return None
 
     # Bot / WeChat / TG & AgentChat attribution
@@ -1896,8 +1969,13 @@ def collect_mp_ops_stats(
         for tlow in tnorm:
             title_viewers[tlow][uname] = hb_norm.get(tlow, 0.0)
 
-    # Overall download/transfer -> Emby real watch conversion
-    ingested_titles = tr_titles | dl_titles | sub_titles
+    # Overall download/transfer -> Emby real watch conversion (excluding wash-only upgrade titles)
+    normal_dl_sub_low = {t.strip().lower() for t in (dl_titles | sub_titles) if t.strip()}
+    wash_only_titles_low = wash_titles_low - normal_dl_sub_low
+    ingested_titles = {
+        t for t in (tr_titles | dl_titles | sub_titles)
+        if t.strip() and t.strip().lower() not in wash_only_titles_low
+    }
     ingested_norm = {t.strip().lower() for t in ingested_titles if t.strip()}
     watched_ingested = [t for t in ingested_titles if t.strip().lower() in watched_norm]
     untouched_ingested = [t for t in sorted(ingested_titles) if t.strip().lower() not in watched_norm]
@@ -2253,6 +2331,17 @@ def collect_mp_ops_stats(
         else None
     )
 
+    wash_summary = (
+        {
+            "completed_subs": wash_sub_completed_count,
+            "active_subs": wash_sub_active_count,
+            "downloads": wash_dl_count,
+            "sources": [k for k, _ in wash_sources_counter.most_common(4)],
+        }
+        if (wash_sub_completed_count > 0 or wash_sub_active_count > 0 or wash_dl_count > 0)
+        else None
+    )
+
     return {
         "has_data": True,
         "year": year,
@@ -2264,7 +2353,8 @@ def collect_mp_ops_stats(
         "volume_label": f"{total_tb} TB" if total_tb >= 1.0 else f"{total_gb} GB",
         "download_total": dl_count,
         "sub_completed_total": sub_completed_count,
-        "active_subscribe_total": len(active_subs),
+        "active_subscribe_total": active_normal_sub_count,
+        "wash_summary": wash_summary,
         "ingested_unique_titles": len(ingested_titles),
         "watched_ingested_count": len(watched_ingested),
         "conversion_pct": conv_pct,

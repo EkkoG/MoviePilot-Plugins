@@ -224,7 +224,7 @@ class AnnualReport(_PluginBase):
         "复用宿主 AI 编排生成管理员全局年度报告与成员独立 HTML 年鉴，支持成员自助查阅与定向推送。"
     )
     plugin_icon = "statistic.png"
-    plugin_version = "1.2.1"
+    plugin_version = "1.2.2"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG"
     plugin_config_prefix = "annualreport_"
@@ -631,7 +631,7 @@ class AnnualReport(_PluginBase):
                             if (
                                 isinstance(cached_mp, dict)
                                 and cached_mp.get("has_data")
-                                and cached_mp.get("schema_version") == 4
+                                and cached_mp.get("schema_version") == 5
                                 and cached_mp.get("user_identity_map_hash") == map_hash
                             ):
                                 mp_ops_raw = cached_mp
@@ -670,7 +670,7 @@ class AnnualReport(_PluginBase):
                             stop_event=self._stop_event,
                         )
                         if mp_ops_raw and mp_ops_raw.get("has_data"):
-                            mp_ops_raw["schema_version"] = 4
+                            mp_ops_raw["schema_version"] = 5
                             mp_ops_raw["user_identity_map_hash"] = map_hash
                             try:
                                 from .collector import _atomic_write_json

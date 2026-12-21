@@ -626,12 +626,18 @@ def test_mp_user_closure_identity_graph_pt_growth_and_self_service(tmp_path: Pat
         SimpleNamespace(torrent_site="观众", downloader="qb", title="星际穿越", username="alice", userid="wx_alice", date="2026-01-08 09:00:00", torrent_name="Interstellar.2160p.HDR"),
         SimpleNamespace(torrent_site="观众", downloader="qb", title="沙丘", username="alice", userid="wx_alice", date="2026-03-01 09:00:00", torrent_name="Dune.2160p.DV"),
         SimpleNamespace(torrent_site="憨憨", downloader="tr", title="盗梦空间", username="猫眼订阅", userid="", date="2026-06-10 09:00:00", torrent_name="Inception.1080p"),
+        # Wash-upgrade downloads (pure wash source 订阅助手 + alice best_version=True) MUST be excluded from new-title stats!
+        SimpleNamespace(torrent_site="观众", downloader="qb", title="老片洗版4K", username="订阅助手", userid="", date="2026-07-01 09:00:00", torrent_name="Old.2160p.DV"),
+        SimpleNamespace(torrent_site="观众", downloader="qb", title="阿凡达洗版", username="alice", userid="wx_alice", date="2026-07-05 09:00:00", torrent_name="Avatar.2160p.DV"),
     ]
     sub_hist = [
-        SimpleNamespace(name="沙丘", username="alice", date="2026-03-01 08:00:00"),
+        SimpleNamespace(name="沙丘", username="alice", best_version=False, date="2026-03-01 08:00:00"),
+        SimpleNamespace(name="老片洗版4K", username="订阅助手", best_version=True, date="2026-07-01 08:00:00"),
+        SimpleNamespace(name="阿凡达洗版", username="alice", best_version=True, date="2026-07-05 08:00:00"),
     ]
     active_subs = [
-        SimpleNamespace(name="凡人修仙传", username="alice"),
+        SimpleNamespace(name="凡人修仙传", username="alice", best_version=False),
+        SimpleNamespace(name="在播洗版剧", username="订阅助手", best_version=True),
     ]
     _stub("app", {})
     _stub("app.sdk", {})
@@ -702,6 +708,13 @@ def test_mp_user_closure_identity_graph_pt_growth_and_self_service(tmp_path: Pat
         # Privacy: raw channel IDs are masked / resolved to Emby username in bot_ops, and system sources excluded from detected_aliases
         assert mp_ops["bot_ops"]["top_bot_requesters"][0]["actor"] == "alice"
         assert "猫眼订阅" not in mp_ops["detected_aliases"]
+        # Wash-upgrade (best_version=True) subscriptions & pure wash sources (订阅助手) excluded from new-title conversion & requests
+        assert mp_ops["wash_summary"]["completed_subs"] == 2 and mp_ops["wash_summary"]["active_subs"] == 1
+        assert all(sc["source"] != "订阅助手" for sc in mp_ops["source_channels"])
+        assert all(ri["label"] != "订阅助手" for ri in mp_ops["requester_impact"])
+        assert "老片洗版4K" not in mp_ops["untouched_samples"]
+        assert "阿凡达洗版" not in mp_ops["per_user_mp"]["alice"]["abandoned_requests"]
+        assert mp_ops["active_subscribe_total"] == 1
 
         alice_mp = mp_ops["per_user_mp"]["alice"]
         assert alice_mp["linked"] is True and alice_mp["mp_user"] == "alice"
