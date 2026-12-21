@@ -34,6 +34,7 @@ from .collector import (
     discover_mp_identity_options,
     emby_identity_field_key,
     merge_identity_mappings,
+    parse_playback_activity_entry,
     sanitize_secret_text,
 )
 from .composer import HostLLMRunner, compose_report_with_host_llm
@@ -91,11 +92,6 @@ def _slugify_server(name: str) -> str:
 
 
 _EMBY18_NAME_RE = re.compile(r"(?:18\+|emby18|\badult\b|\bjav\b|\bav\b)", re.I)
-_ACT_CN_USER_RE = re.compile(r"^(.+?)\s+在\s+.+?\s+上(?:开始|停止)播放\s+")
-_ACT_EN_USER_RE = re.compile(
-    r"^(.+?)\s+(?:is playing|has started playing|has stopped playing|has finished playing)\s+",
-    re.I,
-)
 
 
 def _import_host_security():
@@ -197,9 +193,8 @@ def _filter_snapshot_excluded_users(snapshot: Dict[str, Any], excluded_set: set[
         uid = str(row.get("user_id") or "")
         if uid and uid in excluded_ids:
             continue
-        raw_name = str(row.get("name") or "")
-        m = _ACT_CN_USER_RE.match(raw_name) or _ACT_EN_USER_RE.match(raw_name)
-        if m and m.group(1).strip().casefold() in excluded_set:
+        parsed = parse_playback_activity_entry(row)
+        if parsed and parsed[0].casefold() in excluded_set:
             continue
         kept_logs.append(row)
 
@@ -224,7 +219,7 @@ class AnnualReport(_PluginBase):
         "复用宿主 AI 编排生成管理员全局年度报告与成员独立 HTML 年鉴，支持成员自助查阅与定向推送。"
     )
     plugin_icon = "statistic.png"
-    plugin_version = "1.3.1"
+    plugin_version = "1.3.2"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG"
     plugin_config_prefix = "annualreport_"

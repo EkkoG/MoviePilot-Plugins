@@ -27,6 +27,84 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 import requests
 
 _SAFE_IMAGE_MIMES = {"image/jpeg", "image/jpg", "image/png", "image/webp", "image/gif"}
+_SNAPSHOT_SCHEMA_VERSION = 2
+
+# Emby 4.8 (VideoPlayback/VideoPlaybackStopped) & Emby 4.9/4.10/4.11+ (playback.start/playback.stop)
+PLAYBACK_START_TYPES = frozenset({"VideoPlayback", "playback.start"})
+PLAYBACK_STOP_TYPES = frozenset({"VideoPlaybackStopped", "playback.stop"})
+PLAYBACK_EVENT_TYPES = PLAYBACK_START_TYPES | PLAYBACK_STOP_TYPES
+_NON_VIDEO_ITEM_TYPES = frozenset({"Audio", "AudioBook", "MusicAlbum", "MusicArtist", "TvChannel", "Photo", "Book", "Playlist"})
+_WS_COLLAPSE_RE = re.compile(r"\s+")
+
+# Verified against Emby 4.8 & 4.10.3.0 Emby.Resources.*.dll localization templates.
+# All patterns operate on whitespace-collapsed text with literal single spaces (O(N), zero ReDoS):
+# 1. zh-CN/TW/HK 4.8 start/stop & 4.9/4.10+ start: "{user} 在 {device} 上开始/開始/停止播放 {title}"
+_VP_CN_USER_DEV_RE = re.compile(r"^(.+?) 在 (.+?) 上(?:开始|開始|停止|已停止|已完成)播放 (.+)$")
+# 2. zh-HK 4.9/4.10+ start/stop: "{user} 正在 {device} 上播放 {title}" / "{user} 已在 {device} 上完成播放 {title}"
+_VP_HK_RE = re.compile(r"^(.+?) (?:正在|已在) (.+?) 上(?:完成|停止)?播放 (.+)$")
+# 3. zh-TW 4.9/4.10+ start/stop: "{user} 正在 {device} 播放 {title}" / "{user} 已經在 {device} 停止播放 {title}"
+_VP_TW_RE = re.compile(r"^(.+?) (?:正在|已經在|已在) (.+?) (?:停止|完成)?播放 (.+)$")
+# 4. en-US/en-GB 4.8 & 4.9/4.10+: "{user} is playing / has started|stopped|finished playing {title} on {device}"
+_VP_EN_RE = re.compile(
+    r"^(.+?) (?:is playing|has started playing|has stopped playing|has finished playing) (.+) on (.+)$",
+    re.I,
+)
+# 5. zh-CN 4.9/4.10+ stop ONLY (device & user swapped!): "{device} 上 {user} 已停止播放 {title}"
+_VP_CN_DEV_USER_RE = re.compile(r"^(.+?) 上 (.+?) 已(?:停止|完成)播放 (.+)$")
+
+
+def clean_emby_item_id(val: Any) -> str:
+    """Normalize Emby ItemId, treating unset sentinel `"0"` as empty string."""
+    s = str(val or "").strip()
+    return "" if s in ("", "0") else s
+
+
+def parse_playback_activity_entry(entry: Dict[str, Any]) -> Optional[Tuple[str, str, str, str]]:
+    """Parse an Emby ActivityLog playback entry (4.8 through 4.11+) into `(user, device, act, title)`.
+
+    `act` is normalized to `"开始"` or `"停止"` authoritatively from the event `Type`
+    (`VideoPlayback`/`playback.start` vs `VideoPlaybackStopped`/`playback.stop`).
+    Returns `None` for non-playback entries or unrecognized text.
+    """
+    etype = str(entry.get("type") or entry.get("Type") or "").strip()
+    if etype in PLAYBACK_START_TYPES:
+        act = "开始"
+    elif etype in PLAYBACK_STOP_TYPES:
+        act = "停止"
+    else:
+        return None
+
+    raw_name = _WS_COLLAPSE_RE.sub(" ", str(entry.get("name") or entry.get("Name") or "")).strip()
+    if not raw_name:
+        return None
+
+    m = _VP_CN_USER_DEV_RE.match(raw_name)
+    if m:
+        user, dev, title = m.groups()
+        return user.strip(), dev.strip(), act, title.strip()
+
+    m = _VP_HK_RE.match(raw_name)
+    if m:
+        user, dev, title = m.groups()
+        return user.strip(), dev.strip(), act, title.strip()
+
+    m = _VP_TW_RE.match(raw_name)
+    if m:
+        user, dev, title = m.groups()
+        return user.strip(), dev.strip(), act, title.strip()
+
+    m = _VP_EN_RE.match(raw_name)
+    if m:
+        user, title, dev = m.groups()
+        return user.strip(), dev.strip(), act, title.strip()
+
+    if act == "停止":
+        m = _VP_CN_DEV_USER_RE.match(raw_name)
+        if m:
+            dev, user, title = m.groups()
+            return user.strip(), dev.strip(), act, title.strip()
+
+    return None
 
 
 def normalize_emby_base_url(host: str) -> str:
@@ -205,6 +283,45 @@ class EmbyReportClient:
             if isinstance(u, dict) and u.get("Id") and not (u.get("Policy") or {}).get("IsDisabled")
         ]
 
+    def _find_non_video_item_ids(
+        self,
+        raw_logs: List[Dict[str, Any]],
+        known_video_ids: set[str],
+        stop_event: Optional[threading.Event] = None,
+    ) -> set[str]:
+        """For Emby 4.9/4.10+ unified playback.start/stop logs, identify Audio/LiveTV/Photo ItemIds to exclude."""
+        unknown_ids = sorted({
+            iid
+            for e in raw_logs
+            if e.get("Type") in ("playback.start", "playback.stop")
+            if (iid := clean_emby_item_id(e.get("ItemId"))) and iid not in known_video_ids
+        })
+        if not unknown_ids:
+            return set()
+        non_video: set[str] = set()
+        for i in range(0, len(unknown_ids), 100):
+            if stop_event is not None and stop_event.is_set():
+                break
+            batch = unknown_ids[i : i + 100]
+            try:
+                data = self._get_json(
+                    "/emby/Items",
+                    {"Ids": ",".join(batch), "Recursive": "true"},
+                )
+            except Exception:
+                continue
+            for it in (data.get("Items") if isinstance(data, dict) else []) or []:
+                if not isinstance(it, dict):
+                    continue
+                iid = clean_emby_item_id(it.get("Id"))
+                if not iid:
+                    continue
+                itype = str(it.get("Type") or "")
+                mtype = str(it.get("MediaType") or "")
+                if itype in _NON_VIDEO_ITEM_TYPES or (mtype and mtype != "Video"):
+                    non_video.add(iid)
+        return non_video
+
     def collect_main_snapshot(
         self,
         *,
@@ -216,7 +333,9 @@ class EmbyReportClient:
         cache_file = cache_dir / "emby_main_snapshot.json"
         if cache_file.exists() and not force_refresh:
             try:
-                return json.loads(cache_file.read_text(encoding="utf-8"))
+                cached = json.loads(cache_file.read_text(encoding="utf-8"))
+                if isinstance(cached, dict) and cached.get("schema_version") == _SNAPSHOT_SCHEMA_VERSION:
+                    return cached
             except Exception:
                 pass
 
@@ -307,6 +426,12 @@ class EmbyReportClient:
             max_pages=200,
             stop_event=stop_event,
         )
+        known_video_ids = (
+            {m["id"] for m in movies if m.get("id")}
+            | {s["id"] for s in series if s.get("id")}
+            | {ep["id"] for ep in episodes if ep.get("id")}
+        )
+        non_video_ids = self._find_non_video_item_ids(raw_logs, known_video_ids, stop_event=stop_event)
         activity_logs = [
             {
                 "id": e.get("Id"),
@@ -314,10 +439,11 @@ class EmbyReportClient:
                 "type": str(e.get("Type") or ""),
                 "date": str(e.get("Date") or ""),
                 "user_id": str(e.get("UserId") or ""),
-                "item_id": str(e.get("ItemId") or ""),
+                "item_id": clean_emby_item_id(e.get("ItemId")),
             }
             for e in raw_logs
-            if e.get("Type") in ("VideoPlayback", "VideoPlaybackStopped")
+            if e.get("Type") in PLAYBACK_EVENT_TYPES
+            and clean_emby_item_id(e.get("ItemId")) not in non_video_ids
         ]
 
         if progress_cb:
@@ -375,6 +501,7 @@ class EmbyReportClient:
             ]
 
         snapshot = {
+            "schema_version": _SNAPSHOT_SCHEMA_VERSION,
             "collected_at": datetime.now(timezone.utc).isoformat(),
             "server": server,
             "users": users,
@@ -399,7 +526,9 @@ class EmbyReportClient:
         cache_file = cache_dir / "emby18_snapshot.json"
         if cache_file.exists() and not force_refresh:
             try:
-                return json.loads(cache_file.read_text(encoding="utf-8"))
+                cached = json.loads(cache_file.read_text(encoding="utf-8"))
+                if isinstance(cached, dict) and cached.get("schema_version") == _SNAPSHOT_SCHEMA_VERSION:
+                    return cached
             except Exception:
                 pass
 
@@ -487,6 +616,8 @@ class EmbyReportClient:
             max_pages=200,
             stop_event=stop_event,
         )
+        known_video_ids18 = {m["id"] for m in movies if m.get("id")}
+        non_video_ids18 = self._find_non_video_item_ids(raw_logs, known_video_ids18, stop_event=stop_event)
         activity_logs = [
             {
                 "id": e.get("Id"),
@@ -494,13 +625,15 @@ class EmbyReportClient:
                 "type": str(e.get("Type") or ""),
                 "date": str(e.get("Date") or ""),
                 "user_id": str(e.get("UserId") or ""),
-                "item_id": str(e.get("ItemId") or ""),
+                "item_id": clean_emby_item_id(e.get("ItemId")),
             }
             for e in raw_logs
-            if e.get("Type") in ("VideoPlayback", "VideoPlaybackStopped")
+            if e.get("Type") in PLAYBACK_EVENT_TYPES
+            and clean_emby_item_id(e.get("ItemId")) not in non_video_ids18
         ]
 
         snapshot = {
+            "schema_version": _SNAPSHOT_SCHEMA_VERSION,
             "collected_at": datetime.now(timezone.utc).isoformat(),
             "server": server,
             "users": users,

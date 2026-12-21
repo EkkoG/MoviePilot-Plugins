@@ -8,12 +8,10 @@ from datetime import date, datetime, timedelta, timezone
 from statistics import median
 from typing import Any
 
+from .collector import clean_emby_item_id, parse_playback_activity_entry
+
 TZ_CN = timezone(timedelta(hours=8))
-VP_RE = re.compile(r"^(.+?)\s+在\s+(.+?)\s+上(开始|停止)播放\s+(.+)$")
-VP_EN_RE = re.compile(
-    r"^(.+?)\s+(?:is playing|has started playing|has stopped playing|has finished playing)\s+(.+)\s+on\s+(.+)$",
-    re.I,
-)
+_EP_SEASON_PREFIX_RE = re.compile(r"^S(\d+)\s*,?\s*Ep\.?\s*0*(\d+)(?:\s*-\s*)?", re.I)
 EP_NUM_RE = re.compile(r"(?:第\s*0*(\d+)\s*集|Episode\s+0*(\d+)|E0*(\d+)|^0*(\d+)$)", re.I)
 
 # Lightweight Traditional -> Simplified map for common movie/show titles
@@ -118,6 +116,7 @@ class CatalogIndex:
         # Episode runtime & title lookup: (series_id, ep_name_norm) -> sec, (series_id, ep_num) -> sec
         self.ep_runtime_by_name: dict[tuple[str, str], float] = {}
         self.ep_runtime_by_num: dict[tuple[str, int], float] = {}
+        self.ep_runtime_by_se: dict[tuple[str, int, int], float] = {}
         self.series_ep_names: dict[str, set[str]] = defaultdict(set)
         self.series_ep_count: Counter = Counter()
         self.series_median_ep_sec: dict[str, float] = {}
@@ -155,9 +154,13 @@ class CatalogIndex:
                 self.series_by_norm[_norm(s["original_title"])].append(s)
 
         self.series_names_desc = sorted(self.series_by_name.keys(), key=len, reverse=True)
+        self.episodes_by_id: dict[str, dict[str, Any]] = {}
 
         ep_secs_by_series: dict[str, list[float]] = defaultdict(list)
         for ep in snapshot.get("episodes", []):
+            ep_id = str(ep.get("id") or "").strip()
+            if ep_id:
+                self.episodes_by_id[ep_id] = ep
             sid = ep.get("series_id") or ""
             if not sid:
                 continue
@@ -172,8 +175,11 @@ class CatalogIndex:
             ep_secs_by_series[sid].append(sec)
             if ep_norm:
                 self.ep_runtime_by_name[(sid, ep_norm)] = sec
-            if ep.get("episode_num") is not None and ep.get("season_num") != 0:
-                self.ep_runtime_by_num.setdefault((sid, int(ep["episode_num"])), sec)
+            if ep.get("episode_num") is not None:
+                if ep.get("season_num") is not None:
+                    self.ep_runtime_by_se[(sid, int(ep["season_num"]), int(ep["episode_num"]))] = sec
+                if ep.get("season_num") != 0:
+                    self.ep_runtime_by_num.setdefault((sid, int(ep["episode_num"])), sec)
 
         for sid, secs in ep_secs_by_series.items():
             self.series_median_ep_sec[sid] = median(secs)
@@ -196,8 +202,9 @@ class CatalogIndex:
     def _pick_series(self, candidates: list[dict[str, Any]], ep_part: str, user: str) -> dict[str, Any]:
         if len(candidates) == 1:
             return candidates[0]
-        # 1. Exact episode title match (e.g. 凡人修仙传 动画 "慕兰之战28" vs 真人剧 "第1集")
-        ep_norm = _norm(ep_part) if ep_part else ""
+        # 1. Exact episode title match (e.g. 凡人修仙传 动画 "慕兰之战28" vs 真人剧 "第1集", or 4.10 "S0, Ep1 - 集名")
+        ep_clean = _EP_SEASON_PREFIX_RE.sub("", ep_part).strip() if ep_part else ""
+        ep_norm = _norm(ep_clean or ep_part) if ep_part else ""
         if ep_norm:
             ep_matched = [c for c in candidates if ep_norm in self.series_ep_names.get(c["id"], set())]
             if len(ep_matched) == 1:
@@ -221,8 +228,65 @@ class CatalogIndex:
             ),
         )
 
-    def resolve_title(self, raw_title: str, user: str = "") -> dict[str, Any]:
-        """Resolve an ActivityLog title string into structured movie/series/episode info."""
+    def resolve_title(self, raw_title: str, user: str = "", item_id: str = "") -> dict[str, Any]:
+        """Resolve an ActivityLog entry (preferring Emby 4.9/4.10+ ItemId, falling back to title)."""
+        iid = clean_emby_item_id(item_id)
+        if iid:
+            if iid in self.movies_by_id:
+                m = self.movies_by_id[iid]
+                rt = (m.get("runtime_ticks") or 0) / 10_000_000.0
+                return {
+                    "kind": "Movie",
+                    "work_key": f"movie:{m['id']}",
+                    "item_id": m["id"],
+                    "title": m["name"],
+                    "episode_label": "",
+                    "runtime_sec": rt if rt > 0 else 6600.0,
+                    "meta": m,
+                    "matched": True,
+                }
+            if iid in self.episodes_by_id:
+                ep = self.episodes_by_id[iid]
+                sid = str(ep.get("series_id") or "")
+                series_item = self.series_by_id.get(sid)
+                if series_item is not None:
+                    ep_ticks = ep.get("runtime_ticks") or 0
+                    ep_name = str(ep.get("name") or "").strip()
+                    rt = (ep_ticks / 10_000_000.0) if ep_ticks > 0 else self._lookup_ep_runtime(sid, ep_name)
+                    s_num = ep.get("season_num")
+                    e_num = ep.get("episode_num")
+                    if ep_name:
+                        ep_lbl = ep_name
+                    elif e_num is not None and s_num is not None:
+                        ep_lbl = f"S{s_num}E{e_num}"
+                    elif e_num is not None:
+                        ep_lbl = f"第{e_num}集"
+                    else:
+                        ep_lbl = ""
+                    return {
+                        "kind": "Series",
+                        "work_key": f"series:{sid}",
+                        "item_id": sid,
+                        "title": series_item["name"],
+                        "episode_label": ep_lbl,
+                        "runtime_sec": rt,
+                        "meta": series_item,
+                        "matched": True,
+                    }
+            if iid in self.series_by_id:
+                series_item = self.series_by_id[iid]
+                sid = series_item["id"]
+                return {
+                    "kind": "Series",
+                    "work_key": f"series:{sid}",
+                    "item_id": sid,
+                    "title": series_item["name"],
+                    "episode_label": "",
+                    "runtime_sec": self.series_median_ep_sec.get(sid, 2400.0),
+                    "meta": series_item,
+                    "matched": True,
+                }
+
         t = raw_title.replace("\u200b", "").strip()
 
         # 1. Exact movie match
@@ -328,9 +392,24 @@ class CatalogIndex:
 
     def _lookup_ep_runtime(self, series_id: str, ep_part: str) -> float:
         if ep_part:
-            rt = self.ep_runtime_by_name.get((series_id, _norm(ep_part)))
-            if rt and rt > 0:
-                return rt
+            ep_clean = _EP_SEASON_PREFIX_RE.sub("", ep_part).strip()
+            for cand in (ep_part, ep_clean):
+                if cand:
+                    rt = self.ep_runtime_by_name.get((series_id, _norm(cand)))
+                    if rt and rt > 0:
+                        return rt
+            m_se = _EP_SEASON_PREFIX_RE.match(ep_part)
+            if m_se:
+                s_num, e_num = int(m_se.group(1)), int(m_se.group(2))
+                rt_se = self.ep_runtime_by_se.get((series_id, s_num, e_num))
+                if rt_se and rt_se > 0:
+                    return rt_se
+                # Do NOT map Season 0 specials to Season 1 Ep N
+                if s_num != 0:
+                    rt_n = self.ep_runtime_by_num.get((series_id, e_num))
+                    if rt_n and rt_n > 0:
+                        return rt_n
+                return self.series_median_ep_sec.get(series_id, 2400.0)
             m = EP_NUM_RE.search(ep_part)
             if m:
                 num_str = next((g for g in m.groups() if g), None)
@@ -344,53 +423,58 @@ class CatalogIndex:
 def extract_sessions(
     snapshot: dict[str, Any], catalog: CatalogIndex
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Pair VideoPlayback start/stop events into accurate viewing sessions."""
-    raw_events: list[tuple[datetime, str, str, str, str]] = []
+    """Pair Emby 4.8/4.9/4.10/4.11+ playback start/stop events into accurate viewing sessions."""
+    raw_events: list[tuple[datetime, str, str, str, str, str]] = []
     for row in snapshot.get("activity_logs", []):
-        if row.get("type") not in ("VideoPlayback", "VideoPlaybackStopped"):
+        parsed = parse_playback_activity_entry(row)
+        if parsed is None:
             continue
-        raw_name = row.get("name", "")
-        m = VP_RE.match(raw_name)
-        if m:
-            user, dev, act, title = m.groups()
-        else:
-            m_en = VP_EN_RE.match(raw_name)
-            if not m_en:
-                continue
-            user, title, dev = m_en.groups()
-            act = "开始" if row.get("type") == "VideoPlayback" else "停止"
+        user, dev, act, title = parsed
         dt = _parse_dt(row.get("date", ""))
         if dt is None:
             continue
-        raw_events.append((dt, user.strip(), dev.strip(), act, title.strip()))
+        iid = clean_emby_item_id(row.get("item_id"))
+        raw_events.append((dt, user, dev, act, title, iid))
 
     # Sort chronologically; on identical timestamps put Start before Stop
     raw_events.sort(key=lambda x: (x[0], 0 if x[3] == "开始" else 1))
 
-    # Pair starts & stops with smart Infuse/iPad stop-extension & stale-start protection
+    # Pair starts & stops with dual-key lookup (handles asymmetric item_id between start & stop)
     open_starts: dict[tuple[str, str, str], datetime] = {}
     last_closed: dict[tuple[str, str, str], dict[str, Any]] = {}
     sessions: list[dict[str, Any]] = []
-    resolved_cache: dict[tuple[str, str], dict[str, Any]] = {}
+    resolved_cache: dict[tuple[str, str, str], dict[str, Any]] = {}
 
-    def get_resolved(user: str, title: str) -> dict[str, Any]:
-        ck = (user, title)
+    def get_resolved(user: str, title: str, item_id: str = "") -> dict[str, Any]:
+        ck = (user, title, item_id)
         if ck not in resolved_cache:
-            resolved_cache[ck] = catalog.resolve_title(title, user=user)
+            resolved_cache[ck] = catalog.resolve_title(title, user=user, item_id=item_id)
         return resolved_cache[ck]
 
-    for dt, user, dev, act, title in raw_events:
-        key = (user, dev, title)
-        res = get_resolved(user, title)
+    for dt, user, dev, act, title, item_id in raw_events:
+        k_title = (user, dev, title)
+        k_id = (user, dev, f"id:{item_id}") if item_id else None
+        res = get_resolved(user, title, item_id)
         rt = res["runtime_sec"]
         cap_sec = min(max(rt * 1.15, 600.0), 4.5 * 3600.0)
         stale_limit = min(max(rt * 4.0, 6.0 * 3600.0), 16.0 * 3600.0)
 
         if act == "开始":
-            open_starts[key] = dt
+            open_starts[k_title] = dt
+            if k_id is not None:
+                open_starts[k_id] = dt
         else:
-            if key in open_starts:
-                st = open_starts.pop(key)
+            st = None
+            if k_id is not None and k_id in open_starts:
+                st = open_starts.pop(k_id)
+                if open_starts.get(k_title) == st:
+                    open_starts.pop(k_title, None)
+            elif k_title in open_starts:
+                st = open_starts.pop(k_title)
+                if k_id is not None and open_starts.get(k_id) == st:
+                    open_starts.pop(k_id, None)
+
+            if st is not None:
                 raw_sec = max(0.0, (dt - st).total_seconds())
                 if raw_sec > stale_limit:
                     continue
@@ -412,16 +496,19 @@ def extract_sessions(
                     "resolved": res,
                 }
                 sessions.append(sess)
-                last_closed[key] = sess
-            elif key in last_closed:
-                prev = last_closed[key]
-                gap = (dt - prev["end"]).total_seconds()
-                total_span = (dt - prev["start"]).total_seconds()
-                # Extend session if duplicate stop arrives within 30 min & within reasonable runtime
-                if 0 < gap <= 1800 and total_span <= min(max(rt * 1.25, 900.0), 3.5 * 3600.0):
-                    prev["end"] = dt
-                    prev["raw_sec"] = total_span
-                    prev["duration_sec"] = min(total_span, cap_sec)
+                last_closed[k_title] = sess
+                if k_id is not None:
+                    last_closed[k_id] = sess
+            else:
+                prev = (last_closed.get(k_id) if k_id is not None else None) or last_closed.get(k_title)
+                if prev is not None:
+                    gap = (dt - prev["end"]).total_seconds()
+                    total_span = (dt - prev["start"]).total_seconds()
+                    # Extend session if duplicate stop arrives within 30 min & within reasonable runtime
+                    if 0 < gap <= 1800 and total_span <= min(max(rt * 1.25, 900.0), 3.5 * 3600.0):
+                        prev["end"] = dt
+                        prev["raw_sec"] = total_span
+                        prev["duration_sec"] = min(total_span, cap_sec)
 
     # Keep effective viewing sessions (>= 30 seconds), strictly sorted by start time
     effective = sorted((s for s in sessions if s["duration_sec"] >= 30.0), key=lambda s: s["start"])

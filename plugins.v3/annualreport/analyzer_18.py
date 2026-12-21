@@ -17,12 +17,9 @@ from datetime import date, datetime, timedelta, timezone
 from statistics import median
 from typing import Any
 
+from .collector import clean_emby_item_id, parse_playback_activity_entry
+
 TZ_CN = timezone(timedelta(hours=8))
-VP_RE = re.compile(r"^(.+?)\s+在\s+(.+?)\s+上(开始|停止)播放\s+(.+)$")
-VP_EN_RE = re.compile(
-    r"^(.+?)\s+(?:is playing|has started playing|has stopped playing|has finished playing)\s+(.+)\s+on\s+(.+)$",
-    re.I,
-)
 
 # Code extraction patterns (ordered from specific to general)
 CODE_PATTERNS = [
@@ -202,12 +199,15 @@ class Catalog18Index:
             ),
         )
 
-    def resolve(self, raw_title: str, user: str = "") -> dict[str, Any]:
+    def resolve(self, raw_title: str, user: str = "", item_id: str = "") -> dict[str, Any]:
         t = (raw_title or "").strip()
         code = extract_code(t)
         matched_item = None
 
-        if t in self.by_name:
+        iid = clean_emby_item_id(item_id)
+        if iid and iid in self.by_id:
+            matched_item = self.by_id[iid]
+        elif t in self.by_name:
             matched_item = self._pick(self.by_name[t], user, t)
         elif code and code in self.by_code:
             matched_item = self._pick(self.by_code[code], user, t)
@@ -269,52 +269,57 @@ class Catalog18Index:
 def extract_sessions18(
     snapshot: dict[str, Any], catalog: Catalog18Index
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    raw_events: list[tuple[datetime, str, str, str, str]] = []
+    raw_events: list[tuple[datetime, str, str, str, str, str]] = []
     for row in snapshot.get("activity_logs", []):
-        if row.get("type") not in ("VideoPlayback", "VideoPlaybackStopped"):
+        parsed = parse_playback_activity_entry(row)
+        if parsed is None:
             continue
-        raw_name = row.get("name", "")
-        m = VP_RE.match(raw_name)
-        if m:
-            user, dev, act, title = m.groups()
-        else:
-            m_en = VP_EN_RE.match(raw_name)
-            if not m_en:
-                continue
-            user, title, dev = m_en.groups()
-            act = "开始" if row.get("type") == "VideoPlayback" else "停止"
+        user, dev, act, title = parsed
         dt = _parse_dt(row.get("date", ""))
         if dt is None:
             continue
         # Normalize duplicate device name quirks like "iPhone iPhone"
-        dev_clean = re.sub(r"^(\S+)\s+\1$", r"\1", dev.strip())
-        raw_events.append((dt, user.strip(), dev_clean, act, title.strip()))
+        dev_clean = re.sub(r"^(\S+)\s+\1$", r"\1", dev)
+        iid = clean_emby_item_id(row.get("item_id"))
+        raw_events.append((dt, user, dev_clean, act, title, iid))
 
     raw_events.sort(key=lambda x: (x[0], 0 if x[3] == "开始" else 1))
 
     open_starts: dict[tuple[str, str, str], datetime] = {}
     last_closed: dict[tuple[str, str, str], dict[str, Any]] = {}
     sessions: list[dict[str, Any]] = []
-    res_cache: dict[tuple[str, str], dict[str, Any]] = {}
+    res_cache: dict[tuple[str, str, str], dict[str, Any]] = {}
 
-    def get_res(user: str, title: str) -> dict[str, Any]:
-        ck = (user, title)
+    def get_res(user: str, title: str, item_id: str = "") -> dict[str, Any]:
+        ck = (user, title, item_id)
         if ck not in res_cache:
-            res_cache[ck] = catalog.resolve(title, user=user)
+            res_cache[ck] = catalog.resolve(title, user=user, item_id=item_id)
         return res_cache[ck]
 
-    for dt, user, dev, act, title in raw_events:
-        key = (user, dev, title)
-        res = get_res(user, title)
+    for dt, user, dev, act, title, item_id in raw_events:
+        k_title = (user, dev, title)
+        k_id = (user, dev, f"id:{item_id}") if item_id else None
+        res = get_res(user, title, item_id)
         rt = res["runtime_sec"]
         cap_sec = min(max(rt * 1.1, 1800.0), 3.0 * 3600.0)
         stale_limit = min(max(rt * 3.0, 4.0 * 3600.0), 8.0 * 3600.0)
 
         if act == "开始":
-            open_starts[key] = dt
+            open_starts[k_title] = dt
+            if k_id is not None:
+                open_starts[k_id] = dt
         else:
-            if key in open_starts:
-                st = open_starts.pop(key)
+            st = None
+            if k_id is not None and k_id in open_starts:
+                st = open_starts.pop(k_id)
+                if open_starts.get(k_title) == st:
+                    open_starts.pop(k_title, None)
+            elif k_title in open_starts:
+                st = open_starts.pop(k_title)
+                if k_id is not None and open_starts.get(k_id) == st:
+                    open_starts.pop(k_id, None)
+
+            if st is not None:
                 raw_sec = max(0.0, (dt - st).total_seconds())
                 if raw_sec > stale_limit:
                     continue
@@ -334,16 +339,19 @@ def extract_sessions18(
                     "resolved": res,
                 }
                 sessions.append(sess)
-                last_closed[key] = sess
-            elif key in last_closed:
-                prev = last_closed[key]
-                gap = (dt - prev["end"]).total_seconds()
-                span = (dt - prev["start"]).total_seconds()
-                if 0 < gap <= 1200 and span <= cap_sec:
-                    prev["end"] = dt
-                    prev["duration_sec"] = min(span, cap_sec)
-                    prev["is_deep"] = prev["duration_sec"] >= DEEP_MIN_SEC
-                    prev["is_preview"] = PREVIEW_MIN_SEC <= prev["duration_sec"] < DEEP_MIN_SEC
+                last_closed[k_title] = sess
+                if k_id is not None:
+                    last_closed[k_id] = sess
+            else:
+                prev = (last_closed.get(k_id) if k_id is not None else None) or last_closed.get(k_title)
+                if prev is not None:
+                    gap = (dt - prev["end"]).total_seconds()
+                    span = (dt - prev["start"]).total_seconds()
+                    if 0 < gap <= 1200 and span <= cap_sec:
+                        prev["end"] = dt
+                        prev["duration_sec"] = min(span, cap_sec)
+                        prev["is_deep"] = prev["duration_sec"] >= DEEP_MIN_SEC
+                        prev["is_preview"] = PREVIEW_MIN_SEC <= prev["duration_sec"] < DEEP_MIN_SEC
 
     # Keep all sessions >= 5s (both previews and deep watches), sorted by start time
     kept = sorted((s for s in sessions if s["duration_sec"] >= PREVIEW_MIN_SEC), key=lambda s: s["start"])

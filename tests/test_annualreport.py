@@ -906,3 +906,130 @@ def test_mp_user_closure_identity_graph_pt_growth_and_self_service(tmp_path: Pat
                 sys.modules.pop(k, None)
             else:
                 sys.modules[k] = prev
+
+
+def test_emby_49_410_411_playback_activity_compat():
+    """Verify Emby 4.9/4.10/4.11+ playback.start/playback.stop, reversed zh-CN stop order, zh-HK/TW/EN, and ItemId resolution."""
+    # 1. Parser unit checks across all Emby versions & locales
+    cases = [
+        # Emby 4.8 zh-CN / zh-TW
+        ({"type": "VideoPlayback", "name": "ciel 在 Smart TV Pro 上开始播放 诛仙 - 第 26 集"}, ("ciel", "Smart TV Pro", "开始", "诛仙 - 第 26 集")),
+        ({"type": "VideoPlayback", "name": "ciel 在 Smart TV Pro 上開始播放 誅仙 - 第 26 集"}, ("ciel", "Smart TV Pro", "开始", "誅仙 - 第 26 集")),
+        ({"type": "VideoPlaybackStopped", "name": "ciel 在 Smart TV Pro 上停止播放 诛仙 - 第 26 集"}, ("ciel", "Smart TV Pro", "停止", "诛仙 - 第 26 集")),
+        # Emby 4.9/4.10/4.11 zh-CN (stop order flipped!)
+        ({"type": "playback.start", "name": "compat_tester 在 CompatTestTV 上开始播放 “骗骗”喜欢你"}, ("compat_tester", "CompatTestTV", "开始", "“骗骗”喜欢你")),
+        ({"type": "playback.stop", "name": "CompatTestTV 上 compat_tester 已停止播放 “骗骗”喜欢你"}, ("compat_tester", "CompatTestTV", "停止", "“骗骗”喜欢你")),
+        ({"type": "playback.stop", "name": "Smart TV Pro 上 John Doe 已停止播放 命运石之门 - S0, Ep1 - 横行跋扈的漫游廦"}, ("John Doe", "Smart TV Pro", "停止", "命运石之门 - S0, Ep1 - 横行跋扈的漫游廦")),
+        ({"type": "playback.stop", "name": "Apple TV 上 Alice 上 Bob 已停止播放 沙丘"}, ("Alice 上 Bob", "Apple TV", "停止", "沙丘")),
+        # Emby 4.9/4.10 zh-HK
+        ({"type": "playback.start", "name": "alice 正在 Apple TV 上播放 沙丘"}, ("alice", "Apple TV", "开始", "沙丘")),
+        ({"type": "playback.stop", "name": "alice 已在 Apple TV 上完成播放 沙丘"}, ("alice", "Apple TV", "停止", "沙丘")),
+        # Emby 4.9/4.10 zh-TW
+        ({"type": "playback.start", "name": "bob 正在 Infuse 播放 奧本海默"}, ("bob", "Infuse", "开始", "奧本海默")),
+        ({"type": "playback.stop", "name": "bob 已經在 Infuse 停止播放 奧本海默"}, ("bob", "Infuse", "停止", "奧本海默")),
+        # Emby 4.8/4.10 en-US
+        ({"type": "playback.start", "name": "charlie is playing A Film on Mars on Apple TV"}, ("charlie", "Apple TV", "开始", "A Film on Mars")),
+        ({"type": "playback.stop", "name": "charlie has finished playing A Film on Mars on Apple TV"}, ("charlie", "Apple TV", "停止", "A Film on Mars")),
+    ]
+    for entry, expected in cases:
+        assert collector.parse_playback_activity_entry(entry) == expected
+    # Non-playback events ignored; ReDoS stress input completes instantly; start event never hits reversed stop regex
+    assert collector.parse_playback_activity_entry({"type": "playback.pause", "name": "alice paused"}) is None
+    assert collector.parse_playback_activity_entry({"type": "user.authenticated", "name": "alice 已在 Emby 上被验证"}) is None
+    assert collector.parse_playback_activity_entry({"type": "playback.start", "name": "Apple TV 上 alice 已停止播放 沙丘"}) is None
+    import time as _t
+    _t0 = _t.monotonic()
+    assert collector.parse_playback_activity_entry({"type": "playback.start", "name": "a" + " " * 2000 + "在" + " " * 2000 + "b"}) is None
+    assert _t.monotonic() - _t0 < 0.2
+
+    # Asymmetric item_id & sentinel "0" pairing + Audio/LiveTV non-video filtering
+    assert collector.clean_emby_item_id("0") == ""
+    assert collector.clean_emby_item_id("46478") == "46478"
+    cli_nv = collector.EmbyReportClient("192.168.1.10:8096", "tok")
+    cli_nv._get_json = lambda path, params=None: {
+        "Items": [
+            {"Id": "aud1", "Type": "Audio", "MediaType": "Audio"},
+            {"Id": "tv1", "Type": "TvChannel", "MediaType": "Video"},
+            {"Id": "vid1", "Type": "Video", "MediaType": "Video"},
+        ]
+    }
+    nv_ids = cli_nv._find_non_video_item_ids(
+        [
+            {"Type": "playback.start", "ItemId": "aud1"},
+            {"Type": "playback.start", "ItemId": "tv1"},
+            {"Type": "playback.start", "ItemId": "vid1"},
+            {"Type": "playback.start", "ItemId": "deleted_vid"},
+            {"Type": "playback.start", "ItemId": "0"},
+        ],
+        known_video_ids={"46478"},
+    )
+    assert nv_ids == {"aud1", "tv1"}
+
+    # 2. Mixed 4.8 (2025) + 4.10 (2026) upgrade DB end-to-end session pairing & ItemId resolution
+    snap = {
+        "server": {"name": "Emby-410", "version": "4.10.3.0"},
+        "users": [{"id": "u1", "name": "dong", "is_admin": True}],
+        "movies": [
+            {"id": "46478", "name": "“骗骗”喜欢你", "type": "Movie", "year": 2024, "rating": 7.2,
+             "runtime_ticks": 6000 * 10_000_000, "genres": ["喜剧"], "people": [], "studios": [],
+             "locations": ["中国大陆"], "date_created": "2026-01-01T00:00:00Z", "path": "/movies/chinese/a.mkv", "has_poster": True},
+        ],
+        "series": [
+            {"id": "100", "name": "命运石之门", "type": "Series", "year": 2011, "rating": 9.1,
+             "runtime_ticks": 1500 * 10_000_000, "genres": ["科幻"], "people": [], "studios": [],
+             "locations": ["日本"], "date_created": "2026-01-01T00:00:00Z", "path": "/serials/japanese-cartoon/sg", "has_poster": True},
+        ],
+        "episodes": [
+            {"id": "29426", "name": "横行跋扈的漫游廦", "series_id": "100", "series_name": "命运石之门",
+             "season_num": 0, "episode_num": 1, "runtime_ticks": 1440 * 10_000_000},
+        ],
+        "activity_logs": [
+            # 2025 legacy Emby 4.8 logs
+            {"type": "VideoPlayback", "name": "dong 在 SHIELD 上开始播放 “骗骗”喜欢你", "date": "2025-05-01T12:00:00Z", "user_id": "1", "item_id": ""},
+            {"type": "VideoPlaybackStopped", "name": "dong 在 SHIELD 上停止播放 “骗骗”喜欢你", "date": "2025-05-01T13:00:00Z", "user_id": "1", "item_id": ""},
+            # 2026 Emby 4.10.3.0 logs (playback.start / playback.stop + reversed zh-CN stop + S0, Ep1 + ItemId)
+            {"type": "playback.start", "name": "dong 在 Apple TV 上开始播放 “骗骗”喜欢你", "date": "2026-03-10T12:00:00Z", "user_id": "1", "item_id": "46478"},
+            {"type": "playback.stop", "name": "Apple TV 上 dong 已停止播放 “骗骗”喜欢你", "date": "2026-03-10T13:30:00Z", "user_id": "1", "item_id": "46478"},
+            {"type": "playback.start", "name": "dong 在 Apple TV 上开始播放 命运石之门 - S0, Ep1 - 横行跋扈的漫游廦", "date": "2026-03-11T14:00:00Z", "user_id": "1", "item_id": "29426"},
+            {"type": "playback.stop", "name": "Apple TV 上 dong 已停止播放 命运石之门 - S0, Ep1 - 横行跋扈的漫游廦", "date": "2026-03-11T14:24:00Z", "user_id": "1", "item_id": "29426"},
+        ],
+        "user_played": {},
+        "user_favorites": {},
+    }
+    report = analyzer_main.analyze_snapshot(snap, year=2026, min_user_minutes=5.0)
+    assert report["global"]["total_hours"] == 1.9  # 1.5h + 0.4h
+    assert "dong" in report["users"]
+    u_movies = {w["title"]: w for w in report["users"]["dong"]["top_movies"]}
+    u_series = {w["title"]: w for w in report["users"]["dong"]["top_series"]}
+    assert "“骗骗”喜欢你" in u_movies and u_movies["“骗骗”喜欢你"]["item_id"] == "46478"
+    assert "命运石之门" in u_series and u_series["命运石之门"]["item_id"] == "100"
+    # Confirm 2025 (4.8) & 2026 (4.10) sessions both paired cleanly in raw extract_sessions
+    # Also verify asymmetric item_id (start has id, stop has "0") still pairs cleanly!
+    snap_asym = dict(snap)
+    snap_asym["activity_logs"] = list(snap["activity_logs"]) + [
+        {"type": "playback.start", "name": "dong 在 Apple TV 上开始播放 “骗骗”喜欢你", "date": "2026-03-12T10:00:00Z", "user_id": "1", "item_id": "46478"},
+        {"type": "playback.stop", "name": "Apple TV 上 dong 已停止播放 “骗骗”喜欢你", "date": "2026-03-12T10:30:00Z", "user_id": "1", "item_id": "0"},
+    ]
+    cat = analyzer_main.CatalogIndex(snap_asym)
+    all_s, _ = analyzer_main.extract_sessions(snap_asym, cat)
+    assert sum(1 for s in all_s if s["year"] == 2025) == 1
+    assert sum(1 for s in all_s if s["year"] == 2026) == 3
+
+    # 3. Emby18 analyzer also supports 4.10 playback.start / playback.stop + ItemId
+    snap18 = {
+        "server": {"name": "Emby18", "version": "4.10.3.0"},
+        "users": [{"id": "u1", "name": "dong"}],
+        "boxsets": {},
+        "movies": [
+            {"id": "m99", "name": "SSIS-888 标题", "year": 2025, "rating": 8.5, "runtime_ticks": 7200 * 10_000_000,
+             "genres": ["剧情"], "tags": ["中字"], "actresses": ["三上悠亚"], "studios": ["S1"], "path": "/av/SSIS-888.mp4", "has_thumb": True},
+        ],
+        "activity_logs": [
+            {"type": "playback.start", "name": "dong 在 iPhone 上开始播放 SSIS-888 标题", "date": "2026-04-01T15:00:00Z", "user_id": "1", "item_id": "m99"},
+            {"type": "playback.stop", "name": "iPhone 上 dong 已停止播放 SSIS-888 标题", "date": "2026-04-01T15:20:00Z", "user_id": "1", "item_id": "m99"},
+        ],
+        "user_played": {},
+        "user_favorites": {},
+    }
+    rep18 = analyzer_18.analyze_emby18_snapshot(snap18, year=2026, min_user_minutes=5.0)
+    assert "dong" in rep18["users"] and rep18["global"]["deep_hours"] >= 0.3
