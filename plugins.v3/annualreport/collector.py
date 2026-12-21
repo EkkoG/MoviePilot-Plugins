@@ -939,10 +939,11 @@ def _load_mp_auxiliary_tables(year: int) -> Dict[str, Any]:
                     ChannelAuthorization.user_id,
                     ChannelAuthorization.linked_user_id,
                     ChannelAuthorization.aliases,
+                    ChannelAuthorization.notification_id,
                 ).where(ChannelAuthorization.status == "approved")
             ).all()
             res: List[Dict[str, Any]] = []
-            for ch, sid, dname, role, uid, luid, als in rows:
+            for ch, sid, dname, role, uid, luid, als, nid in rows:
                 sid_s = str(sid or "").strip()
                 if not sid_s:
                     continue
@@ -954,6 +955,7 @@ def _load_mp_auxiliary_tables(year: int) -> Dict[str, Any]:
                     "user_id": uid,
                     "linked_user_id": luid,
                     "aliases": [str(a).strip() for a in (als or []) if str(a or "").strip()] if isinstance(als, list) else [],
+                    "notification_id": str(nid or "").strip(),
                 })
             return res
 
@@ -1013,7 +1015,7 @@ def _load_mp_auxiliary_tables(year: int) -> Dict[str, Any]:
 
         def _q_msgs(db: Any) -> Tuple[List[Dict[str, Any]], int]:
             in_rows = db.execute(
-                select(Message.userid, Message.channel, Message.reg_time)
+                select(Message.userid, Message.channel, Message.reg_time, Message.source)
                 .where(
                     Message.action == 0,
                     Message.reg_time >= y_start_ts,
@@ -1034,6 +1036,7 @@ def _load_mp_auxiliary_tables(year: int) -> Dict[str, Any]:
                         "userid": str(r[0] or "").strip(),
                         "channel": str(r[1] or "").strip(),
                         "reg_time": str(r[2] or "").strip(),
+                        "source": str(r[3] or "").strip(),
                     }
                     for r in in_rows
                     if str(r[0] or "").strip()
@@ -1480,16 +1483,17 @@ def _build_identity_graph(
             if v:
                 mp_by_channel_id.setdefault(str(v).strip().casefold(), mu)
 
-    # Index approved ChannelAuthorization sender_id -> (channel_low, original_sender_id, aliases)
-    auth_sender_index: Dict[str, Tuple[str, str, List[str]]] = {}
+    # Index approved ChannelAuthorization sender_id -> (channel_low, original_sender_id, aliases, notification_id)
+    auth_sender_index: Dict[str, Tuple[str, str, List[str], str]] = {}
     for ca in channel_auths or []:
         sid = str(ca.get("sender_id") or "").strip()
         ch_low = str(ca.get("channel") or "").strip().lower()
         als = [str(a).strip() for a in (ca.get("aliases") or []) if str(a or "").strip()]
+        nid = str(ca.get("notification_id") or "").strip()
         if sid:
-            auth_sender_index.setdefault(sid.casefold(), (ch_low, sid, als))
+            auth_sender_index.setdefault(sid.casefold(), (ch_low, sid, als, nid))
             for a in als:
-                auth_sender_index.setdefault(a.casefold(), (ch_low, sid, als))
+                auth_sender_index.setdefault(a.casefold(), (ch_low, sid, als, nid))
 
     emby_aliases: Dict[str, set[str]] = {}
     alias_to_emby: Dict[str, str] = {}
@@ -1514,7 +1518,9 @@ def _build_identity_graph(
         info = inbound_idx.get(al_cf)
         if not info:
             return
-        ch_low, sid = info
+        ch_low = str(info[0] or "")
+        sid = str(info[1] or "")
+        src_name = str(info[2] or "").strip() if len(info) >= 3 else ""
         is_tg = "telegram" in ch_low
         is_wx = _is_wechat_channel(ch_low)
         if not (is_tg or is_wx):
@@ -1524,16 +1530,22 @@ def _build_identity_graph(
         contact = emby_to_mp_contact.setdefault(
             emby_u, {"mp_user": "", "telegram_userid": "", "wechat_userid": "", "aliases": []}
         )
-        if is_tg and not contact["telegram_userid"]:
-            contact["telegram_userid"] = sid
-        elif is_wx and not contact["wechat_userid"]:
-            contact["wechat_userid"] = sid
+        if is_tg:
+            if not contact["telegram_userid"]:
+                contact["telegram_userid"] = sid
+            if src_name and not contact.get("telegram_source"):
+                contact["telegram_source"] = src_name
+        elif is_wx:
+            if not contact["wechat_userid"]:
+                contact["wechat_userid"] = sid
+            if src_name and not contact.get("wechat_source"):
+                contact["wechat_source"] = src_name
 
     def _attach_channel_sender(emby_u: str, al_cf: str) -> None:
         info = auth_sender_index.get(al_cf)
         if not info:
             return
-        ch_low, sid, als = info
+        ch_low, sid, als, nid = info
         if not _claim_alias(emby_u, sid):
             return
         for a in als:
@@ -1541,10 +1553,16 @@ def _build_identity_graph(
         contact = emby_to_mp_contact.setdefault(
             emby_u, {"mp_user": "", "telegram_userid": "", "wechat_userid": "", "aliases": []}
         )
-        if "telegram" in ch_low and not contact["telegram_userid"]:
-            contact["telegram_userid"] = sid
-        elif _is_wechat_channel(ch_low) and not contact["wechat_userid"]:
-            contact["wechat_userid"] = sid
+        if "telegram" in ch_low:
+            if not contact["telegram_userid"]:
+                contact["telegram_userid"] = sid
+            if nid and not contact.get("telegram_notification_id"):
+                contact["telegram_notification_id"] = nid
+        elif _is_wechat_channel(ch_low):
+            if not contact["wechat_userid"]:
+                contact["wechat_userid"] = sid
+            if nid and not contact.get("wechat_notification_id"):
+                contact["wechat_notification_id"] = nid
 
     def _attach_mp_user(emby_u: str, mu: Dict[str, Any]) -> bool:
         mname = str(mu.get("name") or "").strip()
@@ -1568,6 +1586,10 @@ def _build_identity_graph(
             contact["telegram_userid"] = ids["telegram_userid"]
         if ids.get("wechat_userid") and not contact["wechat_userid"]:
             contact["wechat_userid"] = ids["wechat_userid"]
+        ch_srcs = mu.get("channel_sources") or {}
+        for sk in ("telegram_notification_id", "wechat_notification_id", "telegram_source", "wechat_source"):
+            if ch_srcs.get(sk) and not contact.get(sk):
+                contact[sk] = ch_srcs[sk]
         return True
 
     # Pass 1: explicit admin configuration (highest priority, exclusive claim)
@@ -1701,27 +1723,41 @@ def collect_mp_ops_stats(
     for ca in aux.get("channel_auths") or []:
         sid = str(ca.get("sender_id") or "").strip()
         ch_low = str(ca.get("channel") or "").strip().lower()
+        nid = str(ca.get("notification_id") or "").strip()
         if not sid:
             continue
         target_u = mp_by_id.get(ca.get("linked_user_id")) or mp_by_id.get(ca.get("user_id"))
         if target_u is not None:
             ids = dict(target_u.get("identities") or {})
-            if "telegram" in ch_low and not ids.get("telegram_userid"):
-                ids["telegram_userid"] = sid
-            elif _is_wechat_channel(ch_low) and not ids.get("wechat_userid"):
-                ids["wechat_userid"] = sid
+            ch_srcs = dict(target_u.get("channel_sources") or {})
+            if "telegram" in ch_low:
+                if not ids.get("telegram_userid"):
+                    ids["telegram_userid"] = sid
+                if nid and not ch_srcs.get("telegram_notification_id"):
+                    ch_srcs["telegram_notification_id"] = nid
+            elif _is_wechat_channel(ch_low):
+                if not ids.get("wechat_userid"):
+                    ids["wechat_userid"] = sid
+                if nid and not ch_srcs.get("wechat_notification_id"):
+                    ch_srcs["wechat_notification_id"] = nid
             target_u["identities"] = ids
+            if ch_srcs:
+                target_u["channel_sources"] = ch_srcs
     inbound_messages = list(aux.get("inbound_messages") or [])
     outbound_msg_count = int(aux.get("outbound_message_count") or 0)
     agent_chats = list(aux.get("agent_chats") or [])
     pt_growth = _compute_pt_growth(list(aux.get("site_userdata_rows") or []))
 
-    inbound_channel_index: Dict[str, Tuple[str, str]] = {}
+    inbound_channel_index: Dict[str, Tuple[str, str, str]] = {}
     for m in inbound_messages:
         uid_s = str(m.get("userid") or "").strip()
         ch_low = str(m.get("channel") or "").strip().lower()
+        src_s = str(m.get("source") or "").strip()
         if uid_s and ("telegram" in ch_low or _is_wechat_channel(ch_low)):
-            inbound_channel_index.setdefault(uid_s.casefold(), (ch_low, uid_s))
+            key = uid_s.casefold()
+            prev = inbound_channel_index.get(key)
+            if prev is None or (not prev[2] and src_s):
+                inbound_channel_index[key] = (ch_low, uid_s, src_s)
 
     emby_user_list = list(emby_users or (list((per_user_watched or {}).keys())))
     emby_aliases, alias_to_emby, mp_user_to_emby, emby_to_mp_contact = _build_identity_graph(

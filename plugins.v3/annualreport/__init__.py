@@ -224,7 +224,7 @@ class AnnualReport(_PluginBase):
         "复用宿主 AI 编排生成管理员全局年度报告与成员独立 HTML 年鉴，支持成员自助查阅与定向推送。"
     )
     plugin_icon = "statistic.png"
-    plugin_version = "1.3.0"
+    plugin_version = "1.3.1"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG"
     plugin_config_prefix = "annualreport_"
@@ -916,6 +916,53 @@ class AnnualReport(_PluginBase):
             },
         )
 
+    @staticmethod
+    def _resolve_notification_source(
+        ch_kind: str,
+        contact: Optional[Dict[str, Any]] = None,
+    ) -> Optional[str]:
+        """解析指定通知平台（telegram / wechat）对应的已启用渠道实例名（Message.source）。"""
+        target_type = (ch_kind or "").strip().lower()
+        if target_type not in ("telegram", "wechat"):
+            return None
+
+        configs: List[Any] = []
+        try:
+            from app.sdk.services import ServiceConfigHelper
+
+            configs = list(ServiceConfigHelper.get_notification_configs() or [])
+        except Exception:
+            try:
+                from app.helper.service import ServiceConfigHelper as _FallbackSCH
+
+                configs = list(_FallbackSCH.get_notification_configs() or [])
+            except Exception:
+                return None
+
+        enabled_confs = [
+            conf
+            for conf in configs
+            if bool(getattr(conf, "enabled", False))
+            and str(getattr(conf, "type", "") or "").strip().lower() == target_type
+            and str(getattr(conf, "name", "") or "").strip()
+        ]
+        if not enabled_confs:
+            return None
+
+        c = contact if isinstance(contact, dict) else {}
+        pref_id = str(c.get(f"{target_type}_notification_id") or "").strip()
+        pref_src = str(c.get(f"{target_type}_source") or "").strip()
+
+        if pref_id:
+            for conf in enabled_confs:
+                if str(getattr(conf, "id", "") or "").strip() == pref_id:
+                    return str(conf.name).strip()
+        if pref_src:
+            for conf in enabled_confs:
+                if str(conf.name).strip() == pref_src:
+                    return str(conf.name).strip()
+        return str(enabled_confs[0].name).strip()
+
     def _push_single_user_report(
         self,
         manifest: Dict[str, Any],
@@ -982,6 +1029,10 @@ class AnnualReport(_PluginBase):
         if ch_enum is None:
             return False, f"目标通知渠道（{ch_label}）当前不可用"
 
+        target_source = self._resolve_notification_source(ch_kind, c)
+        if not target_source:
+            return False, f"未检测到已启用的 {ch_label} 通知渠道实例，请先在 MoviePilot 通知设置中启用"
+
         safe_uname = re.sub(r'[\\/:*?"<>|\r\n]+', "_", uname).strip("._") or "member"
         attach_name = f"{safe_uname}_{year}年度观影报告.html"
         sname = manifest.get("server_name") or "Emby"
@@ -995,6 +1046,7 @@ class AnnualReport(_PluginBase):
         try:
             self.post_message(
                 channel=ch_enum,
+                source=target_source,
                 mtype=MessageType.Plugin,
                 userid=target_uid,
                 username=str(c.get("mp_user") or uname),

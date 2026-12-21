@@ -779,7 +779,14 @@ def test_mp_user_closure_identity_graph_pt_growth_and_self_service(tmp_path: Pat
         _stub("app.sdk.config", {"settings": SimpleNamespace(TZ="Asia/Shanghai", PROJECT_NAME="MoviePilot")})
         _stub("app.sdk.logging", {"logger": SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None, error=lambda *a, **k: None)})
         _stub("app.sdk.plugin", {"_PluginBase": _DummyPluginBase})
-        _stub("app.sdk.services", {"MediaServerHelper": lambda: SimpleNamespace(get_services=lambda: {})})
+        _notif_confs = [
+            SimpleNamespace(id="tg-uuid-1", name="tg", type="telegram", enabled=True),
+            SimpleNamespace(id="wx-uuid-1", name="微信", type="wechat", enabled=True),
+        ]
+        _stub("app.sdk.services", {
+            "MediaServerHelper": lambda: SimpleNamespace(get_services=lambda: {}),
+            "ServiceConfigHelper": SimpleNamespace(get_notification_configs=lambda: list(_notif_confs)),
+        })
 
         plugin_mod = _load_mod("annualreport_testpkg.__init__", _PLUGIN_DIR / "__init__.py")
         plug = plugin_mod.AnnualReport()
@@ -810,12 +817,12 @@ def test_mp_user_closure_identity_graph_pt_growth_and_self_service(tmp_path: Pat
             plug.api_my_report(payload=SimpleNamespace(username="bob", super_user=False))
         assert ei_hijack.value.status_code == 404
 
-        # Admin batch push sends offline HTML file attachments ONLY to bound users (private_delivery=True, str file_path)
+        # Admin batch push sends offline HTML file attachments ONLY to bound users (private_delivery=True, source, str file_path)
         push_res = plug.api_push_users()
         assert push_res["code"] == 0 and len(plug.messages) == 2
         by_uid = {m["userid"]: m for m in plug.messages}
-        assert by_uid["wx_alice"]["channel"] == "Wechat"
-        assert by_uid["89110715"]["channel"] == "Telegram"
+        assert by_uid["wx_alice"]["channel"] == "Wechat" and by_uid["wx_alice"]["source"] == "微信"
+        assert by_uid["89110715"]["channel"] == "Telegram" and by_uid["89110715"]["source"] == "tg"
         assert by_uid["wx_alice"]["private_delivery"] is True and by_uid["89110715"]["private_delivery"] is True
         assert isinstance(by_uid["wx_alice"]["file_path"], str) and Path(by_uid["wx_alice"]["file_path"]).is_file()
         assert by_uid["wx_alice"]["file_name"] == "alice_2026年度观影报告.html"
@@ -826,10 +833,20 @@ def test_mp_user_closure_identity_graph_pt_growth_and_self_service(tmp_path: Pat
         plug.messages.clear()
         single_res = plug.api_push_single_user("alice", channel="wechat")
         assert single_res["code"] == 0 and len(plug.messages) == 1
-        assert plug.messages[0]["userid"] == "wx_alice" and plug.messages[0]["file_name"] == "alice_2026年度观影报告.html"
+        assert plug.messages[0]["userid"] == "wx_alice" and plug.messages[0]["source"] == "微信"
+        assert plug.messages[0]["file_name"] == "alice_2026年度观影报告.html"
         assert plug.api_push_single_user("alice", channel="telegram")["code"] == 1
         assert plug.api_push_single_user("alice", channel="invalid_ch")["code"] == 1
         assert plug.api_push_single_user("nobody")["code"] == 1
+
+        # Multi-instance preference & fail-closed when no enabled notification instance exists
+        _notif_confs.append(SimpleNamespace(id="wx-uuid-2", name="企微备用", type="wechat", enabled=True))
+        assert plug._resolve_notification_source("wechat", {"wechat_notification_id": "wx-uuid-2"}) == "企微备用"
+        assert plug._resolve_notification_source("wechat", {"wechat_source": "企微备用"}) == "企微备用"
+        saved_confs = list(_notif_confs)
+        _notif_confs.clear()
+        assert plug.api_push_single_user("alice", channel="wechat")["code"] == 1
+        _notif_confs.extend(saved_confs)
 
         # Explicitly mapped inbound WeChat sender populates push contact; unmapped & ClawBot excluded!
         _, _, _, c_inb = collector._build_identity_graph(
