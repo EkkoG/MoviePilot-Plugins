@@ -323,7 +323,7 @@ class ReportToolbox:
                 schemas.append({
                     "type": "function",
                     "name": "get_concurrent_moments",
-                    "description": "仅主库管理员可用：找出全年同时在线人数最高的「多厅并行夜」甘特排片表，以及全服最长跨用户无缝接力亮灯纪录，可配套渲染 concurrent_gantt 积木。",
+                    "description": "仅主库管理员可用：找出全年同时在线人数最高的「多厅并行夜」排片表，以及全服最长跨用户无缝接力亮灯纪录，可配套渲染 concurrent_gantt 模块。",
                     "parameters": {"type": "object", "properties": {}, "required": []},
                 })
             if self._global_data and self._global_data.get("mp_ops"):

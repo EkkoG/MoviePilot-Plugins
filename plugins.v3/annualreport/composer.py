@@ -705,13 +705,13 @@ def _build_stage2_prompt(kind: str, scope: str, tier: str, year: int) -> str:
         ),
         "standard": "【精装标准版】：编排 4–5 章，重点启用 `mp_user_closure`（若有 mp_profile）、`cinema_ticket`、`device_receipts`、`freshness_archaeology`、`constellation_map`、`next_prescription`、`self_quiz`、`share_card` 及 1–2 个主力趋势图。",
         "postcard": "【轻量明信片版】：精简为 3 章高浓度卡片！不要塞空白 heatmap/monthly_chart，改用 `cinema_ticket`、`mp_user_closure`（若有 mp_profile）、`keyword_trio`、`curated_gallery`、`device_receipts` 或 `freshness_archaeology`、`self_quiz`、`share_card`。",
-        "ticket": "【致谢票根版】：极简 2 章电影节特邀票根手记！用 `cinema_ticket`、`diary_timeline`、`curated_gallery`、`contrast_facts`、`share_card`。",
+        "ticket": "【轻量致谢版】：极简 2 章轻量手记！用 `cinema_ticket`、`diary_timeline`、`curated_gallery`、`contrast_facts`、`share_card`。",
     }[tier]
 
     return f"""你是{tone}。文风鲜活克制、像精品纸媒专栏，零 AI 套话，零 emoji，零 Markdown。
 {tier_rules}
 {"严格隐私边界：这是单人独立报告，绝不可提及任何其他用户名或全服排名！" if scope == "user" else "管理员全局视角：把 MoviePilot 自动整理入库表现与 Emby 多人观影数据自然结合。"}
-用词要求：保持平实自然、像精品纸媒专栏，禁用「带货」「蹭车」「白嫖」「冷宫」「巨无霸」「强迫症」「续命」「自首」「嘴硬」「吃灰」「账单」「分账单」等生硬网梗或容易引起误会的词。
+用词要求：保持平实自然、像精品纸媒专栏，禁用「订单」「下单」「采买」「结账」「营业」「账单」「分账单」「带货」「蹭车」「白嫖」「冷宫」「巨无霸」「强迫症」「搬运」「消化」「主理人」「下钻」「续命」「自首」「嘴硬」「吃灰」等电商/物流/黑话/生硬网梗。
 
 请直接输出严格合法的 JSON 报告蓝图（不附带 Markdown 代码块）：
 - 绝不编造输入事实包以外的任何数字、日期、片名、番号、女优名或设备名。
@@ -720,7 +720,7 @@ def _build_stage2_prompt(kind: str, scope: str, tier: str, year: int) -> str:
 - `ranking_bars` 的 `dimension` 仅限：{', '.join(dims)}
 - `diary_timeline` 的 `date` 必须是事实包或深挖记录中真实存在的 `YYYY-MM-DD`。
 - `curated_gallery` 的 `ref` 必须严格使用真实作品名（主库）或原始番号 code（18+），每项配 16–34 字专属短评。
-- 不要重复放同一个图表；单章不超过 4 个积木。{mood_hint}
+- 不要重复放同一个图表；单章不超过 4 个模块。{mood_hint}
 
 输出 JSON 结构：
 {{
@@ -1010,7 +1010,7 @@ def hydrate_storyboard(
                     has_mp_ops = True
                     blocks.append({
                         "widget": wtype,
-                        "title": _clean_text(raw_blk.get("title"), 40, append_period=False) or "MoviePilot 自动化搬运与入库消化率",
+                        "title": _clean_text(raw_blk.get("title"), 40, append_period=False) or "MoviePilot 年度整理与入库观看率",
                         "caption": _clean_text(raw_blk.get("caption"), 160),
                         "data": mp_ops,
                     })
@@ -1079,12 +1079,12 @@ def hydrate_storyboard(
         if mp_ops.get("has_data"):
             hydrated_sections.insert(min(1, len(hydrated_sections)), {
                 "index": 0,
-                "kicker": "自动化战绩",
-                "title": "MoviePilot 年度搬运与入库消化率",
+                "kicker": "自动化统计",
+                "title": "MoviePilot 年度整理与入库观看率",
                 "lead": "",
                 "blocks": [{
                     "widget": "mp_ops_pipeline",
-                    "title": "MoviePilot 自动化搬运与入库消化率",
+                    "title": "MoviePilot 年度整理与入库观看率",
                     "caption": "汇总本年度自动整理入库、下载、完结订阅与 Emby 实际观看转化表现",
                     "data": mp_ops,
                 }],
@@ -1110,9 +1110,9 @@ def hydrate_storyboard(
         hydrated_sections.append({
             "index": 0,
             "kicker": "成员档案",
-            "title": "活跃成员全景榜与个人下钻",
+            "title": "活跃成员全景榜与个人报告",
             "lead": "",
-            "blocks": [{"widget": "leaderboard", "caption": "点击任意成员可原地切换至其专属档案"}],
+            "blocks": [{"widget": "leaderboard", "caption": "点击任意成员可原地切换至其个人报告"}],
         })
 
     if scope == "user" and kind == "main" and not has_mp_user:

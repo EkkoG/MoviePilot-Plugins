@@ -220,11 +220,11 @@ def _filter_snapshot_excluded_users(snapshot: Dict[str, Any], excluded_set: set[
 class AnnualReport(_PluginBase):
     plugin_name = "年度观影报告"
     plugin_desc = (
-        "打通 MoviePilot 用户点片/订阅/PT 站点成长数据与 Emby 多人观影记录，"
-        "复用宿主 AI 执行运行时工具调用与两阶段编排，生成管理员全局特刊与成员独立 HTML 年鉴，支持成员自助查阅与定向推送。"
+        "关联 MoviePilot 用户点片、订阅与 PT 站点运维数据和 Emby 多人观影记录，"
+        "复用宿主 AI 编排生成管理员全局年度报告与成员独立 HTML 年鉴，支持成员自助查阅与定向推送。"
     )
     plugin_icon = "statistic.png"
-    plugin_version = "1.2.0"
+    plugin_version = "1.2.1"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG"
     plugin_config_prefix = "annualreport_"
@@ -597,7 +597,7 @@ class AnnualReport(_PluginBase):
             s_cur = [s for s in all_sessions if s["year"] == year]
             s_prev = [s for s in all_sessions if s["year"] == year - 1]
 
-            # 融合 MoviePilot 本年自动整理 / 下载 / 订阅 / PT 站点成长 & Emby-MP 用户身份闭环
+            # 融合 MoviePilot 本年自动整理 / 下载 / 订阅 / PT 站点成长 & Emby-MP 用户身份关联
             mp_ops_raw: Optional[Dict[str, Any]] = None
             mp_ops_global: Optional[Dict[str, Any]] = None
             per_user_mp: Dict[str, Dict[str, Any]] = {}
@@ -631,7 +631,7 @@ class AnnualReport(_PluginBase):
                             if (
                                 isinstance(cached_mp, dict)
                                 and cached_mp.get("has_data")
-                                and cached_mp.get("schema_version") == 3
+                                and cached_mp.get("schema_version") == 4
                                 and cached_mp.get("user_identity_map_hash") == map_hash
                             ):
                                 mp_ops_raw = cached_mp
@@ -670,7 +670,7 @@ class AnnualReport(_PluginBase):
                             stop_event=self._stop_event,
                         )
                         if mp_ops_raw and mp_ops_raw.get("has_data"):
-                            mp_ops_raw["schema_version"] = 3
+                            mp_ops_raw["schema_version"] = 4
                             mp_ops_raw["user_identity_map_hash"] = map_hash
                             try:
                                 from .collector import _atomic_write_json
@@ -795,7 +795,7 @@ class AnnualReport(_PluginBase):
             self.save_data("mp_user_contacts", emby_to_mp_contact)
             self._set_progress(
                 "已完成",
-                f"已生成 {year} 年全局特刊与 {len(written['users'])} 份个人独立报告（AI 工具调用 {llm_stats['tool_calls']} 次）",
+                f"已生成 {year} 年全局报告与 {len(enriched_users)} 份个人独立报告（AI 工具调用 {llm_stats['tool_calls']} 次）",
                 running=False,
                 level="success",
             )
@@ -805,7 +805,7 @@ class AnnualReport(_PluginBase):
                     mp_line = ""
                     if manifest["mp_ops_summary"]:
                         mo = manifest["mp_ops_summary"]
-                        mp_line = f"\nMP 整理：{mo['transfer_total']} 次（{mo['volume_label']} · 入库消化率 {mo['conversion_pct']}%）"
+                        mp_line = f"\nMP 整理：{mo['transfer_total']} 次（{mo['volume_label']} · 入库观看率 {mo['conversion_pct']}%）"
                     self.post_message(
                         mtype=MessageType.Plugin,
                         title=f"【年度观影报告】{manifest['server_name']} {year} 年鉴已就绪",
@@ -1085,7 +1085,7 @@ class AnnualReport(_PluginBase):
                                     "content": [
                                         {
                                             "component": "VSwitch",
-                                            "props": {"model": "include_mp_ops", "label": "融合 MP 整理与下载战绩"},
+                                            "props": {"model": "include_mp_ops", "label": "融合 MP 整理与运维统计"},
                                         }
                                     ],
                                 },
@@ -1417,7 +1417,7 @@ class AnnualReport(_PluginBase):
         if is_running:
             fourth_label, fourth_val = "后台生成中", str(progress.get("stage") or "运行中")
         elif mp_sum:
-            fourth_label, fourth_val = "MP 入库消化率", f"{mp_sum.get('conversion_pct', 0)}%"
+            fourth_label, fourth_val = "MP 入库观看率", f"{mp_sum.get('conversion_pct', 0)}%"
         else:
             llm_s = manifest.get("llm_stats") or {}
             fourth_label = "AI 编排状态"
@@ -1525,7 +1525,7 @@ class AnnualReport(_PluginBase):
                         "href": f"/api/v1/plugin/{plugin_id}/view/{slug}/{year}/{quote(admin_rel, safe='/')}",
                         "target": "_blank",
                     },
-                    "text": "打开全局特刊",
+                    "text": "打开全局报告",
                 },
             ])
         action_btns.append(
@@ -1546,7 +1546,7 @@ class AnnualReport(_PluginBase):
         head_left = (
             f"管理员全局与成员档案 · 生成于 {str(manifest.get('generated_at', ''))[5:16]}"
             if manifest.get("generated_at")
-            else "点击右侧「立即生成报告」，读取 Emby 观影与 MoviePilot 战绩生成离线 HTML 年鉴"
+            else "点击右侧「立即生成报告」，读取 Emby 观影与 MoviePilot 运维统计生成离线 HTML 年鉴"
         )
         pages.append(
             {

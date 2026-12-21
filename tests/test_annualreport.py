@@ -740,9 +740,10 @@ def test_mp_user_closure_identity_graph_pt_growth_and_self_service(tmp_path: Pat
         assert "MoviePilot 点片与观影档案" in alice_html and "沙丘" in alice_html and "50.0" in alice_html
         assert "bob" not in alice_html.lower()
         admin_html = (out_dir / "admin_2026.html").read_text(encoding="utf-8")
-        assert "PT 站点年度成长战报" in admin_html and "+2.0 TB" in admin_html and "全服点片贡献榜" in admin_html
+        assert "PT 站点年度上传与保种统计" in admin_html and "+2.0 TB" in admin_html and "全服点片贡献榜" in admin_html
         assert "MoviePilot 系统运维概况" in admin_html and "PT 站点连通健康度" in admin_html and "月度整理入库节奏" in admin_html
-        assert "账单" not in alice_html and "账单" not in admin_html
+        for bad_w in ("账单", "订单", "下单", "采买", "主理人", "下钻", "冷宫", "带货"):
+            assert bad_w not in alice_html and bad_w not in admin_html
 
         # 4. /my_report strict isolation test via plugin instance
         class _DummyPluginBase:

@@ -653,7 +653,7 @@ def _normalize_source_label(raw_user: Any) -> str:
     if not u:
         return "自动规则"
     if u.lower() == "admin":
-        return "手动下单"
+        return "手动添加"
     return u
 
 
@@ -681,8 +681,8 @@ def _public_supply_bucket(raw_source: str, is_self: bool = False) -> str:
     if not s:
         return "自动规则"
     sl = s.lower()
-    if sl == "admin" or s == "手动下单":
-        return "管理员手动下单"
+    if sl == "admin" or s in ("手动下单", "手动添加"):
+        return "管理员手动添加"
     if "豆瓣" in s and "想看" in s:
         return "豆瓣想看同步"
     if "豆瓣" in s:
@@ -749,6 +749,7 @@ _SYSTEM_MP_SOURCES = {
     "rss订阅",
     "自动规则",
     "手动下单",
+    "手动添加",
 }
 
 
@@ -2050,7 +2051,7 @@ def collect_mp_ops_stats(
         if not tset:
             continue
         # Skip raw aliases already merged into a mapped Emby user
-        if src_lbl.lower() in alias_to_emby or (src_lbl == "手动下单" and "admin" in alias_to_emby):
+        if src_lbl.lower() in alias_to_emby or (src_lbl in ("手动下单", "手动添加") and "admin" in alias_to_emby):
             continue
         grouped_req_titles[src_lbl].update(tset)
         grouped_meta.setdefault(src_lbl, {"emby_user": None, "linked": False})
