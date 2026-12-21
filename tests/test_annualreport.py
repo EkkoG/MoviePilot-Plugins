@@ -529,3 +529,287 @@ def test_plugin_lifecycle_security_and_zip(tmp_path: Path):
                 sys.modules.pop(k, None)
             else:
                 sys.modules[k] = prev
+
+
+def test_mp_user_closure_identity_graph_pt_growth_and_self_service(tmp_path: Path):
+    """Verify v1.1 Emby<->MP user identity graph, per-user MP closure, PT growth, and /my_report isolation."""
+    # 1. Identity graph: manual mapping + auto-match + MP channel ID inheritance
+    mp_users = [
+        {"id": 1, "name": "admin", "is_superuser": True, "identities": {"telegram_userid": "89110715"}},
+        {"id": 2, "name": "alice", "is_superuser": False, "identities": {"wechat_userid": "wx_alice"}},
+    ]
+    aliases, a2e, mp2e, contacts = collector._build_identity_graph(
+        ["alice", "bob"],
+        mp_users,
+        "bob = admin, 豆瓣[BobWish]想看",
+    )
+    assert mp2e["alice"] == "alice"
+    assert mp2e["admin"] == "bob"
+    assert a2e["wx_alice"] == "alice"
+    assert a2e["89110715"] == "bob"
+    assert a2e["豆瓣[bobwish]想看"] == "bob"
+    assert contacts["alice"]["wechat_userid"] == "wx_alice"
+    assert contacts["bob"]["telegram_userid"] == "89110715"
+
+    # 2. PT growth calculation (filters err_msg & all-zero glitch rows!)
+    pt = collector._compute_pt_growth([
+        {"domain": "audiences.me", "name": "观众", "upload": 0.0, "download": 0.0, "ratio": 0.0, "seeding": 0, "seeding_size": 0.0, "updated_day": "2026-01-01", "err_msg": "timeout"},
+        {"domain": "audiences.me", "name": "观众", "upload": 1 * 1024**4, "download": 0.5 * 1024**4, "ratio": 2.0, "seeding": 100, "seeding_size": 2 * 1024**4, "updated_day": "2026-01-02"},
+        {"domain": "audiences.me", "name": "观众", "upload": 3.5 * 1024**4, "download": 1.5 * 1024**4, "ratio": 2.33, "seeding": 150, "seeding_size": 4.2 * 1024**4, "updated_day": "2026-12-20"},
+        {"domain": "audiences.me", "name": "观众", "upload": 0.0, "download": 0.0, "ratio": 0.0, "seeding": 0, "seeding_size": 0.0, "updated_day": "2026-12-21"},
+    ])
+    assert pt is not None and pt["has_data"] is True
+    assert pt["upload_delta_tb"] == 2.5
+    assert pt["seeding_count"] == 150 and pt["seeding_tb"] == 4.2
+
+    # 2b. Pass 2 MUST NOT hijack manually-bound Emby user, and duplicate alias claim is exclusive
+    mp_users_extra = mp_users + [{"id": 3, "name": "bob", "is_superuser": False, "identities": {"telegram_userid": "99999"}}]
+    _, _, mp2e_2, contacts_2 = collector._build_identity_graph(
+        ["alice", "bob"],
+        mp_users_extra,
+        {"bob": ["admin"], "alice": ["admin"]},
+        channel_auths=[{"channel": "微信", "sender_id": "wx_standalone", "display_name": "wx_standalone", "aliases": []}],
+    )
+    # `bob` explicitly mapped to `admin` -> `mp_user` `bob` MUST NOT hijack Emby `bob`
+    assert mp2e_2.get("bob") is None
+    # `alice` claimed `admin` first -> `bob` does NOT get duplicate `admin` telegram contact
+    assert mp2e_2["admin"] == "alice"
+    assert contacts_2["alice"]["telegram_userid"] == "89110715"
+    assert not contacts_2.get("bob", {}).get("telegram_userid")
+
+    # Standalone ChannelAuthorization (not linked to local MP User) still populates push contact when manually mapped
+    _, _, _, contacts_3 = collector._build_identity_graph(
+        ["bob"],
+        [],
+        {"bob": ["wx_standalone"]},
+        channel_auths=[{"channel": "微信", "sender_id": "wx_standalone", "display_name": "wx_standalone", "aliases": []}],
+    )
+    assert contacts_3["bob"]["wechat_userid"] == "wx_standalone"
+
+    # EmbyReportClient.get_users() exists and filters disabled users
+    cli_u = collector.EmbyReportClient("192.168.1.10:8096", "tok")
+    cli_u._get_json = lambda path, params=None: [
+        {"Id": "1", "Name": "alice", "Policy": {"IsAdministrator": True, "IsDisabled": False}},
+        {"Id": "2", "Name": "disabled_u", "Policy": {"IsDisabled": True}},
+    ]
+    assert [u["name"] for u in cli_u.get_users()] == ["alice"]
+    cli_u.close()
+
+    # 3. End-to-end collect_mp_ops_stats with stubbed app.sdk.queries + aux_data_override
+    saved_modules = {}
+    def _stub(name: str, attrs: dict):
+        saved_modules[name] = sys.modules.get(name)
+        mod = types.ModuleType(name)
+        for k, v in attrs.items():
+            setattr(mod, k, v)
+        sys.modules[name] = mod
+
+    def _mk_page(items):
+        return SimpleNamespace(items=items, has_next=False)
+
+    transfers = [
+        SimpleNamespace(status=True, src_fileitem={"size": 20 * 1024**3}, dest_fileitem=None, title="星际穿越", category="外语电影", type="电影", date="2026-01-08 10:00:00"),
+        SimpleNamespace(status=True, src_fileitem={"size": 10 * 1024**3}, dest_fileitem=None, title="盗梦空间", category="外语电影", type="电影", date="2026-06-10 10:00:00"),
+        SimpleNamespace(status=True, src_fileitem={"size": 15 * 1024**3}, dest_fileitem=None, title="沙丘", category="外语电影", type="电影", date="2026-03-01 10:00:00"),
+    ]
+    downloads = [
+        SimpleNamespace(torrent_site="观众", title="星际穿越", username="alice", userid="wx_alice", date="2026-01-08 09:00:00", torrent_name="Interstellar.2160p.HDR"),
+        SimpleNamespace(torrent_site="观众", title="沙丘", username="alice", userid="wx_alice", date="2026-03-01 09:00:00", torrent_name="Dune.2160p.DV"),
+        SimpleNamespace(torrent_site="憨憨", title="盗梦空间", username="猫眼订阅", userid="", date="2026-06-10 09:00:00", torrent_name="Inception.1080p"),
+    ]
+    sub_hist = [
+        SimpleNamespace(name="沙丘", username="alice", date="2026-03-01 08:00:00"),
+    ]
+    active_subs = [
+        SimpleNamespace(name="凡人修仙传", username="alice"),
+    ]
+    _stub("app", {})
+    _stub("app.sdk", {})
+    _stub("app.sdk.queries", {
+        "DownloadHistoryFilter": lambda: None,
+        "MAX_QUERY_PAGE_SIZE": 100,
+        "QueryPageRequest": lambda page=1, count=100: (page, count),
+        "SubscriptionFilter": lambda: None,
+        "SubscriptionHistoryFilter": lambda: None,
+        "TransferHistoryFilter": lambda: None,
+        "list_download_history": lambda f, r: _mk_page(downloads),
+        "list_subscription_history": lambda f, r: _mk_page(sub_hist),
+        "list_subscriptions": lambda f, r: _mk_page(active_subs),
+        "list_transfer_history": lambda f, r: _mk_page(transfers),
+    })
+    try:
+        mp_ops = collector.collect_mp_ops_stats(
+            2026,
+            watched_titles={"星际穿越", "盗梦空间"},
+            watched_first_dates={"星际穿越": "2026-01-10", "盗梦空间": "2026-06-15"},
+            emby_users=["alice", "bob"],
+            per_user_watched={
+                "alice": {
+                    "titles": {"星际穿越", "盗梦空间"},
+                    "first_dates": {"星际穿越": "2026-01-10", "盗梦空间": "2026-06-15"},
+                    "hours_by_title": {"星际穿越": 2.7, "盗梦空间": 2.0},
+                },
+                "bob": {
+                    "titles": {"星际穿越"},
+                    "first_dates": {"星际穿越": "2026-05-17"},
+                    "hours_by_title": {"星际穿越": 1.5},
+                },
+            },
+            user_identity_map="bob = admin",
+            aux_data_override={
+                "mp_users": mp_users,
+                "site_userdata_rows": [
+                    {"domain": "audiences.me", "name": "观众", "upload": 1 * 1024**4, "download": 0.0, "ratio": 3.0, "seeding": 50, "seeding_size": 1 * 1024**4, "updated_day": "2026-01-01"},
+                    {"domain": "audiences.me", "name": "观众", "upload": 3 * 1024**4, "download": 0.5 * 1024**4, "ratio": 3.2, "seeding": 80, "seeding_size": 2 * 1024**4, "updated_day": "2026-12-20"},
+                ],
+                "inbound_messages": [{"userid": "wx_alice", "channel": "微信", "reg_time": "2026-01-08 22:15:00"}],
+                "outbound_message_count": 42,
+                "agent_chats": [{"username": "89110715", "channel": "Telegram", "created_at": "2026-02-01 21:00:00"}],
+            },
+        )
+        assert mp_ops is not None and mp_ops["has_data"] is True
+        assert mp_ops["pt_growth"]["upload_delta_tb"] == 2.0
+        assert mp_ops["bot_ops"]["inbound_total"] == 1 and mp_ops["bot_ops"]["agent_chat_total"] == 1
+        # Privacy: raw channel IDs are masked / resolved to Emby username in bot_ops, and system sources excluded from detected_aliases
+        assert mp_ops["bot_ops"]["top_bot_requesters"][0]["actor"] == "alice"
+        assert "猫眼订阅" not in mp_ops["detected_aliases"]
+
+        alice_mp = mp_ops["per_user_mp"]["alice"]
+        assert alice_mp["linked"] is True and alice_mp["mp_user"] == "alice"
+        assert alice_mp["requested_titles_count"] == 2
+        assert alice_mp["fulfillment_pct"] == 50.0
+        assert "沙丘" in alice_mp["abandoned_requests"]
+        assert alice_mp["fastest_watch"] == {"title": "星际穿越", "days": 2}
+        # Community impact (bob watched alice's pick 星际穿越) without leaking bob's username!
+        assert alice_mp["shared_impact"]["other_viewers_count"] == 1
+        assert alice_mp["shared_impact"]["other_viewers_hours"] == 1.5
+        assert "bob" not in json.dumps(alice_mp, ensure_ascii=False).lower()
+
+        bob_mp = mp_ops["per_user_mp"]["bob"]
+        assert bob_mp["bot_stats"]["agent_chat_sessions"] == 1
+        assert bob_mp["hitchhike"]["hitchhike_pct"] == 100.0
+        assert "alice" not in json.dumps(bob_mp, ensure_ascii=False).lower()
+
+        # Verify Tool #16 get_user_mp_profile and HTML rendering
+        snap = _sample_main_snapshot()
+        report = analyzer_main.analyze_snapshot(snap, year=2026, min_user_minutes=5.0)
+        all_s, _ = analyzer_main.extract_sessions(snap, analyzer_main.CatalogIndex(snap))
+        s_cur = [s for s in all_s if s["year"] == 2026]
+        report["global"]["mp_ops"] = {k: v for k, v in mp_ops.items() if k not in {"per_user_mp", "mp_user_to_emby", "emby_to_mp_contact"}}
+        report["users"]["alice"]["mp_profile"] = alice_mp
+
+        tb_a = report_tools.ReportToolbox(
+            kind="main", scope="user", scope_user="alice", year=2026,
+            report=report, sessions_cur=s_cur, sessions_prev=[], snapshot=snap,
+        )
+        assert "get_user_mp_profile" in {t["name"] for t in tb_a.tool_schemas()}
+        assert tb_a.call_tool("get_user_mp_profile", {})["fulfillment_pct"] == 50.0
+
+        out_dir = tmp_path / "render_v11"
+        renderer.write_all_main_reports(report, {}, out_dir)
+        alice_html = (out_dir / "users" / "alice_2026.html").read_text(encoding="utf-8")
+        assert "MoviePilot 点片兑现与带货档案" in alice_html and "沙丘" in alice_html and "50.0" in alice_html
+        assert "bob" not in alice_html.lower()
+        admin_html = (out_dir / "admin_2026.html").read_text(encoding="utf-8")
+        assert "PT 站点年度成长战报" in admin_html and "+2.0 TB" in admin_html and "全服点片供需与带货生态榜" in admin_html
+
+        # 4. /my_report strict isolation test via plugin instance
+        class _DummyPluginBase:
+            def __init__(self):
+                self._store = {}
+                self._data_path = tmp_path / "mp_self"
+                self._data_path.mkdir(parents=True, exist_ok=True)
+                self.messages = []
+            def get_data_path(self):
+                return self._data_path
+            def get_data(self, key):
+                return self._store.get(key)
+            def save_data(self, key, value):
+                self._store[key] = value
+            def post_message(self, **kwargs):
+                self.messages.append(kwargs)
+
+        _stub("app.schemas", {})
+        _stub("app.schemas.types", {"MessageType": SimpleNamespace(Plugin="Plugin"), "NotificationChannel": SimpleNamespace(Telegram="Telegram", Wechat="Wechat")})
+        _stub("app.sdk.config", {"settings": SimpleNamespace(TZ="Asia/Shanghai", PROJECT_NAME="MoviePilot")})
+        _stub("app.sdk.logging", {"logger": SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None, error=lambda *a, **k: None)})
+        _stub("app.sdk.plugin", {"_PluginBase": _DummyPluginBase})
+        _stub("app.sdk.services", {"MediaServerHelper": lambda: SimpleNamespace(get_services=lambda: {})})
+
+        plugin_mod = _load_mod("annualreport_testpkg.__init__", _PLUGIN_DIR / "__init__.py")
+        plug = plugin_mod.AnnualReport()
+        plug.init_plugin({"enabled": True, "year": 2026, "enable_llm": False, "notify": False})
+
+        class FakeClient:
+            def collect_main_snapshot(self, **kwargs):
+                return snap
+            def fetch_posters_base64(self, *a, **k):
+                return {}
+
+        res = plug.generate_reports(refresh_data=True, refresh_llm=False, emby_client=FakeClient(), mp_ops_override=mp_ops)
+        assert res["code"] == 0
+        # Regular MP user `alice` gets ONLY alice_2026.html
+        r_alice = plug.api_my_report(payload=SimpleNamespace(username="alice", super_user=False))
+        assert r_alice.status_code == 200
+        assert "alice" in r_alice.body.decode("utf-8") and "bob" not in r_alice.body.decode("utf-8").lower()
+        # Mapped superuser `admin` -> mapped to `bob` gets bob_2026.html
+        r_admin = plug.api_my_report(payload=SimpleNamespace(username="admin", super_user=True))
+        assert r_admin.status_code == 200 and "bob" in r_admin.body.decode("utf-8")
+        # Unmapped regular MP user `stranger` MUST get 404 (never admin or another user!)
+        from fastapi import HTTPException
+        with pytest.raises(HTTPException) as ei:
+            plug.api_my_report(payload=SimpleNamespace(username="stranger", super_user=False))
+        assert ei.value.status_code == 404
+        # Same-name MP user `bob` MUST NOT hijack Emby `bob` since Emby `bob` is explicitly claimed by `admin`
+        with pytest.raises(HTTPException) as ei_hijack:
+            plug.api_my_report(payload=SimpleNamespace(username="bob", super_user=False))
+        assert ei_hijack.value.status_code == 404
+
+        # Admin manual push sends ONLY to bound users (alice -> Wechat, bob -> Telegram) with my_report link
+        push_res = plug.api_push_users()
+        assert push_res["code"] == 0 and len(plug.messages) == 2
+        by_uid = {m["userid"]: m for m in plug.messages}
+        assert by_uid["wx_alice"]["channel"] == "Wechat"
+        assert by_uid["89110715"]["channel"] == "Telegram"
+        assert by_uid["wx_alice"]["link"].endswith("/my_report")
+
+        # 5. VExpansionPanels + per-Emby-user VCombobox dropdown form & merging test
+        opts = collector.discover_mp_identity_options(
+            2026,
+            aux_override={
+                "mp_users": mp_users,
+                "channel_auths": [{"channel": "微信", "sender_id": "GuoXiYong", "display_name": "GuoXiYong", "aliases": []}],
+                "inbound_messages": [{"userid": "ShiZhong", "channel": "微信", "reg_time": "2026-03-01 21:00:00"}],
+            },
+            extra_requesters=[("豆瓣[tassel]想看", 50), ("猫眼订阅", 99)],
+        )
+        opt_vals = [o["value"] for o in opts]
+        assert "admin" in opt_vals and "alice" in opt_vals
+        assert "GuoXiYong" in opt_vals and "豆瓣[tassel]想看" in opt_vals and "ShiZhong" in opt_vals
+        assert "猫眼订阅" not in opt_vals  # system sources filtered out of human identity dropdown!
+
+        form_tree, form_defaults = plug.get_form()
+        form_json = json.dumps(form_tree, ensure_ascii=False)
+        assert "VExpansionPanels" in form_json and "VCombobox" in form_json
+        assert "Emby：alice" in form_json and "Emby：bob" in form_json
+        assert "猫眼订阅" not in form_json
+
+        # Verify merge_identity_mappings returns structured dict preserving commas inside custom aliases
+        fkey_alice = collector.emby_identity_field_key("alice")
+        fkey_bob = collector.emby_identity_field_key("bob")
+        merged_dict = collector.merge_identity_mappings(
+            ["alice", "bob"],
+            idmap_fields={
+                fkey_alice: [{"title": "alice（MP 账号）", "value": "alice"}, "豆瓣[tassel]想看"],
+                fkey_bob: ["admin", "GuoXiYong"],
+            },
+            raw_text_map="bob = 豆瓣[JackeyXia]想看",
+        )
+        assert merged_dict["alice"] == ["alice", "豆瓣[tassel]想看"]
+        assert merged_dict["bob"] == ["admin", "GuoXiYong", "豆瓣[JackeyXia]想看"]
+    finally:
+        for k, prev in saved_modules.items():
+            if prev is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = prev

@@ -55,14 +55,15 @@
   },
   "AnnualReport": {
     "name": "年度观影报告",
-    "description": "复用 MoviePilot 已配置的 Emby 媒体服务器、宿主 AI 与本年整理/下载/订阅战绩，通过运行时只读工具调研与两阶段动态编排，生成零外链的管理员全局特刊与每位成员独立 HTML 年度观影报告，支持在线预览、单文件下载与一键打包 ZIP。",
+    "description": "打通 MoviePilot 用户点片/订阅/PT 站点成长数据与 Emby 多人观影记录，复用宿主 AI 执行运行时工具调研与两阶段编排，生成管理员全局特刊与成员独立 HTML 年度观影报告，支持成员自助查阅（/my_report）、定向推送与一键打包 ZIP。",
     "labels": "统计,工具",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "icon": "statistic.png",
     "author": "EkkoG",
     "level": 2,
     "system_version": ">=3.1.7",
     "history": {
+      "v1.1.0": "全面打通 Emby 与 MoviePilot 用户身份闭环：支持自动同名关联与手动别名映射、成员专属点片兑现率/鸽片榜/选片带货力/片库蹭车账单与微信/TG 催片足迹（含第 16 个 AI 只读工具 get_user_mp_profile）、全局 PT 站点年度上传与保种成长战报、普通 MP 成员登录自助查阅个人报告（/my_report）以及管理员一键定向推送",
       "v1.0.0": "首版发布：支持复用宿主 Emby 与 LLMHelper 运行时工具调用编排、融合 MoviePilot 整理下载与入库消化率、双模式（常规影剧/18+暗夜隐私）、离线三题自测与 3:4 纪念卡、管理员鉴权在线预览与一键 ZIP 打包"
     }
   }

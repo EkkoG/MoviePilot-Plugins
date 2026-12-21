@@ -53,10 +53,12 @@ MAIN_USER_WIDGETS = (
     "cinema_ticket", "trait_spectrum", "fun_equivalents",
     "keyword_trio", "spotlight", "diary_timeline", "heatmap", "monthly_chart",
     "hourly_clock", "weekday_chart", "curated_gallery", "ranking_bars",
-    "people_wall", "contrast_facts", "milestones_strip",
+    "people_wall", "contrast_facts", "milestones_strip", "mp_user_closure",
 ) + CREATIVE_WIDGETS_COMMON
 
-MAIN_GLOBAL_WIDGETS = MAIN_USER_WIDGETS + (
+_USER_ONLY_WIDGETS = {"mp_user_closure", "self_quiz"}
+
+MAIN_GLOBAL_WIDGETS = tuple(w for w in MAIN_USER_WIDGETS if w not in _USER_ONLY_WIDGETS) + (
     "concurrent_gantt", "mp_ops_pipeline", "findings_ops", "shared_overlap",
     "library_health", "awards_grid", "leaderboard",
 )
@@ -68,7 +70,7 @@ EMBY18_USER_WIDGETS = (
     "curated_gallery", "actress_wall", "ranking_bars", "contrast_facts", "milestones_strip",
 ) + CREATIVE_WIDGETS_COMMON
 
-EMBY18_GLOBAL_WIDGETS = EMBY18_USER_WIDGETS + (
+EMBY18_GLOBAL_WIDGETS = tuple(w for w in EMBY18_USER_WIDGETS if w not in _USER_ONLY_WIDGETS) + (
     "findings_ops", "shared_overlap", "library_health", "leaderboard",
 )
 
@@ -563,6 +565,10 @@ def _build_fact_bundle(toolbox: ReportToolbox) -> Dict[str, Any]:
         mp_ops = toolbox.get_mp_pipeline_insights()
         if mp_ops.get("has_data"):
             bundle["mp_ops"] = mp_ops
+    elif toolbox.kind == "main":
+        mp_prof = toolbox.get_user_mp_profile()
+        if mp_prof.get("has_data"):
+            bundle["mp_profile"] = mp_prof
     if toolbox.kind == "main":
         bundle["top_series"] = (toolbox._scope_data.get("top_series") or [])[:6]
         bundle["top_movies"] = (toolbox._scope_data.get("top_movies") or [])[:6]
@@ -597,9 +603,9 @@ def _build_stage1_prompt(kind: str, scope: str, tier: str, year: int) -> str:
         tone = "MoviePilot + 家庭私有影院年度报告的【第一阶段 · 创意总监与事实调查员】"
         mood_hint = "从 midnight_gold、cinema_amber、emerald_slate、violet_dusk 中挑最贴合的一套情绪。"
         scope_note = (
-            "全局视角：融合 MoviePilot 自动搬运/下载/入库消化率（mp_ops）与 Emby 多厅并发夜（concurrent_moments）、片库体检、抢鲜与考古、跨片熟脸星图、灵魂拍档与平行宇宙。"
+            "全局视角：融合 MoviePilot 自动搬运/下载/入库消化率、PT 站点年度上传与保种成长、全服点片带货生态（mp_ops）与 Emby 多厅并发夜（concurrent_moments）、片库体检、抢鲜与考古、跨片熟脸星图、灵魂拍档与平行宇宙。"
             if scope == "global"
-            else "单人独立视角：绝不提及任何其他用户！挖出这位观众最具个人辨识度的反差（大屏 vs 小屏、抢鲜 vs 考古、手动标记/吃灰收藏/慢热真香、跨片熟脸、未完追剧悬案等）。"
+            else "单人独立视角：绝不提及任何其他用户！结合 MoviePilot 个人点片兑现率/鸽片榜/带货力/蹭车比例（若有 mp_profile）与 Emby 个人反差（大屏 vs 小屏、抢鲜 vs 考古、吃灰收藏/慢热真香、跨片熟脸、未完追剧悬案等）深挖。"
         )
     else:
         tone = "私密暗夜档案室（18+ 媒体库）年度报告的【第一阶段 · 暗夜策展总监与行为取证员】"
@@ -653,11 +659,11 @@ def _build_stage2_prompt(kind: str, scope: str, tier: str, year: int) -> str:
 
     tier_rules = {
         "flagship": (
-            "【旗舰全本版】：编排 5–7 章，善用创意积木（`freshness_archaeology`、`device_receipts`、`behavior_forensics`、`constellation_map`、`next_prescription`、`diary_timeline`、`cinema_ticket`、`trait_spectrum`、`self_quiz`、`share_card`）"
-            + ("；管理员全局版必须包含 `mp_ops_pipeline`（若有 mp_ops 数据）、`concurrent_gantt`（主库）、`leaderboard`（附每位成员一句 `user_notes`）、`findings_ops`、`library_health`、`monthly_chart`、`heatmap`。" if scope == "global" else "。")
+            "【旗舰全本版】：编排 5–7 章，善用创意积木（`mp_user_closure`（个人若有 mp_profile 必须使用）、`freshness_archaeology`、`device_receipts`、`behavior_forensics`、`constellation_map`、`next_prescription`、`diary_timeline`、`cinema_ticket`、`trait_spectrum`、`self_quiz`、`share_card`）"
+            + ("；管理员全局版必须包含 `mp_ops_pipeline`（若有 mp_ops 数据，讲透入库体积、PT 站上传成长、采买来源转化与全服带货生态）、`concurrent_gantt`（主库）、`leaderboard`（附每位成员一句 `user_notes`）、`findings_ops`、`library_health`、`monthly_chart`、`heatmap`。" if scope == "global" else "。")
         ),
-        "standard": "【精装标准版】：编排 4–5 章，重点启用 `cinema_ticket`、`device_receipts`、`freshness_archaeology`、`constellation_map`、`next_prescription`、`self_quiz`、`share_card` 及 1–2 个主力趋势图。",
-        "postcard": "【轻量明信片版】：精简为 3 章高浓度卡片！不要塞空白 heatmap/monthly_chart，改用 `cinema_ticket`、`keyword_trio`、`curated_gallery`、`device_receipts` 或 `freshness_archaeology`、`self_quiz`、`share_card`。",
+        "standard": "【精装标准版】：编排 4–5 章，重点启用 `mp_user_closure`（若有 mp_profile）、`cinema_ticket`、`device_receipts`、`freshness_archaeology`、`constellation_map`、`next_prescription`、`self_quiz`、`share_card` 及 1–2 个主力趋势图。",
+        "postcard": "【轻量明信片版】：精简为 3 章高浓度卡片！不要塞空白 heatmap/monthly_chart，改用 `cinema_ticket`、`mp_user_closure`（若有 mp_profile）、`keyword_trio`、`curated_gallery`、`device_receipts` 或 `freshness_archaeology`、`self_quiz`、`share_card`。",
         "ticket": "【致谢票根版】：极简 2 章电影节特邀票根手记！用 `cinema_ticket`、`diary_timeline`、`curated_gallery`、`contrast_facts`、`share_card`。",
     }[tier]
 
@@ -770,6 +776,7 @@ def hydrate_storyboard(
     has_leaderboard = False
     has_concurrent = False
     has_mp_ops = False
+    has_mp_user = False
     has_quiz = False
     has_share_card = False
     user_notes_collected: Dict[str, str] = {}
@@ -779,7 +786,8 @@ def hydrate_storyboard(
         "hourly_clock", "weekday_chart", "duration_chart", "funnel_card",
         "freshness_archaeology", "device_receipts", "behavior_forensics",
         "constellation_map", "next_prescription", "concurrent_gantt", "mp_ops_pipeline",
-        "self_quiz", "share_card", "library_health", "awards_grid", "leaderboard", "findings_ops",
+        "mp_user_closure", "self_quiz", "share_card", "library_health", "awards_grid",
+        "leaderboard", "findings_ops",
     }
     quiz_questions = toolbox.build_self_quiz() if scope == "user" else []
 
@@ -964,6 +972,19 @@ def hydrate_storyboard(
                         "caption": _clean_text(raw_blk.get("caption"), 160),
                         "data": mp_ops,
                     })
+            elif wtype == "mp_user_closure" and scope == "user" and kind == "main":
+                mp_prof = fact_bundle.get("mp_profile") or {}
+                if mp_prof.get("has_data"):
+                    used_singletons.add(wtype)
+                    has_mp_user = True
+                    blocks.append({
+                        "widget": wtype,
+                        "title": _clean_text(raw_blk.get("title"), 40, append_period=False) or (
+                            "MoviePilot 点片兑现与带货档案" if mp_prof.get("linked") else "MoviePilot 片源供给账单"
+                        ),
+                        "caption": _clean_text(raw_blk.get("caption"), 160),
+                        "data": mp_prof,
+                    })
             elif wtype == "self_quiz" and scope == "user":
                 if len(quiz_questions) >= 2:
                     used_singletons.add(wtype)
@@ -1052,6 +1073,22 @@ def hydrate_storyboard(
             "blocks": [{"widget": "leaderboard", "caption": "点击任意成员可原地切换至其专属档案"}],
         })
 
+    if scope == "user" and kind == "main" and not has_mp_user:
+        mp_prof = fact_bundle.get("mp_profile") or {}
+        if mp_prof.get("has_data"):
+            hydrated_sections.insert(min(2, len(hydrated_sections)), {
+                "index": 0,
+                "kicker": "MP 联动闭环",
+                "title": "点片兑现与片库供给档案" if mp_prof.get("linked") else "你的年度片库供给账单",
+                "lead": "",
+                "blocks": [{
+                    "widget": "mp_user_closure",
+                    "title": "MoviePilot 点片兑现与带货档案" if mp_prof.get("linked") else "MoviePilot 片源供给账单",
+                    "caption": "打通 MoviePilot 点片订阅与 Emby 真实观影记录，还原你的片源闭环",
+                    "data": mp_prof,
+                }],
+            })
+
     if scope == "user" and not has_quiz and len(quiz_questions) >= 2:
         hydrated_sections.append({
             "index": 0,
@@ -1106,14 +1143,36 @@ def _fingerprint(version: str, fact_bundle: Dict[str, Any], scope: str = "user")
     if scope == "global":
         mp = fact_bundle.get("mp_ops") or {}
         if mp.get("has_data"):
+            ptg = mp.get("pt_growth") or {}
+            bops = mp.get("bot_ops") or {}
             payload["mp"] = {
                 "tr": mp.get("transfer_total"),
                 "dl": mp.get("download_total"),
                 "conv": mp.get("conversion_pct"),
                 "vol": mp.get("volume_label"),
+                "pt_up": ptg.get("upload_label"),
+                "pt_seed": ptg.get("seeding_count"),
+                "linked": mp.get("linked_users_count"),
+                "bot_in": bops.get("inbound_total"),
             }
         cu = fact_bundle.get("compare_users") or {}
         payload["users"] = [r.get("username") for r in (cu.get("leaderboard") or [])]
+    else:
+        mp_p = fact_bundle.get("mp_profile") or {}
+        if mp_p.get("has_data"):
+            hh = mp_p.get("hitchhike") or {}
+            si = mp_p.get("shared_impact") or {}
+            bs = mp_p.get("bot_stats") or {}
+            payload["mp_u"] = {
+                "linked": mp_p.get("linked"),
+                "mp_user": mp_p.get("mp_user"),
+                "req": mp_p.get("requested_titles_count"),
+                "ful": mp_p.get("fulfillment_pct"),
+                "hh": hh.get("hitchhike_pct"),
+                "sup": hh.get("mp_supplied_watched"),
+                "co_h": si.get("other_viewers_hours"),
+                "bot": bs.get("inbound_messages"),
+            }
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 

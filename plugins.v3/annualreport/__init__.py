@@ -27,7 +27,15 @@ from app.sdk.services import MediaServerHelper
 
 from .analyzer_18 import Catalog18Index, analyze_emby18_snapshot, extract_sessions18
 from .analyzer_main import CatalogIndex, analyze_snapshot, extract_sessions
-from .collector import EmbyReportClient, collect_mp_ops_stats, sanitize_secret_text
+from .collector import (
+    EmbyReportClient,
+    _SYSTEM_MP_SOURCES,
+    collect_mp_ops_stats,
+    discover_mp_identity_options,
+    emby_identity_field_key,
+    merge_identity_mappings,
+    sanitize_secret_text,
+)
 from .composer import HostLLMRunner, compose_report_with_host_llm
 from .renderer import (
     collect_needed_covers18,
@@ -125,8 +133,8 @@ def _require_admin_api_access(request: Request, response: Response) -> Any:
     return payload
 
 
-def _require_admin_report_access(request: Request, response: Response) -> Any:
-    """只读预览与下载鉴权：兼容浏览器 HttpOnly 资源 Cookie 与 Bearer / X-API-KEY，且强校验 super_user。"""
+def _require_authenticated_mp_user(request: Request, response: Response) -> Any:
+    """已登录 MoviePilot 用户鉴权（兼容浏览器 HttpOnly Cookie 与 Bearer / X-API-KEY），不限制管理员身份。"""
     try:
         verify_resource_token, verify_token = _import_host_security()
     except Exception as exc:  # pragma: no cover
@@ -153,9 +161,14 @@ def _require_admin_report_access(request: Request, response: Response) -> Any:
             api_key=api_key,
             api_token=api_tok,
         )
+    return payload
 
+
+def _require_admin_report_access(request: Request, response: Response) -> Any:
+    """只读预览与下载鉴权：兼容浏览器 HttpOnly 资源 Cookie 与 Bearer / X-API-KEY，且强校验 super_user。"""
+    payload = _require_authenticated_mp_user(request, response)
     if not getattr(payload, "super_user", False):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="仅管理员可查看或下载年度报告")
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="仅管理员可查看或下载全局或其他成员报告")
     return payload
 
 
@@ -207,11 +220,11 @@ def _filter_snapshot_excluded_users(snapshot: Dict[str, Any], excluded_set: set[
 class AnnualReport(_PluginBase):
     plugin_name = "年度观影报告"
     plugin_desc = (
-        "读取 MoviePilot 媒体库（Emby）多人观影记录与本年自动整理/下载/订阅战绩，"
-        "复用宿主 AI 执行运行时工具调用与两阶段动态编排，生成零外链的管理员全局特刊与每位成员独立 HTML 年鉴，支持在线直开与一键打包下载。"
+        "打通 MoviePilot 用户点片/订阅/PT 站点成长数据与 Emby 多人观影记录，"
+        "复用宿主 AI 执行运行时工具调用与两阶段编排，生成管理员全局特刊与成员独立 HTML 年鉴，支持成员自助查阅与定向推送。"
     )
     plugin_icon = "statistic.png"
-    plugin_version = "1.0.0"
+    plugin_version = "1.1.0"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG"
     plugin_config_prefix = "annualreport_"
@@ -236,6 +249,8 @@ class AnnualReport(_PluginBase):
         self._cron = "0 9 25 12 *"
         self._notify = True
         self._excluded_users = ""
+        self._user_identity_map = ""
+        self._idmap_fields: Dict[str, Any] = {}
 
     def init_plugin(self, config: Optional[dict] = None) -> None:
         self._stop_event.clear()
@@ -252,6 +267,12 @@ class AnnualReport(_PluginBase):
             self._cron = str(cfg.get("cron") or "0 9 25 12 *").strip()
             self._notify = bool(cfg.get("notify", True))
             self._excluded_users = str(cfg.get("excluded_users") or "").strip()
+            self._user_identity_map = str(cfg.get("user_identity_map") or "").strip()
+            self._idmap_fields = {
+                str(k): v
+                for k, v in cfg.items()
+                if isinstance(k, str) and k.startswith("idmap_") and isinstance(v, list)
+            }
 
     def get_state(self) -> bool:
         with self._config_lock:
@@ -316,6 +337,21 @@ class AnnualReport(_PluginBase):
                 "dependencies": admin_write_dep,
                 "methods": ["POST"],
                 "summary": "清理临时数据与 AI 缓存（仅管理员，保留已生成的报告）",
+            },
+            {
+                "path": "/push_users",
+                "endpoint": self.api_push_users,
+                "allow_anonymous": True,
+                "dependencies": admin_write_dep,
+                "methods": ["POST"],
+                "summary": "向已绑定微信/TG 的 MP 成员定向推送各自的年度报告摘要（仅管理员触发）",
+            },
+            {
+                "path": "/my_report",
+                "endpoint": self.api_my_report,
+                "allow_anonymous": True,
+                "methods": ["GET"],
+                "summary": "已登录 MoviePilot 用户自助查阅仅属于自己的个人年度报告（严格身份隔离）",
             },
             {
                 "path": "/view/{server_slug}/{year}/{filepath:path}",
@@ -491,6 +527,8 @@ class AnnualReport(_PluginBase):
             min_minutes = self._min_minutes
             notify = self._notify
             excluded_raw = self._excluded_users
+            user_identity_map_raw = self._user_identity_map
+            idmap_fields_snap = dict(self._idmap_fields)
 
         excluded_set = {
             u.strip().casefold()
@@ -559,46 +597,106 @@ class AnnualReport(_PluginBase):
             s_cur = [s for s in all_sessions if s["year"] == year]
             s_prev = [s for s in all_sessions if s["year"] == year - 1]
 
-            # 融合 MoviePilot 本年自动整理 / 下载 / 完结订阅战绩（仅管理员全局，仅常规影剧库，支持缓存加速重渲）
-            mp_ops: Optional[Dict[str, Any]] = None
+            # 融合 MoviePilot 本年自动整理 / 下载 / 订阅 / PT 站点成长 & Emby-MP 用户身份闭环
+            mp_ops_raw: Optional[Dict[str, Any]] = None
+            mp_ops_global: Optional[Dict[str, Any]] = None
+            per_user_mp: Dict[str, Dict[str, Any]] = {}
+            mp_user_to_emby: Dict[str, str] = {}
+            emby_to_mp_contact: Dict[str, Dict[str, Any]] = {}
+            detected_aliases: List[str] = []
+
             if mode == "main" and include_mp_ops:
-                self._set_progress("管线融合", "正在汇总 MoviePilot 年度整理、下载与订阅转化数据...")
+                self._set_progress("管线融合", "正在融合 MoviePilot 运维战绩、PT 站点成长与成员点片闭环...")
+                emby_active_users = list((report.get("users") or {}).keys())
+                user_identity_map = merge_identity_mappings(
+                    emby_active_users,
+                    idmap_fields=idmap_fields_snap,
+                    raw_text_map=user_identity_map_raw,
+                )
                 mp_cache_file = cache_dir / "mp_ops_cache.json"
+                import json as _json_hash
+                map_sig = _json_hash.dumps(
+                    {"map": user_identity_map, "users": sorted(emby_active_users)},
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+                map_hash = hashlib.sha1(map_sig.encode("utf-8")).hexdigest()[:12]
                 if mp_ops_override is not None:
-                    mp_ops = mp_ops_override
+                    mp_ops_raw = dict(mp_ops_override)
                 else:
                     if not refresh_data and mp_cache_file.exists():
                         try:
                             import json as _json
                             cached_mp = _json.loads(mp_cache_file.read_text(encoding="utf-8"))
-                            if isinstance(cached_mp, dict) and cached_mp.get("has_data"):
-                                mp_ops = cached_mp
+                            if (
+                                isinstance(cached_mp, dict)
+                                and cached_mp.get("has_data")
+                                and cached_mp.get("schema_version") == 2
+                                and cached_mp.get("user_identity_map_hash") == map_hash
+                            ):
+                                mp_ops_raw = cached_mp
                         except Exception:
-                            mp_ops = None
-                    if mp_ops is None:
+                            mp_ops_raw = None
+                    if mp_ops_raw is None:
                         watched_titles: set[str] = set()
                         watched_first_dates: Dict[str, str] = {}
+                        per_user_watched: Dict[str, Dict[str, Any]] = {}
                         for s in sorted(s_cur, key=lambda x: x["start"]):
                             t = str((s.get("resolved") or {}).get("title") or "").strip()
+                            uname = str(s.get("user") or "").strip()
+                            dstr = str(s.get("date_str") or "")
+                            hrs = float(s.get("duration_sec") or 0.0) / 3600.0
                             if t:
                                 watched_titles.add(t)
                                 tlow = t.lower()
-                                if tlow not in watched_first_dates:
-                                    watched_first_dates[tlow] = str(s.get("date_str") or "")
-                        mp_ops = collect_mp_ops_stats(
+                                if tlow not in watched_first_dates and dstr:
+                                    watched_first_dates[tlow] = dstr
+                                if uname:
+                                    ub = per_user_watched.setdefault(
+                                        uname,
+                                        {"titles": set(), "first_dates": {}, "hours_by_title": {}},
+                                    )
+                                    ub["titles"].add(t)
+                                    if tlow not in ub["first_dates"] and dstr:
+                                        ub["first_dates"][tlow] = dstr
+                                    ub["hours_by_title"][tlow] = ub["hours_by_title"].get(tlow, 0.0) + hrs
+                        mp_ops_raw = collect_mp_ops_stats(
                             year=year,
                             watched_titles=watched_titles,
                             watched_first_dates=watched_first_dates,
+                            emby_users=list((report.get("users") or {}).keys()),
+                            per_user_watched=per_user_watched,
+                            user_identity_map=user_identity_map,
                             stop_event=self._stop_event,
                         )
-                        if mp_ops and mp_ops.get("has_data"):
+                        if mp_ops_raw and mp_ops_raw.get("has_data"):
+                            mp_ops_raw["schema_version"] = 2
+                            mp_ops_raw["user_identity_map_hash"] = map_hash
                             try:
                                 from .collector import _atomic_write_json
-                                _atomic_write_json(mp_cache_file, mp_ops)
+                                _atomic_write_json(mp_cache_file, mp_ops_raw)
                             except Exception:
                                 pass
-                if mp_ops and mp_ops.get("has_data"):
-                    report["global"]["mp_ops"] = mp_ops
+                if mp_ops_raw and mp_ops_raw.get("has_data"):
+                    per_user_mp = dict(mp_ops_raw.get("per_user_mp") or {})
+                    mp_user_to_emby = dict(mp_ops_raw.get("mp_user_to_emby") or {})
+                    emby_to_mp_contact = dict(mp_ops_raw.get("emby_to_mp_contact") or {})
+                    detected_aliases = list(mp_ops_raw.get("detected_aliases") or [])
+                    # 剥离仅服务端使用的联系信息与个人字典，避免任何隐私字段进入全局 HTML 或全局模型上下文
+                    _internal_keys = {
+                        "per_user_mp",
+                        "mp_user_to_emby",
+                        "emby_to_mp_contact",
+                        "detected_aliases",
+                        "schema_version",
+                        "user_identity_map_hash",
+                    }
+                    mp_ops_global = {k: v for k, v in mp_ops_raw.items() if k not in _internal_keys}
+                    report["global"]["mp_ops"] = mp_ops_global
+                    for uname, udata in (report.get("users") or {}).items():
+                        u_mp = per_user_mp.get(uname)
+                        if isinstance(u_mp, dict) and u_mp.get("has_data"):
+                            udata["mp_profile"] = u_mp
 
             # 运行时工具调用的两阶段 AI 编排（复用 MoviePilot 宿主 LLMHelper）
             llm_stats: Dict[str, Any] = {
@@ -653,6 +751,17 @@ class AnnualReport(_PluginBase):
                 total_hours = report["global"].get("total_hours", 0)
 
             now_str = datetime.now(_resolve_host_tz()).strftime("%Y-%m-%d %H:%M:%S")
+            enriched_users: List[Dict[str, Any]] = []
+            for u_rec in written["users"]:
+                rec = dict(u_rec)
+                u_mp = per_user_mp.get(str(rec.get("username") or ""))
+                if isinstance(u_mp, dict) and u_mp.get("has_data"):
+                    rec["mp_linked"] = bool(u_mp.get("linked"))
+                    rec["mp_user"] = u_mp.get("mp_user")
+                    rec["mp_fulfillment_pct"] = u_mp.get("fulfillment_pct")
+                    rec["mp_requested_count"] = u_mp.get("requested_titles_count", 0)
+                enriched_users.append(rec)
+
             manifest = {
                 "server_name": report.get("server_name") or server_name,
                 "server_slug": server_slug,
@@ -662,23 +771,28 @@ class AnnualReport(_PluginBase):
                 "end_date": report["global"].get("end_date", ""),
                 "total_hours": total_hours,
                 "active_days": report["global"].get("active_days", 0),
-                "users_count": len(written["users"]),
+                "users_count": len(enriched_users),
                 "admin_rel": written["admin_rel"],
                 "admin_size_kb": written["admin_size_kb"],
                 "index_rel": written["index_rel"],
-                "users": written["users"],
+                "users": enriched_users,
                 "llm_stats": llm_stats,
+                "mp_user_to_emby": mp_user_to_emby,
+                "detected_aliases": detected_aliases[:16],
                 "mp_ops_summary": (
                     {
-                        "transfer_total": mp_ops.get("transfer_total", 0),
-                        "volume_label": mp_ops.get("volume_label", ""),
-                        "conversion_pct": mp_ops.get("conversion_pct", 0),
+                        "transfer_total": mp_ops_global.get("transfer_total", 0),
+                        "volume_label": mp_ops_global.get("volume_label", ""),
+                        "conversion_pct": mp_ops_global.get("conversion_pct", 0),
+                        "linked_users_count": mp_ops_global.get("linked_users_count", 0),
+                        "pt_upload_label": (mp_ops_global.get("pt_growth") or {}).get("upload_label", ""),
                     }
-                    if mp_ops and mp_ops.get("has_data")
+                    if mp_ops_global and mp_ops_global.get("has_data")
                     else None
                 ),
             }
             self.save_data("latest_manifest", manifest)
+            self.save_data("mp_user_contacts", emby_to_mp_contact)
             self._set_progress(
                 "已完成",
                 f"已生成 {year} 年全局特刊与 {len(written['users'])} 份个人独立报告（AI 工具调用 {llm_stats['tool_calls']} 次）",
@@ -743,6 +857,123 @@ class AnnualReport(_PluginBase):
                     pass
         return {"code": 0, "msg": f"已清理 {removed} 项临时缓存（已生成的报告文件与记录均已保留）"}
 
+    def api_my_report(self, payload: Any = Depends(_require_authenticated_mp_user)) -> HTMLResponse:
+        """已登录 MoviePilot 用户自助查阅自己的个人年度报告（严格隔离其他成员与全局报告）。"""
+        manifest: Dict[str, Any] = dict(self.get_data("latest_manifest") or {})
+        slug = str(manifest.get("server_slug") or "")
+        year = manifest.get("year")
+        users_list: List[Dict[str, Any]] = list(manifest.get("users") or [])
+        if not slug or not isinstance(year, int):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="尚未生成年度观影报告")
+
+        mp_uname = str(getattr(payload, "username", "") or "").strip()
+        mp_map = {
+            str(k).strip().casefold(): str(v).strip()
+            for k, v in (manifest.get("mp_user_to_emby") or {}).items()
+            if k and v
+        }
+        claimed_emby = {v.casefold() for v in mp_map.values()}
+        target_emby = mp_map.get(mp_uname.casefold()) if mp_uname else None
+        if not target_emby and mp_uname and manifest.get("mode") != "emby18":
+            for u in users_list:
+                eu = str(u.get("username") or "").strip()
+                if eu and eu.casefold() == mp_uname.casefold() and eu.casefold() not in claimed_emby:
+                    target_emby = eu
+                    break
+
+        rel_path = ""
+        if target_emby:
+            for u in users_list:
+                if str(u.get("username") or "").strip().casefold() == target_emby.casefold():
+                    rel_path = str(u.get("rel_path") or "")
+                    break
+
+        if not rel_path:
+            if getattr(payload, "super_user", False) and manifest.get("admin_rel"):
+                rel_path = str(manifest["admin_rel"])
+            else:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="未找到与当前 MoviePilot 账号匹配的个人年度报告，请联系管理员在插件设置中补充用户身份映射",
+                )
+
+        target = self._resolve_safe_report_file(slug, year, rel_path)
+        content = target.read_text(encoding="utf-8")
+        return HTMLResponse(
+            content=content,
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": _REPORT_CSP,
+                "Cache-Control": "private, no-cache",
+            },
+        )
+
+    def api_push_users(self) -> Dict[str, Any]:
+        """管理员手动触发：向已绑定微信/TG 的 MP 成员定向推送各自的年度报告摘要与自助查看入口。"""
+        manifest: Dict[str, Any] = dict(self.get_data("latest_manifest") or {})
+        contacts: Dict[str, Dict[str, Any]] = dict(self.get_data("mp_user_contacts") or {})
+        users_list: List[Dict[str, Any]] = list(manifest.get("users") or [])
+        if not manifest.get("year") or not users_list:
+            return {"code": 1, "msg": "尚未生成年度报告，无法推送"}
+
+        try:
+            from app.schemas.types import NotificationChannel
+        except Exception:
+            NotificationChannel = None
+
+        sent: List[str] = []
+        skipped = 0
+        year = manifest["year"]
+        sname = manifest.get("server_name") or "Emby"
+        plugin_id = self.__class__.__name__
+        my_report_url = f"/api/v1/plugin/{plugin_id}/my_report"
+        for u in users_list:
+            uname = str(u.get("username") or "")
+            c = contacts.get(uname) or {}
+            tg_uid = str(c.get("telegram_userid") or "").strip()
+            wx_uid = str(c.get("wechat_userid") or "").strip()
+            target_uid = tg_uid or wx_uid
+            if not target_uid:
+                skipped += 1
+                continue
+            mp_line = ""
+            if u.get("mp_requested_count"):
+                ful = u.get("mp_fulfillment_pct")
+                mp_line = f"\nMP 点片：{u['mp_requested_count']} 部" + (f" · 个人兑现率 {ful}%" if ful is not None else "")
+            try:
+                ch = None
+                if NotificationChannel is not None:
+                    ch = (
+                        getattr(NotificationChannel, "Telegram", None)
+                        if tg_uid
+                        else getattr(NotificationChannel, "Wechat", None)
+                    )
+                self.post_message(
+                    channel=ch,
+                    mtype=MessageType.Plugin,
+                    userid=target_uid,
+                    username=str(c.get("mp_user") or uname),
+                    link=my_report_url,
+                    title=f"【{year} 个人年度观影报告】你的年度称号：{u.get('persona', '年度观众')}",
+                    text=(
+                        f"{uname}，你的 {sname} {year} 年度观影档案已生成。\n"
+                        f"全年观影：{u.get('hours', 0)} 小时 · 活跃 {u.get('active_days', 0)} 天\n"
+                        f"年度代表作：{u.get('top_work') or '年度精选'}{mp_line}\n"
+                        f"登录 MoviePilot 后访问 {my_report_url} 即可直接打开属于你的完整离线年鉴。"
+                    ),
+                )
+                sent.append(uname)
+            except Exception as exc:
+                logger.warning(f"[AnnualReport] 定向推送成员 {uname} 失败: {exc}")
+                skipped += 1
+
+        if not sent:
+            return {
+                "code": 1,
+                "msg": "未检测到绑定了微信或 Telegram 的对应成员，请在插件设置「Emby 与 MP 用户映射」中完成绑定后重试",
+            }
+        return {"code": 0, "msg": f"已向 {len(sent)} 位绑定成员定向推送个人年鉴（{'、'.join(sent)}），跳过未绑定 {skipped} 人"}
+
     def api_view_report(self, server_slug: str, year: int, filepath: str) -> HTMLResponse:
         target = self._resolve_safe_report_file(server_slug, year, filepath)
         content = target.read_text(encoding="utf-8")
@@ -805,6 +1036,20 @@ class AnnualReport(_PluginBase):
         server_items = [{"title": "自动选择主 Emby 服务器", "value": ""}]
         for name in self._list_emby_services().keys():
             server_items.append({"title": name, "value": name})
+
+        form_defaults_out: Dict[str, Any] = {
+            "enabled": False,
+            "server": "",
+            "report_mode": "auto",
+            "year": 0,
+            "enable_llm": True,
+            "include_mp_ops": True,
+            "min_minutes": 5,
+            "cron": "0 9 25 12 *",
+            "notify": True,
+            "excluded_users": "",
+            "user_identity_map": "",
+        }
 
         return (
             [
@@ -963,22 +1208,172 @@ class AnnualReport(_PluginBase):
                                 }
                             ],
                         },
+                        {
+                            "component": "VRow",
+                            "content": [
+                                {
+                                    "component": "VCol",
+                                    "props": {"cols": 12},
+                                    "content": [
+                                        self._build_identity_expansion_panel(form_defaults_out)
+                                    ],
+                                }
+                            ],
+                        },
                     ],
                 }
             ],
-            {
-                "enabled": False,
-                "server": "",
-                "report_mode": "auto",
-                "year": 0,
-                "enable_llm": True,
-                "include_mp_ops": True,
-                "min_minutes": 5,
-                "cron": "0 9 25 12 *",
-                "notify": True,
-                "excluded_users": "",
-            },
+            form_defaults_out,
         )
+
+    def _discover_known_emby_users(self) -> List[str]:
+        """Collect active Emby usernames for dynamic per-member identity mapping dropdowns."""
+        names: List[str] = []
+        manifest = dict(self.get_data("latest_manifest") or {})
+        for u in manifest.get("users") or []:
+            un = str((u or {}).get("username") or "").strip()
+            if un and un not in names:
+                names.append(un)
+        if names:
+            return names
+        # Fallback: scan cached Emby snapshot if plugin hasn't finished a manifest yet
+        try:
+            import json as _json
+            for snap_f in sorted(self._cache_root().rglob("emby_*_snapshot.json")):
+                data = _json.loads(snap_f.read_text(encoding="utf-8"))
+                for u in data.get("users") or []:
+                    un = str((u or {}).get("name") or "").strip()
+                    if un and un not in names:
+                        names.append(un)
+                if names:
+                    return names
+        except Exception:
+            pass
+        # Live lightweight fallback: query Emby /emby/Users
+        try:
+            with self._config_lock:
+                target_srv = self._server
+            _, host, apikey = self._resolve_target_emby(target_srv)
+            cli = EmbyReportClient(host=host, apikey=apikey, timeout=8)
+            try:
+                for u in cli.get_users():
+                    un = str((u or {}).get("name") or "").strip()
+                    if un and un not in names:
+                        names.append(un)
+            finally:
+                cli.close()
+        except Exception:
+            pass
+        return names
+
+    def _build_identity_expansion_panel(self, defaults_out: Dict[str, Any]) -> dict:
+        """Build compact collapsible VExpansionPanels with per-Emby-user multi-select VCombobox."""
+        with self._config_lock:
+            year = self._year or datetime.now(_resolve_host_tz()).year
+        emby_names = self._discover_known_emby_users()
+        try:
+            mp_options = discover_mp_identity_options(year)
+        except Exception:
+            mp_options = []
+
+        # Also include any previously detected non-system aliases from manifest not yet in mp_options
+        seen_vals = {o["value"].casefold() for o in mp_options}
+        manifest = dict(self.get_data("latest_manifest") or {})
+        for al in manifest.get("detected_aliases") or []:
+            als = str(al or "").strip()
+            if als and als.casefold() not in seen_vals and als.casefold() not in _SYSTEM_MP_SOURCES:
+                seen_vals.add(als.casefold())
+                mp_options.append({"title": f"{als}（历史点片）", "value": als})
+
+        val_by_low = {o["value"].lower(): o["value"] for o in mp_options}
+        panel_rows: List[dict] = [
+            {
+                "component": "div",
+                "props": {"class": "text-caption text-medium-emphasis mb-3"},
+                "text": (
+                    "为每位 Emby 成员多选关联其在 MoviePilot 中的账号、微信/TG ID 或豆瓣想看名称（支持合并多个身份，也可直接输入自定义别名）；"
+                    "同名账号已自动预选，保存后点「立即生成报告」即可打通个人点片兑现率与自助查阅。"
+                ),
+            }
+        ]
+
+        if emby_names:
+            cols: List[dict] = []
+            for uname in emby_names:
+                fkey = emby_identity_field_key(uname)
+                auto_default = [val_by_low[uname.lower()]] if uname.lower() in val_by_low else []
+                defaults_out[fkey] = auto_default
+                cols.append(
+                    {
+                        "component": "VCol",
+                        "props": {"cols": 12, "md": 6},
+                        "content": [
+                            {
+                                "component": "VCombobox",
+                                "props": {
+                                    "model": fkey,
+                                    "label": f"Emby：{uname}",
+                                    "items": mp_options,
+                                    "item-title": "title",
+                                    "item-value": "value",
+                                    "return-object": False,
+                                    "multiple": True,
+                                    "chips": True,
+                                    "closable-chips": True,
+                                    "clearable": True,
+                                    "density": "compact",
+                                    "variant": "outlined",
+                                    "hide-details": "auto",
+                                    "placeholder": "选择或输入 MP 账号 / 微信 / 豆瓣想看",
+                                },
+                            }
+                        ],
+                    }
+                )
+            panel_rows.append({"component": "VRow", "props": {"dense": True}, "content": cols})
+        else:
+            panel_rows.append(
+                {
+                    "component": "div",
+                    "props": {"class": "text-caption text-medium-emphasis mb-2"},
+                    "text": "尚未探测到 Emby 成员列表，首次生成报告或连接 Emby 后将自动在此展开每位成员的下拉选择框；也可先在下方文本框预填。",
+                }
+            )
+
+        panel_rows.append(
+            {
+                "component": "VTextarea",
+                "props": {
+                    "model": "user_identity_map",
+                    "label": "补充文本映射（高级可选，与上方多选框自动合并）",
+                    "rows": 2,
+                    "density": "compact",
+                    "variant": "outlined",
+                    "class": "mt-3",
+                    "placeholder": "每行一条，例如：ciel = admin, GuoXiYong, 豆瓣[JackeyXia]想看",
+                },
+            }
+        )
+
+        summary_txt = (
+            f"Emby 与 MP 身份映射（已探测 {len(emby_names)} 位成员 · {len(mp_options)} 个 MP 候选身份）"
+            if emby_names
+            else f"Emby 与 MP 身份映射（已探测 {len(mp_options)} 个 MP 候选身份）"
+        )
+        return {
+            "component": "VExpansionPanels",
+            "props": {"variant": "accordion"},
+            "content": [
+                {
+                    "component": "VExpansionPanel",
+                    "props": {"rounded": "lg"},
+                    "content": [
+                        {"component": "VExpansionPanelTitle", "text": summary_txt},
+                        {"component": "VExpansionPanelText", "content": panel_rows},
+                    ],
+                }
+            ],
+        }
 
     @staticmethod
     def _build_stat_card(label: str, value: str, color: str) -> dict:
@@ -1089,6 +1484,24 @@ class AnnualReport(_PluginBase):
             }
         ]
         if slug and year and admin_rel:
+            contacts_map = dict(self.get_data("mp_user_contacts") or {})
+            has_pushable = any(
+                (c.get("telegram_userid") or c.get("wechat_userid"))
+                for c in contacts_map.values()
+                if isinstance(c, dict)
+            )
+            if has_pushable:
+                action_btns.append({
+                    "component": "VBtn",
+                    "props": {
+                        "variant": "outlined",
+                        "size": "small",
+                        "rounded": "lg",
+                        "prepend-icon": "mdi-send-outline",
+                    },
+                    "text": "推送成员年鉴",
+                    "events": {"click": {"api": f"plugin/{plugin_id}/push_users", "method": "post"}},
+                })
             action_btns.extend([
                 {
                     "component": "VBtn",
@@ -1179,6 +1592,16 @@ class AnnualReport(_PluginBase):
                         "text": f"{hours}h · {days}天",
                     },
                 ]
+                if u.get("mp_linked"):
+                    ful = u.get("mp_fulfillment_pct")
+                    mp_chip_txt = f"MP 兑现 {ful}%" if ful is not None else "已关联 MP"
+                    chips.append(
+                        {
+                            "component": "VChip",
+                            "props": {"size": "x-small", "color": "teal", "variant": "tonal"},
+                            "text": mp_chip_txt,
+                        }
+                    )
                 sub_line = f"代表作：{top_w} · {size_kb} KB" if top_w else f"单文件大小：{size_kb} KB"
                 cards.append(
                     {

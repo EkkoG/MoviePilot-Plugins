@@ -290,6 +290,14 @@ class ReportToolbox:
             },
         ]
 
+        if self.scope == "user" and self.kind == "main" and self._scope_data.get("mp_profile"):
+            schemas.append({
+                "type": "function",
+                "name": "get_user_mp_profile",
+                "description": "仅个人视角可用：获取当前成员在 MoviePilot 中的点片下单/豆瓣想看兑现率、嘴上想看却鸽了的片单、选片带货力（带动其他成员观影小时数）、片库蹭车比例与微信/TG 找片足迹，可配套渲染 mp_user_closure 积木。",
+                "parameters": {"type": "object", "properties": {}, "required": []},
+            })
+
         if self.scope == "global":
             schemas.extend([
                 {
@@ -322,7 +330,7 @@ class ReportToolbox:
                 schemas.append({
                     "type": "function",
                     "name": "get_mp_pipeline_insights",
-                    "description": "仅 MoviePilot 管理员全局可用：获取 MoviePilot 本年度自动整理/下载/完结订阅战绩、总搬运体积（TB/GB）、主力站点与入库消化率（下了没看冷宫榜），可配套渲染 mp_ops_pipeline 积木。",
+                    "description": "仅 MoviePilot 管理员全局可用：获取 MoviePilot 本年度自动整理/下载/完结订阅战绩、总搬运体积（TB/GB）、PT 站点全年上传与保种成长战报、全服点片供需与带货榜、微信/TG 催片与智能体互动以及入库消化率，可配套渲染 mp_ops_pipeline 积木。",
                     "parameters": {"type": "object", "properties": {}, "required": []},
                 })
         return schemas
@@ -379,6 +387,8 @@ class ReportToolbox:
             return self.get_constellation_insights()
         if name == "get_next_year_prescription":
             return self.get_next_year_prescription()
+        if self.scope == "user" and self.kind == "main" and name == "get_user_mp_profile":
+            return self.get_user_mp_profile()
         if self.scope == "global" and name == "compare_users":
             return self.compare_users(str(args.get("sort_by") or ""))
         if self.scope == "global" and name == "get_library_health":
@@ -1648,8 +1658,17 @@ class ReportToolbox:
             "boxset_hits": self._global_data.get("boxset_hits") or [],
         }
 
+    def get_user_mp_profile(self) -> dict[str, Any]:
+        """Tool #16 (User Scope ONLY): Personal MoviePilot request-to-watch closure & supply footprint."""
+        if self.scope != "user":
+            return {"has_data": False}
+        mp_prof = self._scope_data.get("mp_profile")
+        if not isinstance(mp_prof, dict) or not mp_prof.get("has_data"):
+            return {"has_data": False}
+        return dict(mp_prof)
+
     def get_mp_pipeline_insights(self) -> dict[str, Any]:
-        """Tool #15 (Admin Global ONLY): MoviePilot annual transfer/download/subscribe & watch conversion."""
+        """Tool #15 (Admin Global ONLY): MoviePilot annual transfer/download/subscribe, PT growth & supply-demand impact."""
         assert self.scope == "global" and self._global_data is not None
         mp_ops = self._global_data.get("mp_ops")
         if not isinstance(mp_ops, dict) or not mp_ops.get("has_data"):

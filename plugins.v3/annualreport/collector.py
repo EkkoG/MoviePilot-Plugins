@@ -14,6 +14,7 @@ import base64
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -189,6 +190,20 @@ class EmbyReportClient:
             "name": str(info.get("ServerName") or "Emby"),
             "version": str(info.get("Version") or ""),
         }
+
+    def get_users(self) -> List[Dict[str, Any]]:
+        """Lightweight fetch of active (non-disabled) Emby users."""
+        raw_users = self._get_json("/emby/Users")
+        return [
+            {
+                "id": str(u.get("Id") or ""),
+                "name": str(u.get("Name") or ""),
+                "is_admin": bool((u.get("Policy") or {}).get("IsAdministrator")),
+                "last_activity": u.get("LastActivityDate") or "",
+            }
+            for u in (raw_users if isinstance(raw_users, list) else [])
+            if isinstance(u, dict) and u.get("Id") and not (u.get("Policy") or {}).get("IsDisabled")
+        ]
 
     def collect_main_snapshot(
         self,
@@ -658,31 +673,763 @@ def _detect_torrent_quality_flags(torrent_name: str) -> List[str]:
     return flags
 
 
+def _public_supply_bucket(raw_source: str, is_self: bool = False) -> str:
+    """Privacy-safe supply channel bucket for personal reports (no cross-user private leaks)."""
+    if is_self:
+        return "本人点片 / 订阅"
+    s = (raw_source or "").strip()
+    if not s:
+        return "自动规则"
+    sl = s.lower()
+    if sl == "admin" or s == "手动下单":
+        return "管理员手动下单"
+    if "豆瓣" in s and "想看" in s:
+        return "豆瓣想看同步"
+    if "豆瓣" in s:
+        return "豆瓣榜单"
+    if "猫眼" in s:
+        return "猫眼订阅"
+    if "智能淘片" in s:
+        return "智能淘片"
+    if "订阅助手" in s:
+        return "订阅助手"
+    if "rss" in sl:
+        return "RSS 订阅"
+    return "片库成员点片"
+
+
+_USER_SETTING_IDENTITY_KEYS = (
+    "nickname",
+    "telegram_userid",
+    "wechat_userid",
+    "discord_userid",
+    "slack_userid",
+    "vocechat_userid",
+    "synologychat_userid",
+)
+
+
+def parse_user_identity_map(raw_map: str) -> Dict[str, List[str]]:
+    """Parse multi-line admin mapping `emby_user = mp_user, wechat_id, douban_alias`.
+
+    Returns `{emby_user_lower: [alias1, alias2, ...]}`.
+    """
+    result: Dict[str, List[str]] = {}
+    for raw_line in str(raw_map or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        sep = "=" if "=" in line else (":" if ":" in line else ("：" if "：" in line else None))
+        if not sep:
+            continue
+        left, right = line.split(sep, 1)
+        emby_key = left.strip().lower()
+        if not emby_key:
+            continue
+        aliases = [
+            tok.strip()
+            for tok in re.split(r"[,，;；]+", right)
+            if tok and tok.strip()
+        ]
+        if aliases:
+            bucket = result.setdefault(emby_key, [])
+            for a in aliases:
+                if a not in bucket:
+                    bucket.append(a)
+    return result
+
+
+_SYSTEM_MP_SOURCES = {
+    "猫眼订阅",
+    "豆瓣榜单",
+    "豆瓣想看",
+    "订阅助手",
+    "订阅助手-ekko修改版",
+    "智能淘片",
+    "rss订阅",
+    "自动规则",
+    "手动下单",
+}
+
+
+def emby_identity_field_key(emby_user: str) -> str:
+    """Deterministic ASCII config key for per-Emby-user VCombobox mapping."""
+    digest = hashlib.sha1((emby_user or "").strip().casefold().encode("utf-8")).hexdigest()[:8]
+    return f"idmap_{digest}"
+
+
+def _extract_combobox_aliases(raw_val: Any) -> List[str]:
+    """Normalize VCombobox multiple values (strings or {title, value} dicts) into clean strings."""
+    if raw_val is None:
+        return []
+    items = raw_val if isinstance(raw_val, (list, tuple, set)) else [raw_val]
+    out: List[str] = []
+    for it in items:
+        if isinstance(it, dict):
+            s = str(it.get("value") or it.get("title") or "").strip()
+        else:
+            s = str(it or "").strip()
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+def _mask_actor_label(raw_actor: str) -> str:
+    """Mask raw Telegram numeric IDs / WeChat IDs before sending to external LLM or HTML."""
+    s = (raw_actor or "").strip()
+    if len(s) <= 2:
+        return "*" * len(s)
+    if len(s) <= 5:
+        return f"{s[0]}***{s[-1]}"
+    return f"{s[:2]}***{s[-2:]}"
+
+
+def merge_identity_mappings(
+    emby_users: List[str],
+    idmap_fields: Optional[Dict[str, Any]] = None,
+    raw_text_map: str = "",
+) -> Dict[str, List[str]]:
+    """Merge per-user VCombobox selections (`idmap_<hash>`) with legacy text `user_identity_map`.
+
+    Returns structured `{emby_user_casefold: [alias1, ...]}` without lossy re-joining/splitting.
+    """
+    merged: Dict[str, List[str]] = parse_user_identity_map(raw_text_map)
+    fields = idmap_fields if isinstance(idmap_fields, dict) else {}
+    for eu in emby_users:
+        key = emby_identity_field_key(eu)
+        selected = _extract_combobox_aliases(fields.get(key))
+        if not selected:
+            continue
+        el = eu.strip().casefold()
+        bucket = merged.setdefault(el, [])
+        for s in reversed(selected):
+            if s in bucket:
+                bucket.remove(s)
+            bucket.insert(0, s)
+    return {k: v for k, v in sorted(merged.items()) if v}
+
+
+def _load_mp_auxiliary_tables(year: int) -> Dict[str, Any]:
+    """Read-only load of MoviePilot User, ChannelAuthorization, SiteUserData, Message, and AgentChat via host UoW.
+
+    Strictly selects non-secret columns only; gracefully degrades to empty dicts outside MP host.
+    """
+    out: Dict[str, Any] = {
+        "mp_users": [],
+        "channel_auths": [],
+        "site_userdata_rows": [],
+        "inbound_messages": [],
+        "outbound_message_count": 0,
+        "agent_chats": [],
+    }
+    try:
+        from sqlalchemy import func, select
+        from app.db.uow import run_sync_transaction
+    except Exception:
+        return out
+
+    y_start_day = f"{year}-01-01"
+    y_end_day = f"{year}-12-31"
+    y_start_ts = f"{year}-01-01 00:00:00"
+    y_end_ts = f"{year}-12-31 23:59:59"
+
+    # 1. MoviePilot users (strictly non-secret identity fields only)
+    try:
+        from app.db.models.user import User
+
+        def _q_users(db: Any) -> List[Dict[str, Any]]:
+            rows = db.execute(
+                select(User.id, User.name, User.is_active, User.is_superuser, User.settings)
+            ).all()
+            res: List[Dict[str, Any]] = []
+            for uid, uname, active, is_su, raw_settings in rows:
+                if not active or not uname:
+                    continue
+                settings_obj: Dict[str, Any] = {}
+                if isinstance(raw_settings, dict):
+                    settings_obj = raw_settings
+                elif isinstance(raw_settings, str) and raw_settings.strip():
+                    try:
+                        parsed = json.loads(raw_settings)
+                        if isinstance(parsed, dict):
+                            settings_obj = parsed
+                    except Exception:
+                        pass
+                safe_ids = {
+                    k: str(settings_obj.get(k) or "").strip()
+                    for k in _USER_SETTING_IDENTITY_KEYS
+                    if str(settings_obj.get(k) or "").strip()
+                }
+                res.append({
+                    "id": uid,
+                    "name": str(uname).strip(),
+                    "is_superuser": bool(is_su),
+                    "identities": safe_ids,
+                })
+            return res
+
+        out["mp_users"] = run_sync_transaction(_q_users)
+    except Exception:
+        pass
+
+    # 1b. Approved ChannelAuthorization bindings (Telegram / WeChat / Feishu / Slack etc.)
+    try:
+        from app.db.models.authorization import ChannelAuthorization
+
+        def _q_auths(db: Any) -> List[Dict[str, Any]]:
+            rows = db.execute(
+                select(
+                    ChannelAuthorization.channel,
+                    ChannelAuthorization.sender_id,
+                    ChannelAuthorization.display_name,
+                    ChannelAuthorization.role,
+                    ChannelAuthorization.user_id,
+                    ChannelAuthorization.linked_user_id,
+                    ChannelAuthorization.aliases,
+                ).where(ChannelAuthorization.status == "approved")
+            ).all()
+            res: List[Dict[str, Any]] = []
+            for ch, sid, dname, role, uid, luid, als in rows:
+                sid_s = str(sid or "").strip()
+                if not sid_s:
+                    continue
+                res.append({
+                    "channel": str(ch or "").strip(),
+                    "sender_id": sid_s,
+                    "display_name": str(dname or "").strip(),
+                    "role": str(role or "").strip(),
+                    "user_id": uid,
+                    "linked_user_id": luid,
+                    "aliases": [str(a).strip() for a in (als or []) if str(a or "").strip()] if isinstance(als, list) else [],
+                })
+            return res
+
+        out["channel_auths"] = run_sync_transaction(_q_auths)
+    except Exception:
+        pass
+
+    # 2. PT SiteUserData annual growth (filter out failed scrape rows with err_msg)
+    try:
+        from sqlalchemy import or_
+        from app.db.models.siteuserdata import SiteUserData
+
+        def _q_sites(db: Any) -> List[Dict[str, Any]]:
+            rows = db.execute(
+                select(
+                    SiteUserData.id,
+                    SiteUserData.domain,
+                    SiteUserData.name,
+                    SiteUserData.upload,
+                    SiteUserData.download,
+                    SiteUserData.ratio,
+                    SiteUserData.seeding,
+                    SiteUserData.seeding_size,
+                    SiteUserData.bonus,
+                    SiteUserData.updated_day,
+                )
+                .where(
+                    SiteUserData.updated_day >= y_start_day,
+                    SiteUserData.updated_day <= y_end_day,
+                    or_(SiteUserData.err_msg.is_(None), SiteUserData.err_msg == ""),
+                )
+                .order_by(SiteUserData.updated_day.asc(), SiteUserData.id.asc())
+            ).all()
+            return [
+                {
+                    "domain": str(r[1] or "").strip(),
+                    "name": str(r[2] or r[1] or "").strip(),
+                    "upload": float(r[3] or 0.0),
+                    "download": float(r[4] or 0.0),
+                    "ratio": float(r[5] or 0.0),
+                    "seeding": float(r[6] or 0.0),
+                    "seeding_size": float(r[7] or 0.0),
+                    "bonus": float(r[8] or 0.0),
+                    "updated_day": str(r[9] or "").strip(),
+                }
+                for r in rows
+                if r[1]
+            ]
+
+        out["site_userdata_rows"] = run_sync_transaction(_q_sites)
+    except Exception:
+        pass
+
+    # 3. Message history (inbound user bot requests action=0 + outbound notification total)
+    try:
+        from app.db.models.message import Message
+
+        def _q_msgs(db: Any) -> Tuple[List[Dict[str, Any]], int]:
+            in_rows = db.execute(
+                select(Message.userid, Message.channel, Message.reg_time)
+                .where(
+                    Message.action == 0,
+                    Message.reg_time >= y_start_ts,
+                    Message.reg_time <= y_end_ts,
+                )
+            ).all()
+            out_cnt = db.execute(
+                select(func.count(Message.id))
+                .where(
+                    Message.action == 1,
+                    Message.reg_time >= y_start_ts,
+                    Message.reg_time <= y_end_ts,
+                )
+            ).scalar() or 0
+            return (
+                [
+                    {
+                        "userid": str(r[0] or "").strip(),
+                        "channel": str(r[1] or "").strip(),
+                        "reg_time": str(r[2] or "").strip(),
+                    }
+                    for r in in_rows
+                    if str(r[0] or "").strip()
+                ],
+                int(out_cnt),
+            )
+
+        in_msgs, out_cnt = run_sync_transaction(_q_msgs)
+        out["inbound_messages"] = in_msgs
+        out["outbound_message_count"] = out_cnt
+    except Exception:
+        pass
+
+    # 4. AgentChat sessions (MoviePilot v3 native AI agent interactions)
+    try:
+        from app.db.models.agentchat import AgentChat
+
+        def _q_chats(db: Any) -> List[Dict[str, Any]]:
+            rows = db.execute(
+                select(AgentChat.username, AgentChat.channel, AgentChat.created_at)
+                .where(
+                    AgentChat.created_at >= y_start_ts,
+                    AgentChat.created_at <= y_end_ts,
+                )
+            ).all()
+            return [
+                {
+                    "username": str(r[0] or "").strip(),
+                    "channel": str(r[1] or "").strip(),
+                    "created_at": str(r[2] or "").strip(),
+                }
+                for r in rows
+                if str(r[0] or "").strip()
+            ]
+
+        out["agent_chats"] = run_sync_transaction(_q_chats)
+    except Exception:
+        pass
+
+    return out
+
+
+def discover_mp_identity_options(
+    year: int,
+    *,
+    aux_override: Optional[Dict[str, Any]] = None,
+    extra_requesters: Optional[List[Tuple[str, int]]] = None,
+) -> List[Dict[str, str]]:
+    """Build rich labeled dropdown options (`[{title, value}]`) of all real MoviePilot identities.
+
+    Sources combined and deduplicated (case-insensitive on `value`):
+    1. MoviePilot local users (`user` table)
+    2. Approved channel authorizations (`channelauthorization` & `channel_*` users)
+    3. Douban wishlist aliases (`豆瓣[...]想看` from subscribe / subscribehistory / downloadhistory)
+    4. Active WeChat / TG bot & download requesters (`message(action=0)` & `downloadhistory`)
+    """
+    aux = aux_override if isinstance(aux_override, dict) else _load_mp_auxiliary_tables(year)
+    options: List[Dict[str, str]] = []
+    seen_low: set[str] = set()
+
+    def _add(val: str, label: str) -> None:
+        v = str(val or "").strip()
+        if not v:
+            return
+        vl = v.lower()
+        if vl in seen_low or vl in _SYSTEM_MP_SOURCES:
+            return
+        seen_low.add(vl)
+        options.append({"title": label, "value": v})
+
+    # 1. Local MP user accounts
+    for u in aux.get("mp_users") or []:
+        name = str(u.get("name") or "").strip()
+        ids = u.get("identities") or {}
+        if not name or name.startswith("channel_"):
+            continue
+        extra_bits: List[str] = []
+        if u.get("is_superuser"):
+            extra_bits.append("管理员")
+        if ids.get("telegram_userid"):
+            extra_bits.append(f"TG:{ids['telegram_userid']}")
+        if ids.get("wechat_userid"):
+            extra_bits.append(f"微信:{ids['wechat_userid']}")
+        suffix = f"（MP 账号 · {' / '.join(extra_bits)}）" if extra_bits else "（MP 账号）"
+        _add(name, f"{name}{suffix}")
+
+    # 2. Approved ChannelAuthorization senders & channel_* bound users
+    for ca in aux.get("channel_auths") or []:
+        sid = str(ca.get("sender_id") or "").strip()
+        ch = str(ca.get("channel") or "渠道").strip()
+        dname = str(ca.get("display_name") or "").strip()
+        note = f"{ch}授权" + (f" · {dname}" if dname and dname.lower() != sid.lower() else "")
+        _add(sid, f"{sid}（{note}）")
+        for al in ca.get("aliases") or []:
+            _add(al, f"{al}（{ch}别名）")
+
+    for u in aux.get("mp_users") or []:
+        name = str(u.get("name") or "").strip()
+        if not name.startswith("channel_"):
+            continue
+        ids = u.get("identities") or {}
+        if ids.get("wechat_userid"):
+            _add(ids["wechat_userid"], f"{ids['wechat_userid']}（微信渠道）")
+        if ids.get("telegram_userid"):
+            _add(ids["telegram_userid"], f"{ids['telegram_userid']}（Telegram 渠道）")
+
+    # 3. Query Douban wishlists & human download/subscribe requesters directly from MP DB (fast GROUP BY)
+    douban_counts: Counter = Counter()
+    dl_actor_counts: Counter = Counter()
+    if extra_requesters is not None:
+        for actor, cnt in extra_requesters:
+            a = str(actor or "").strip()
+            if not a:
+                continue
+            if a.startswith("豆瓣[") and a.endswith("]想看"):
+                douban_counts[a] += int(cnt or 1)
+            else:
+                dl_actor_counts[a] += int(cnt or 1)
+    elif aux_override is None:
+        try:
+            from sqlalchemy import func, select
+            from app.db.uow import run_sync_transaction
+            from app.db.models.downloadhistory import DownloadHistory
+            from app.db.models.subscribe import Subscribe
+            from app.db.models.subscribehistory import SubscribeHistory
+
+            y_start = f"{year}-01-01"
+
+            def _q_req_actors(db: Any) -> Tuple[List[Tuple[str, int]], List[Tuple[str, int]]]:
+                db_rows: List[Tuple[str, int]] = []
+                act_rows: List[Tuple[str, int]] = []
+                for model, col in (
+                    (Subscribe, Subscribe.username),
+                    (SubscribeHistory, SubscribeHistory.username),
+                    (DownloadHistory, DownloadHistory.username),
+                    (DownloadHistory, DownloadHistory.userid),
+                ):
+                    stmt = select(col, func.count()).where(col.is_not(None), col != "")
+                    if hasattr(model, "date") and model is not Subscribe:
+                        stmt = stmt.where(model.date >= y_start)
+                    for val, cnt in db.execute(stmt.group_by(col)).all():
+                        vs = str(val or "").strip()
+                        if not vs:
+                            continue
+                        if vs.startswith("豆瓣[") and vs.endswith("]想看"):
+                            db_rows.append((vs, int(cnt or 0)))
+                        else:
+                            act_rows.append((vs, int(cnt or 0)))
+                return db_rows, act_rows
+
+            db_r, act_r = run_sync_transaction(_q_req_actors)
+            for k, c in db_r:
+                douban_counts[k] += c
+            for k, c in act_r:
+                dl_actor_counts[k] += c
+        except Exception:
+            pass
+
+    for dname, cnt in douban_counts.most_common(20):
+        _add(dname, f"{dname}（豆瓣想看 · {cnt} 次）")
+
+    # 4. Inbound WeChat / TG bot interactions + non-system download actors
+    bot_counts: Counter = Counter()
+    bot_channel: Dict[str, str] = {}
+    for m in aux.get("inbound_messages") or []:
+        uid = str(m.get("userid") or "").strip()
+        if uid:
+            bot_counts[uid] += 1
+            if m.get("channel") and uid not in bot_channel:
+                bot_channel[uid] = str(m["channel"]).strip()
+
+    for uid, cnt in bot_counts.most_common(20):
+        ch = bot_channel.get(uid) or "消息"
+        _add(uid, f"{uid}（{ch}互动 · {cnt} 次）")
+
+    for actor, cnt in dl_actor_counts.most_common(20):
+        _add(actor, f"{actor}（点片 / 订阅 · {cnt} 次）")
+
+    return options
+
+
+def discover_mp_identities_preview(year: int) -> Dict[str, List[str]]:
+    """Lightweight discovery of MP users and active requester aliases for plugin config hints."""
+    opts = discover_mp_identity_options(year)
+    return {
+        "mp_users": [o["value"] for o in opts[:12]],
+        "bot_users": [],
+    }
+
+
+def _compute_pt_growth(site_rows: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not site_rows:
+        return None
+    by_domain: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for r in site_rows:
+        dom = r.get("domain")
+        if dom:
+            by_domain[dom].append(r)
+
+    per_site: List[Dict[str, Any]] = []
+    tot_up_delta = 0.0
+    tot_dl_delta = 0.0
+    tot_seeding = 0
+    tot_seeding_bytes = 0.0
+
+    for dom, rows in by_domain.items():
+        # Filter out failed scrape rows (non-empty err_msg) and sort chronologically
+        valid_rows = [
+            r for r in rows
+            if not str(r.get("err_msg") or "").strip()
+        ]
+        if not valid_rows:
+            continue
+        valid_rows.sort(key=lambda r: str(r.get("updated_day") or ""))
+        # Skip all-zero glitch rows if positive traffic/seeding rows exist for this site
+        positive_rows = [
+            r for r in valid_rows
+            if any(float(r.get(k) or 0.0) > 0.0 for k in ("upload", "download", "seeding", "seeding_size"))
+        ]
+        if positive_rows:
+            valid_rows = positive_rows
+        first_r = valid_rows[0]
+        last_r = valid_rows[-1]
+        up_d = max(0.0, float(last_r.get("upload") or 0.0) - float(first_r.get("upload") or 0.0))
+        dl_d = max(0.0, float(last_r.get("download") or 0.0) - float(first_r.get("download") or 0.0))
+        seed_n = int(round(float(last_r.get("seeding") or 0.0)))
+        seed_b = max(0.0, float(last_r.get("seeding_size") or 0.0))
+        ratio = round(float(last_r.get("ratio") or 0.0), 2)
+        tot_up_delta += up_d
+        tot_dl_delta += dl_d
+        tot_seeding += seed_n
+        tot_seeding_bytes += seed_b
+        per_site.append({
+            "domain": dom,
+            "name": last_r.get("name") or dom,
+            "upload_delta_tb": round(up_d / (1024 ** 4), 2),
+            "upload_delta_gb": round(up_d / (1024 ** 3), 1),
+            "download_delta_tb": round(dl_d / (1024 ** 4), 2),
+            "seeding_count": seed_n,
+            "seeding_tb": round(seed_b / (1024 ** 4), 2),
+            "ratio": ratio,
+            "span_days": f"{first_r.get('updated_day', '')}..{last_r.get('updated_day', '')}",
+        })
+
+    if not per_site:
+        return None
+    up_tb = round(tot_up_delta / (1024 ** 4), 2)
+    dl_tb = round(tot_dl_delta / (1024 ** 4), 2)
+    seed_tb = round(tot_seeding_bytes / (1024 ** 4), 2)
+    top_upload = [
+        s for s in sorted(per_site, key=lambda x: x["upload_delta_gb"], reverse=True)
+        if s["upload_delta_gb"] >= 1.0
+    ][:6]
+    top_seeding = [
+        s for s in sorted(per_site, key=lambda x: x["seeding_tb"], reverse=True)
+        if s["seeding_count"] > 0
+    ][:6]
+    return {
+        "has_data": True,
+        "sites_count": len(per_site),
+        "upload_delta_tb": up_tb,
+        "upload_label": f"+{up_tb} TB" if up_tb >= 1.0 else f"+{round(tot_up_delta / (1024 ** 3), 1)} GB",
+        "download_delta_tb": dl_tb,
+        "download_label": f"+{dl_tb} TB" if dl_tb >= 1.0 else f"+{round(tot_dl_delta / (1024 ** 3), 1)} GB",
+        "seeding_count": tot_seeding,
+        "seeding_tb": seed_tb,
+        "seeding_label": f"{seed_tb} TB" if seed_tb >= 1.0 else f"{round(tot_seeding_bytes / (1024 ** 3), 1)} GB",
+        "top_upload_sites": top_upload,
+        "top_seeding_sites": top_seeding,
+    }
+
+
+def _build_identity_graph(
+    emby_users: List[str],
+    mp_users: List[Dict[str, Any]],
+    user_identity_map: Any = "",
+    channel_auths: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[Dict[str, set[str]], Dict[str, str], Dict[str, str], Dict[str, Dict[str, Any]]]:
+    """Resolve Emby user <-> MoviePilot user & alias graph.
+
+    Security & Determinism Guarantees:
+    - Manual mappings (Pass 1) take precedence and claim aliases/MP users exclusively (first-claimer wins,
+      preventing two Emby users from silently sharing the same push target or MP login).
+    - Pass 2 auto-matching skips MP-user attachment for any Emby user already explicitly mapped in Pass 1,
+      so an Emby user bound to a different MP user cannot be hijacked by a same-name MP account.
+    - Approved `ChannelAuthorization` senders populate push contacts even when not linked to a local MP `User`.
+    """
+    if isinstance(user_identity_map, dict):
+        manual_map = {
+            str(k).strip().casefold(): [str(a).strip() for a in (v or []) if str(a or "").strip()]
+            for k, v in user_identity_map.items()
+            if str(k or "").strip()
+        }
+    else:
+        manual_map = {
+            k.strip().casefold(): v
+            for k, v in parse_user_identity_map(str(user_identity_map or "")).items()
+        }
+
+    mp_by_name: Dict[str, Dict[str, Any]] = {}
+    mp_by_channel_id: Dict[str, Dict[str, Any]] = {}
+    for mu in mp_users:
+        mname = str(mu.get("name") or "").strip()
+        if not mname:
+            continue
+        mp_by_name[mname.casefold()] = mu
+        for v in (mu.get("identities") or {}).values():
+            if v:
+                mp_by_channel_id.setdefault(str(v).strip().casefold(), mu)
+
+    # Index approved ChannelAuthorization sender_id -> (channel_low, original_sender_id, aliases)
+    auth_sender_index: Dict[str, Tuple[str, str, List[str]]] = {}
+    for ca in channel_auths or []:
+        sid = str(ca.get("sender_id") or "").strip()
+        ch_low = str(ca.get("channel") or "").strip().lower()
+        als = [str(a).strip() for a in (ca.get("aliases") or []) if str(a or "").strip()]
+        if sid:
+            auth_sender_index.setdefault(sid.casefold(), (ch_low, sid, als))
+            for a in als:
+                auth_sender_index.setdefault(a.casefold(), (ch_low, sid, als))
+
+    emby_aliases: Dict[str, set[str]] = {}
+    alias_to_emby: Dict[str, str] = {}
+    mp_user_to_emby: Dict[str, str] = {}
+    emby_to_mp_contact: Dict[str, Dict[str, Any]] = {}
+    manually_configured: set[str] = set()
+
+    def _claim_alias(emby_u: str, raw_alias: str) -> bool:
+        al = str(raw_alias or "").strip().casefold()
+        if not al:
+            return False
+        if al in alias_to_emby:
+            return alias_to_emby[al] == emby_u
+        alias_to_emby[al] = emby_u
+        emby_aliases.setdefault(emby_u, set()).add(al)
+        return True
+
+    def _attach_channel_sender(emby_u: str, al_cf: str) -> None:
+        info = auth_sender_index.get(al_cf)
+        if not info:
+            return
+        ch_low, sid, als = info
+        if not _claim_alias(emby_u, sid):
+            return
+        for a in als:
+            _claim_alias(emby_u, a)
+        contact = emby_to_mp_contact.setdefault(
+            emby_u, {"mp_user": "", "telegram_userid": "", "wechat_userid": "", "aliases": []}
+        )
+        if "telegram" in ch_low and not contact["telegram_userid"]:
+            contact["telegram_userid"] = sid
+        elif ("wechat" in ch_low or "微信" in ch_low) and not contact["wechat_userid"]:
+            contact["wechat_userid"] = sid
+
+    def _attach_mp_user(emby_u: str, mu: Dict[str, Any]) -> bool:
+        mname = str(mu.get("name") or "").strip()
+        ml = mname.casefold()
+        if ml in mp_user_to_emby and mp_user_to_emby[ml] != emby_u:
+            # Already claimed exclusively by another Emby user
+            return False
+        mp_user_to_emby[ml] = emby_u
+        if not mname.startswith("channel_"):
+            _claim_alias(emby_u, mname)
+        ids = mu.get("identities") or {}
+        for v in ids.values():
+            if v:
+                _claim_alias(emby_u, v)
+        contact = emby_to_mp_contact.setdefault(
+            emby_u, {"mp_user": "", "telegram_userid": "", "wechat_userid": "", "aliases": []}
+        )
+        if mname and not mname.startswith("channel_") and not contact["mp_user"]:
+            contact["mp_user"] = mname
+        if ids.get("telegram_userid") and not contact["telegram_userid"]:
+            contact["telegram_userid"] = ids["telegram_userid"]
+        if ids.get("wechat_userid") and not contact["wechat_userid"]:
+            contact["wechat_userid"] = ids["wechat_userid"]
+        return True
+
+    # Pass 1: explicit admin configuration (highest priority, exclusive claim)
+    for emby_u in emby_users:
+        el = emby_u.strip().casefold()
+        emby_aliases.setdefault(emby_u, set())
+        explicit_aliases = manual_map.get(el) or []
+        if explicit_aliases:
+            manually_configured.add(emby_u)
+        for raw_a in explicit_aliases:
+            if not _claim_alias(emby_u, raw_a):
+                continue
+            al = raw_a.strip().casefold()
+            if not raw_a.startswith("豆瓣["):
+                _claim_alias(emby_u, f"豆瓣[{raw_a}]想看")
+            if al in mp_by_name:
+                _attach_mp_user(emby_u, mp_by_name[al])
+            elif al in mp_by_channel_id:
+                _attach_mp_user(emby_u, mp_by_channel_id[al])
+            _attach_channel_sender(emby_u, al)
+
+    # Pass 2: automatic matching by Emby username == MP user.name / channel ID (only for non-manually-bound users)
+    for emby_u in emby_users:
+        el = emby_u.strip().casefold()
+        _claim_alias(emby_u, emby_u)
+        _claim_alias(emby_u, f"豆瓣[{emby_u}]想看")
+        if emby_u in manually_configured:
+            continue
+        if el in mp_by_name:
+            _attach_mp_user(emby_u, mp_by_name[el])
+        elif el in mp_by_channel_id:
+            _attach_mp_user(emby_u, mp_by_channel_id[el])
+        _attach_channel_sender(emby_u, el)
+
+    for emby_u, contact in emby_to_mp_contact.items():
+        contact["aliases"] = sorted(emby_aliases.get(emby_u) or set())
+
+    return emby_aliases, alias_to_emby, mp_user_to_emby, emby_to_mp_contact
+
+
 def collect_mp_ops_stats(
     year: int,
     *,
     watched_titles: Optional[set[str]] = None,
     watched_first_dates: Optional[Dict[str, str]] = None,
+    emby_users: Optional[List[str]] = None,
+    per_user_watched: Optional[Dict[str, Dict[str, Any]]] = None,
+    user_identity_map: Any = "",
+    aux_data_override: Optional[Dict[str, Any]] = None,
     stop_event: Optional[threading.Event] = None,
     max_pages: int = 120,
 ) -> Optional[Dict[str, Any]]:
-    """Aggregate MoviePilot's rich 2026 operational telemetry via `app.sdk.queries`.
+    """Aggregate MoviePilot's rich operational + per-user identity-linked telemetry.
 
     Includes:
     - Auto-transfer volume (TB/GB), success rate, monthly rhythm, heaviest disk-hog works
-    - Download source channel attribution & real Emby watch conversion rate (e.g. 智能淘片 vs 猫眼订阅 vs 豆瓣想看 vs 手动下单)
-    - Top PT site contribution & 4K / DV / HDR / REMUX quality obsession profile
-    - Median ingest-to-first-watch latency & untouched backlog samples
+    - Download source channel attribution & real Emby watch conversion rate
+    - Top PT site contribution, 4K/DV/HDR/REMUX quality obsession, AND PT SiteUserData annual growth
+    - Per-user Emby <-> MoviePilot closure: personal request fulfillment rate, abandoned wishlists,
+      fastest request-to-watch, hitchhiking vs self-ordered ratio, community influence (带货力),
+      WeChat/TG bot interactions, active subscriptions, and MP-user self-service lookup index
     """
     try:
         from app.sdk.queries import (
             DownloadHistoryFilter,
             MAX_QUERY_PAGE_SIZE,
             QueryPageRequest,
+            SubscriptionFilter,
             SubscriptionHistoryFilter,
             TransferHistoryFilter,
             list_download_history,
             list_subscription_history,
+            list_subscriptions,
             list_transfer_history,
         )
     except Exception:
@@ -720,12 +1467,58 @@ def collect_mp_ops_stats(
     downloads = _paginated_scan_year(list_download_history, DownloadHistoryFilter(), min(60, max_pages))
     sub_hist = _paginated_scan_year(list_subscription_history, SubscriptionHistoryFilter(), min(30, max_pages))
 
+    active_subs: List[Any] = []
+    try:
+        for pno in range(1, 11):
+            if stop_event is not None and stop_event.is_set():
+                break
+            page = list_subscriptions(SubscriptionFilter(), QueryPageRequest(page=pno, count=MAX_QUERY_PAGE_SIZE))
+            batch = list(getattr(page, "items", None) or [])
+            if not batch:
+                break
+            active_subs.extend(batch)
+            if not getattr(page, "has_next", False):
+                break
+    except Exception:
+        active_subs = []
+
+    aux = aux_data_override if isinstance(aux_data_override, dict) else _load_mp_auxiliary_tables(year)
+    mp_users = [dict(u) for u in (aux.get("mp_users") or [])]
+    # Enrich mp_users identities with approved ChannelAuthorization sender_ids (for both matching & push)
+    mp_by_id = {u.get("id"): u for u in mp_users if u.get("id") is not None}
+    for ca in aux.get("channel_auths") or []:
+        sid = str(ca.get("sender_id") or "").strip()
+        ch_low = str(ca.get("channel") or "").strip().lower()
+        if not sid:
+            continue
+        target_u = mp_by_id.get(ca.get("linked_user_id")) or mp_by_id.get(ca.get("user_id"))
+        if target_u is not None:
+            ids = dict(target_u.get("identities") or {})
+            if "telegram" in ch_low and not ids.get("telegram_userid"):
+                ids["telegram_userid"] = sid
+            elif ("wechat" in ch_low or "微信" in ch_low) and not ids.get("wechat_userid"):
+                ids["wechat_userid"] = sid
+            target_u["identities"] = ids
+    inbound_messages = list(aux.get("inbound_messages") or [])
+    outbound_msg_count = int(aux.get("outbound_message_count") or 0)
+    agent_chats = list(aux.get("agent_chats") or [])
+    pt_growth = _compute_pt_growth(list(aux.get("site_userdata_rows") or []))
+
+    emby_user_list = list(emby_users or (list((per_user_watched or {}).keys())))
+    emby_aliases, alias_to_emby, mp_user_to_emby, emby_to_mp_contact = _build_identity_graph(
+        emby_user_list,
+        mp_users,
+        user_identity_map,
+        channel_auths=list(aux.get("channel_auths") or []),
+    )
+
     tr_count = 0
     tr_success = 0
     tr_bytes = 0
     tr_titles: set[str] = set()
     tr_earliest_date: Dict[str, str] = {}
     tr_title_bytes: Counter = Counter()
+    tr_title_bytes_low: Counter = Counter()
     tr_title_files: Counter = Counter()
     tr_title_cat: Dict[str, str] = {}
     tr_by_cat: Counter = Counter()
@@ -744,13 +1537,14 @@ def collect_mp_ops_stats(
         tr_by_cat[cat] += 1
         dstr = _extract_date_str(getattr(it, "date", None))
         if title:
+            tlow = title.lower()
             tr_titles.add(title)
             if sz > 0:
                 tr_title_bytes[title] += sz
+                tr_title_bytes_low[tlow] += sz
             tr_title_files[title] += 1
             tr_title_cat.setdefault(title, cat)
             if dstr:
-                tlow = title.lower()
                 if tlow not in tr_earliest_date or dstr < tr_earliest_date[tlow]:
                     tr_earliest_date[tlow] = dstr
         if dstr:
@@ -764,17 +1558,57 @@ def collect_mp_ops_stats(
     quality_hits: Counter = Counter()
     dl_named_total = 0
 
+    # Per-title & per-requester provenance for Emby <-> MP user closure
+    title_raw_requesters: Dict[str, set[str]] = defaultdict(set)
+    title_emby_owners: Dict[str, set[str]] = defaultdict(set)
+    title_display_name: Dict[str, str] = {}
+    title_req_date: Dict[str, str] = {}
+    emby_dl_counts: Counter = Counter()
+    emby_sub_counts: Counter = Counter()
+    emby_req_titles: Dict[str, set[str]] = defaultdict(set)
+    requester_titles_all: Dict[str, set[str]] = defaultdict(set)
+    detected_requester_counter: Counter = Counter()
+
+    def _resolve_emby_owner(raw_username: Any, raw_userid: Any = None) -> Optional[str]:
+        for cand in (raw_userid, raw_username):
+            cs = str(cand or "").strip().lower()
+            if cs and cs in alias_to_emby:
+                return alias_to_emby[cs]
+        return None
+
     for it in downloads:
         dl_count += 1
         site = str(getattr(it, "torrent_site", None) or "").strip()
         if site:
             dl_sites[site] += 1
         title = str(getattr(it, "title", None) or "").strip()
-        src_lbl = _normalize_source_label(getattr(it, "username", None))
+        raw_u = str(getattr(it, "username", None) or "").strip()
+        raw_uid = str(getattr(it, "userid", None) or "").strip()
+        src_lbl = _normalize_source_label(raw_u or raw_uid)
         source_dl_counts[src_lbl] += 1
+        if raw_u:
+            detected_requester_counter[raw_u] += 1
+        if raw_uid and raw_uid != raw_u:
+            detected_requester_counter[raw_uid] += 1
+
+        owner_emby = _resolve_emby_owner(raw_u, raw_uid)
+        if owner_emby:
+            emby_dl_counts[owner_emby] += 1
+
+        dstr = _extract_date_str(getattr(it, "date", None))
         if title:
+            tlow = title.lower()
             dl_titles.add(title)
+            title_display_name.setdefault(tlow, title)
             source_titles[src_lbl].add(title)
+            title_raw_requesters[tlow].add(raw_u or raw_uid or src_lbl)
+            requester_titles_all[src_lbl].add(title)
+            if dstr and (tlow not in title_req_date or dstr < title_req_date[tlow]):
+                title_req_date[tlow] = dstr
+            if owner_emby:
+                title_emby_owners[tlow].add(owner_emby)
+                emby_req_titles[owner_emby].add(title)
+
         tname = str(getattr(it, "torrent_name", None) or "").strip()
         if tname:
             dl_named_total += 1
@@ -786,19 +1620,259 @@ def collect_mp_ops_stats(
     for it in sub_hist:
         sub_completed_count += 1
         name = str(getattr(it, "name", None) or "").strip()
+        raw_u = str(getattr(it, "username", None) or "").strip()
+        src_lbl = _normalize_source_label(raw_u)
+        if raw_u:
+            detected_requester_counter[raw_u] += 1
+        owner_emby = _resolve_emby_owner(raw_u)
+        if owner_emby:
+            emby_sub_counts[owner_emby] += 1
+        dstr = _extract_date_str(getattr(it, "date", None))
         if name:
+            tlow = name.lower()
             sub_titles.add(name)
+            title_display_name.setdefault(tlow, name)
+            title_raw_requesters[tlow].add(raw_u or src_lbl)
+            requester_titles_all[src_lbl].add(name)
+            if dstr and (tlow not in title_req_date or dstr < title_req_date[tlow]):
+                title_req_date[tlow] = dstr
+            if owner_emby:
+                title_emby_owners[tlow].add(owner_emby)
+                emby_req_titles[owner_emby].add(name)
 
-    if tr_count == 0 and dl_count == 0 and sub_completed_count == 0:
+    active_sub_by_emby: Dict[str, List[str]] = defaultdict(list)
+    for it in active_subs:
+        name = str(getattr(it, "name", None) or "").strip()
+        raw_u = str(getattr(it, "username", None) or "").strip()
+        owner_emby = _resolve_emby_owner(raw_u)
+        if owner_emby and name and name not in active_sub_by_emby[owner_emby]:
+            active_sub_by_emby[owner_emby].append(name)
+
+    if tr_count == 0 and dl_count == 0 and sub_completed_count == 0 and not pt_growth:
         return None
+
+    # Bot / WeChat / TG & AgentChat attribution
+    bot_msg_by_actor: Counter = Counter()
+    bot_msg_by_emby: Counter = Counter()
+    bot_hours_by_emby: Dict[str, Counter] = defaultdict(Counter)
+    for m in inbound_messages:
+        uid = m.get("userid") or ""
+        if not uid:
+            continue
+        bot_msg_by_actor[uid] += 1
+        detected_requester_counter[uid] += 1
+        owner_emby = alias_to_emby.get(uid.lower())
+        if owner_emby:
+            bot_msg_by_emby[owner_emby] += 1
+            rt = m.get("reg_time") or ""
+            if len(rt) >= 13 and rt[11:13].isdigit():
+                bot_hours_by_emby[owner_emby][int(rt[11:13])] += 1
+
+    agent_chat_by_emby: Counter = Counter()
+    for ch in agent_chats:
+        u = ch.get("username") or ""
+        owner_emby = alias_to_emby.get(u.lower())
+        if owner_emby:
+            agent_chat_by_emby[owner_emby] += 1
+
+    # Normalize per-user Emby watch maps for cross-analysis
+    user_watch_norm: Dict[str, Dict[str, Any]] = {}
+    title_viewers: Dict[str, Dict[str, float]] = defaultdict(dict)
+    for uname, uinfo in (per_user_watched or {}).items():
+        tnorm = {str(t).strip().lower() for t in (uinfo.get("titles") or set()) if t and str(t).strip()}
+        fd_norm = {
+            str(k).strip().lower(): str(v)
+            for k, v in (uinfo.get("first_dates") or {}).items()
+            if k and v
+        }
+        hb_norm = {
+            str(k).strip().lower(): float(v or 0.0)
+            for k, v in (uinfo.get("hours_by_title") or {}).items()
+            if k
+        }
+        user_watch_norm[uname] = {"titles": tnorm, "first_dates": fd_norm, "hours": hb_norm}
+        for tlow in tnorm:
+            title_viewers[tlow][uname] = hb_norm.get(tlow, 0.0)
 
     # Overall download/transfer -> Emby real watch conversion
     ingested_titles = tr_titles | dl_titles | sub_titles
+    ingested_norm = {t.strip().lower() for t in ingested_titles if t.strip()}
     watched_ingested = [t for t in ingested_titles if t.strip().lower() in watched_norm]
     untouched_ingested = [t for t in sorted(ingested_titles) if t.strip().lower() not in watched_norm]
     conv_pct = round(len(watched_ingested) / max(len(ingested_titles), 1) * 100.0, 1) if ingested_titles else 0.0
 
-    # Source-channel conversion breakdown (智能淘片 vs 猫眼订阅 vs 豆瓣想看 vs 手动下单)
+    # Per-user MoviePilot closure (strictly isolated per Emby user!)
+    per_user_mp: Dict[str, Dict[str, Any]] = {}
+    for uname in emby_user_list:
+        uw = user_watch_norm.get(uname) or {"titles": set(), "first_dates": {}, "hours": {}}
+        u_watched_set: set[str] = uw["titles"]
+        u_first_dates: Dict[str, str] = uw["first_dates"]
+        req_titles_orig = emby_req_titles.get(uname) or set()
+        req_low_map = {t.strip().lower(): t for t in req_titles_orig if t.strip()}
+        req_low_set = set(req_low_map.keys())
+        contact = emby_to_mp_contact.get(uname) or {}
+        mp_user_name = contact.get("mp_user") or ""
+        bot_cnt = int(bot_msg_by_emby.get(uname, 0))
+        agent_cnt = int(agent_chat_by_emby.get(uname, 0))
+        active_sub_list = active_sub_by_emby.get(uname) or []
+        linked = bool(mp_user_name or req_low_set or bot_cnt > 0 or agent_cnt > 0 or active_sub_list)
+
+        # Personal fulfillment: requested vs watched
+        self_watched_low = req_low_set & u_watched_set
+        abandoned_titles = [
+            req_low_map[tlow]
+            for tlow in sorted(req_low_set - u_watched_set)
+            if tlow in ingested_norm
+        ][:6]
+        fulfillment_pct = (
+            round(len(self_watched_low) / max(len(req_low_set), 1) * 100.0, 1)
+            if req_low_set
+            else None
+        )
+        req_bytes = sum(tr_title_bytes_low.get(tlow, 0) for tlow in req_low_set)
+
+        # Request/ingest -> personal first watch latency
+        u_latencies: List[Tuple[int, str]] = []
+        for tlow in self_watched_low:
+            play_d = u_first_dates.get(tlow)
+            base_d = tr_earliest_date.get(tlow) or title_req_date.get(tlow)
+            if play_d and base_d:
+                try:
+                    delta = (date.fromisoformat(play_d) - date.fromisoformat(base_d)).days
+                    if delta >= 0:
+                        u_latencies.append((delta, req_low_map[tlow]))
+                except ValueError:
+                    pass
+        u_latencies.sort(key=lambda x: x[0])
+        u_med_days = round(float(median([x[0] for x in u_latencies])), 1) if u_latencies else None
+        fastest_watch = (
+            {"title": u_latencies[0][1], "days": u_latencies[0][0]} if u_latencies else None
+        )
+
+        # Community impact (带货力): how much OTHER users watched what THIS user requested (aggregate only!)
+        co_watched_titles = 0
+        other_viewers_hours = 0.0
+        other_viewers_set: set[str] = set()
+        top_hit: Optional[Dict[str, Any]] = None
+        for tlow, orig_t in req_low_map.items():
+            viewers = title_viewers.get(tlow) or {}
+            others = {ou: oh for ou, oh in viewers.items() if ou != uname}
+            if others:
+                co_watched_titles += 1
+                oh_sum = sum(others.values())
+                other_viewers_hours += oh_sum
+                other_viewers_set.update(others.keys())
+                if top_hit is None or oh_sum > top_hit["other_hours"]:
+                    top_hit = {
+                        "title": orig_t,
+                        "other_hours": round(oh_sum, 1),
+                        "other_viewers": len(others),
+                    }
+
+        # Hitchhike vs self-ordered breakdown (computed for EVERY Emby user!)
+        mp_supplied_watched = u_watched_set & ingested_norm
+        self_ordered_watched = len(mp_supplied_watched & req_low_set)
+        hitchhiked_watched = max(0, len(mp_supplied_watched) - self_ordered_watched)
+        hitchhike_pct = (
+            round(hitchhiked_watched / max(len(mp_supplied_watched), 1) * 100.0, 1)
+            if mp_supplied_watched
+            else None
+        )
+        supply_buckets: Counter = Counter()
+        for tlow in mp_supplied_watched:
+            if tlow in req_low_set:
+                supply_buckets["本人点片 / 订阅"] += 1
+            else:
+                raw_reqs = title_raw_requesters.get(tlow) or set()
+                if raw_reqs:
+                    picked_bucket = _public_supply_bucket(sorted(raw_reqs)[0], is_self=False)
+                else:
+                    picked_bucket = "自动入库片源"
+                supply_buckets[picked_bucket] += 1
+
+        peak_bot_h = (
+            bot_hours_by_emby[uname].most_common(1)[0][0]
+            if bot_hours_by_emby.get(uname)
+            else None
+        )
+
+        has_personal_mp = bool(linked or len(mp_supplied_watched) >= 2)
+        if has_personal_mp:
+            per_user_mp[uname] = {
+                "has_data": True,
+                "linked": linked,
+                "mp_user": mp_user_name or None,
+                "requested_titles_count": len(req_low_set),
+                "download_count": int(emby_dl_counts.get(uname, 0)),
+                "subscribe_count": int(emby_sub_counts.get(uname, 0)),
+                "requested_gb": round(req_bytes / (1024 ** 3), 1),
+                "self_watched_count": len(self_watched_low),
+                "fulfillment_pct": fulfillment_pct,
+                "median_request_to_watch_days": u_med_days,
+                "fastest_watch": fastest_watch,
+                "abandoned_requests": abandoned_titles,
+                "shared_impact": {
+                    "co_watched_titles": co_watched_titles,
+                    "other_viewers_count": len(other_viewers_set),
+                    "other_viewers_hours": round(other_viewers_hours, 1),
+                    "top_hit": top_hit,
+                } if co_watched_titles > 0 else None,
+                "hitchhike": {
+                    "mp_supplied_watched": len(mp_supplied_watched),
+                    "self_ordered_watched": self_ordered_watched,
+                    "hitchhiked_watched": hitchhiked_watched,
+                    "hitchhike_pct": hitchhike_pct,
+                    "top_supply_sources": [
+                        {"source": k, "count": v} for k, v in supply_buckets.most_common(4)
+                    ],
+                } if mp_supplied_watched else None,
+                "bot_stats": {
+                    "inbound_messages": bot_cnt,
+                    "peak_hour": peak_bot_h,
+                    "agent_chat_sessions": agent_cnt,
+                } if (bot_cnt > 0 or agent_cnt > 0) else None,
+                "active_subscribe_count": len(active_sub_list),
+                "active_subscribe_samples": active_sub_list[:5],
+            }
+
+    # Global admin requester impact leaderboard (who orders, who watches, who drives server hours)
+    requester_impact: List[Dict[str, Any]] = []
+    # Merge requester groups: mapped Emby users + unmapped top MP sources
+    grouped_req_titles: Dict[str, set[str]] = defaultdict(set)
+    grouped_meta: Dict[str, Dict[str, Any]] = {}
+    for uname, tset in emby_req_titles.items():
+        if tset:
+            lbl = f"{uname}（MP 已绑定）"
+            grouped_req_titles[lbl].update(tset)
+            grouped_meta[lbl] = {"emby_user": uname, "linked": True}
+    for src_lbl, tset in requester_titles_all.items():
+        if not tset:
+            continue
+        # Skip raw aliases already merged into a mapped Emby user
+        if src_lbl.lower() in alias_to_emby or (src_lbl == "手动下单" and "admin" in alias_to_emby):
+            continue
+        grouped_req_titles[src_lbl].update(tset)
+        grouped_meta.setdefault(src_lbl, {"emby_user": None, "linked": False})
+
+    for lbl, tset in sorted(grouped_req_titles.items(), key=lambda kv: len(kv[1]), reverse=True)[:8]:
+        tlows = {t.strip().lower() for t in tset if t.strip()}
+        watched_by_all = [tl for tl in tlows if tl in watched_norm]
+        comm_hours = sum(sum((title_viewers.get(tl) or {}).values()) for tl in tlows)
+        meta = grouped_meta.get(lbl) or {}
+        eu = meta.get("emby_user")
+        self_w = len(tlows & (user_watch_norm.get(eu, {}).get("titles") or set())) if eu else None
+        requester_impact.append({
+            "label": lbl,
+            "linked": bool(meta.get("linked")),
+            "requested_titles": len(tlows),
+            "watched_by_all": len(watched_by_all),
+            "hit_rate_pct": round(len(watched_by_all) / max(len(tlows), 1) * 100.0, 1),
+            "self_watched": self_w,
+            "self_fulfillment_pct": round(self_w / max(len(tlows), 1) * 100.0, 1) if self_w is not None else None,
+            "community_hours": round(comm_hours, 1),
+        })
+
+    # Source-channel conversion breakdown
     source_channels = []
     for src_lbl, cnt in source_dl_counts.most_common(6):
         tset = source_titles.get(src_lbl) or set()
@@ -854,6 +1928,24 @@ def collect_mp_ops_stats(
     total_gb = round(tr_bytes / (1024 ** 3), 1) if tr_bytes > 0 else 0.0
     peak_m = tr_by_month.most_common(1)[0] if tr_by_month else None
 
+    bot_ops = (
+        {
+            "inbound_total": len(inbound_messages),
+            "outbound_total": outbound_msg_count,
+            "agent_chat_total": len(agent_chats),
+            "top_bot_requesters": [
+                {
+                    "actor": alias_to_emby.get(k.casefold()) or _mask_actor_label(k),
+                    "count": v,
+                    "emby_user": alias_to_emby.get(k.casefold()),
+                }
+                for k, v in bot_msg_by_actor.most_common(6)
+            ],
+        }
+        if (inbound_messages or outbound_msg_count or agent_chats)
+        else None
+    )
+
     return {
         "has_data": True,
         "year": year,
@@ -865,10 +1957,11 @@ def collect_mp_ops_stats(
         "volume_label": f"{total_tb} TB" if total_tb >= 1.0 else f"{total_gb} GB",
         "download_total": dl_count,
         "sub_completed_total": sub_completed_count,
+        "active_subscribe_total": len(active_subs),
         "ingested_unique_titles": len(ingested_titles),
         "watched_ingested_count": len(watched_ingested),
         "conversion_pct": conv_pct,
-        "untouched_pct": round(100.0 - conv_pct, 1),
+        "untouched_pct": round(100.0 - conv_pct, 1) if ingested_titles else 0.0,
         "untouched_samples": untouched_ingested[:8],
         "median_ingest_to_watch_days": med_latency,
         "sub_conversion_pct": sub_conv_pct,
@@ -879,4 +1972,15 @@ def collect_mp_ops_stats(
         "top_categories": [{"name": k, "count": v} for k, v in tr_by_cat.most_common(6)],
         "peak_ingest_month": {"month": peak_m[0], "count": peak_m[1]} if peak_m else None,
         "monthly_ingests": [{"month": m, "count": tr_by_month[m]} for m in range(1, 13)],
+        "pt_growth": pt_growth,
+        "requester_impact": requester_impact,
+        "bot_ops": bot_ops,
+        "linked_users_count": sum(1 for v in per_user_mp.values() if v.get("linked")),
+        "per_user_mp": per_user_mp,
+        "mp_user_to_emby": mp_user_to_emby,
+        "emby_to_mp_contact": emby_to_mp_contact,
+        "detected_aliases": [
+            k for k, _ in detected_requester_counter.most_common(30)
+            if k.strip().casefold() not in _SYSTEM_MP_SOURCES
+        ][:20],
     }
