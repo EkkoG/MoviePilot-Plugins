@@ -1388,7 +1388,7 @@ def test_v120_creators_theatrical_and_llm_brainstorm_verified_pipeline():
 
 
 def test_v130_activity_log_parser_and_manual_marked_vs_real_watch():
-    # 1. 中英文 Emby ActivityLog 播放日志解析
+    # 1. 中英文 Emby ActivityLog 播放日志解析（兼容 4.8 与 4.9/4.10/4.11+）
     assert prov_emby.parse_emby_activity_playback(
         {"Type": "VideoPlaybackStopped", "Name": "ciel 在 iPad 上停止播放 武林外传 - 邢捕头勇破杀鸡案"}
     ) == ("ciel", "武林外传 - 邢捕头勇破杀鸡案")
@@ -1396,16 +1396,31 @@ def test_v130_activity_log_parser_and_manual_marked_vs_real_watch():
         {"Type": "VideoPlayback", "Name": "Alice is playing Murder on the Orient Express on Apple TV"}
     ) == ("Alice", "Murder on the Orient Express")
     assert prov_emby.parse_emby_activity_playback(
+        {"Type": "playback.start", "Name": "compat_tester 在 CompatTestTV 上开始播放 “骗骗”喜欢你"}
+    ) == ("compat_tester", "“骗骗”喜欢你")
+    assert prov_emby.parse_emby_activity_playback(
+        {"Type": "playback.stop", "Name": "CompatTestTV 上 compat_tester 已停止播放 命运石之门 - S0, Ep1 - 横行跋扈的漫游廦"}
+    ) == ("compat_tester", "命运石之门 - S0, Ep1 - 横行跋扈的漫游廦")
+    assert prov_emby.parse_emby_activity_playback(
+        {"Type": "playback.stop", "Name": "alice 已在 Apple TV 上完成播放 沙丘"}
+    ) == ("alice", "沙丘")
+    assert prov_emby.parse_emby_activity_playback(
+        {"Type": "playback.stop", "Name": "bob 已經在 Infuse 停止播放 奧本海默"}
+    ) == ("bob", "奧本海默")
+    assert prov_emby.parse_emby_activity_playback(
+        {"Type": "playback.start", "Name": "Apple TV 上 alice 已停止播放 沙丘"}
+    ) is None
+    assert prov_emby.parse_emby_activity_playback(
         {"Type": "AuthenticationSucceeded", "Name": "ciel 已在 Emby 上被验证"}
     ) is None
 
-    # 1b. fetch_recent_playback_titles：多连字符剧名全前缀 + ItemId 直接命中 + 短日志保留期收窄 window_start
+    # 1b. fetch_recent_playback_titles：多连字符剧名全前缀 + Emby 4.10 playback.stop + ItemId 直接命中 + 忽略 "0" 占位符
     client = prov_emby.EmbyInventoryClient("http://127.0.0.1:8090", "secret-key")
     with patch.object(
         client,
         "_get_json",
         return_value={
-            "TotalRecordCount": 2,
+            "TotalRecordCount": 3,
             "Items": [
                 {
                     "Type": "VideoPlaybackStopped",
@@ -1413,6 +1428,13 @@ def test_v130_activity_log_parser_and_manual_marked_vs_real_watch():
                     "ItemId": "999",
                     "Name": "Alice 在 iPad 上停止播放 星际迷航 - 发现号 - S1, Ep1",
                     "Date": "2026-12-10T10:00:00Z",
+                },
+                {
+                    "Type": "playback.stop",
+                    "UserId": "46",
+                    "ItemId": "29426",
+                    "Name": "Apple TV 上 Alice 已停止播放 命运石之门 - S0, Ep1 - 横行跋扈的漫游廦",
+                    "Date": "2026-12-12T10:00:00Z",
                 },
                 {
                     "Type": "AuthenticationSucceeded",
@@ -1427,7 +1449,8 @@ def test_v130_activity_log_parser_and_manual_marked_vs_real_watch():
             [("u1", "Alice")], days=120, now_utc=datetime(2026, 12, 19, 14, 0, tzinfo=timezone.utc)
         )
     assert pb_map is not None
-    assert "id:999" in pb_map["u1"]
+    assert "id:999" in pb_map["u1"] and "id:29426" in pb_map["u1"]
+    assert prov_emby.normalize_title("命运石之门") in pb_map["u1"]
     assert discovery.normalize_title("星际迷航 - 发现号") in pb_map["u1"]
     # 即使日志不足 1 页，window_start 也不应早于实际最早日志时间 (2026-11-20)
     assert win_start == datetime(2026, 11, 20, 0, 0, tzinfo=timezone.utc)

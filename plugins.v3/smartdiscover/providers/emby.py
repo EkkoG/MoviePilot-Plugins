@@ -16,23 +16,40 @@ from ..discovery import (
 )
 from .base import MediaLibraryProvider, ProviderScanError, ProviderScanOptions
 
-# 解析 Emby ActivityLog 中的真实视频播放事件（兼容中文与英文服务端语言；英文贪婪匹配防截断片名里的 " on "）
-_EMBY_PB_CN_RE = re.compile(r"^(?P<user>.+?)\s+在\s+.+?\s+上(?:开始播放|停止播放|正在播放|已完成播放|已停止播放)\s+(?P<title>.+)$")
+# Emby 4.8 (VideoPlayback/VideoPlaybackStopped) & Emby 4.9/4.10/4.11+ (playback.start/playback.stop)
+_EMBY_PB_START_TYPES = frozenset({"VideoPlayback", "playback.start"})
+_EMBY_PB_STOP_TYPES = frozenset({"VideoPlaybackStopped", "playback.stop"})
+_EMBY_PB_TYPES = _EMBY_PB_START_TYPES | _EMBY_PB_STOP_TYPES
+_EMBY_WS_RE = re.compile(r"\s+")
+
+# 解析 Emby ActivityLog 中的真实播放事件（兼容 4.8–4.11+ 与简中/繁中/英文，单空格防回溯）
+_EMBY_PB_CN_RE = re.compile(r"^(?P<user>.+?) 在 .+? 上(?:开始|開始|停止|正在|已完成|已停止)播放 (?P<title>.+)$")
+_EMBY_PB_HK_RE = re.compile(r"^(?P<user>.+?) (?:正在|已在) .+? 上(?:完成|停止)?播放 (?P<title>.+)$")
+_EMBY_PB_TW_RE = re.compile(r"^(?P<user>.+?) (?:正在|已經在|已在) .+? (?:停止|完成)?播放 (?P<title>.+)$")
 _EMBY_PB_EN_RE = re.compile(
-    r"^(?P<user>.+?)\s+(?:is playing|has finished playing|has stopped playing)\s+(?P<title>.+)\s+on\s+.+$",
+    r"^(?P<user>.+?) (?:is playing|has started playing|has finished playing|has stopped playing) (?P<title>.+) on .+$",
     re.IGNORECASE,
 )
+# Emby 4.9/4.10+ 简体中文停止播放倒置语序："{设备} 上 {用户} 已停止播放 {片名}"
+_EMBY_PB_CN_REV_STOP_RE = re.compile(r"^.+? 上 (?P<user>.+?) 已(?:停止|完成)播放 (?P<title>.+)$")
 
 
 def parse_emby_activity_playback(entry: Dict[str, Any]) -> Optional[Tuple[str, str]]:
-    """从 Emby ActivityLog 的 VideoPlayback/VideoPlaybackStopped 条目提取 (username, raw_title)。"""
-    etype = str(entry.get("Type") or "")
-    if etype not in ("VideoPlayback", "VideoPlaybackStopped"):
+    """从 Emby ActivityLog 的播放条目（兼容 4.8–4.11+）提取 (username, raw_title)。"""
+    etype = str(entry.get("Type") or "").strip()
+    if etype not in _EMBY_PB_TYPES:
         return None
-    name = str(entry.get("Name") or "").strip()
+    name = _EMBY_WS_RE.sub(" ", str(entry.get("Name") or "")).strip()
     if not name:
         return None
-    m = _EMBY_PB_CN_RE.match(name) or _EMBY_PB_EN_RE.match(name)
+    m = (
+        _EMBY_PB_CN_RE.match(name)
+        or _EMBY_PB_HK_RE.match(name)
+        or _EMBY_PB_TW_RE.match(name)
+        or _EMBY_PB_EN_RE.match(name)
+    )
+    if not m and etype in _EMBY_PB_STOP_TYPES:
+        m = _EMBY_PB_CN_REV_STOP_RE.match(name)
     if not m:
         return None
     user = m.group("user").strip()
@@ -307,8 +324,8 @@ class EmbyInventoryClient:
                     if dt is not None and (oldest_seen is None or dt < oldest_seen):
                         oldest_seen = dt
 
-                    etype = str(entry.get("Type") or "")
-                    if etype not in ("VideoPlayback", "VideoPlaybackStopped"):
+                    etype = str(entry.get("Type") or "").strip()
+                    if etype not in _EMBY_PB_TYPES:
                         continue
 
                     parsed = parse_emby_activity_playback(entry)
@@ -322,7 +339,7 @@ class EmbyInventoryClient:
 
                     bucket = playback_by_uid.setdefault(uid, set())
                     raw_item_id = str(entry.get("ItemId") or "").strip()
-                    if raw_item_id:
+                    if raw_item_id and raw_item_id != "0":
                         bucket.add(f"id:{raw_item_id}")
                         found_any_playback = True
 
