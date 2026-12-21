@@ -148,7 +148,7 @@ def _safe_int_arg(value: Any, default: int, min_v: int, max_v: int) -> int:
         return default
     try:
         parsed = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return max(min_v, min(max_v, parsed))
 
@@ -338,6 +338,10 @@ class CuratorToolRuntime:
     def get_usage_snapshot(self) -> Dict[str, int]:
         with self._lock:
             return dict(self.tool_usage)
+
+    def get_pt_cache_snapshot(self) -> Dict[Tuple[str, int, int], Dict[str, Any]]:
+        with self._lock:
+            return {k: dict(v) for k, v in self._pt_cache.items()}
 
     # ------------------------------------------------------------------
     # 工具 1：搜索 TMDB 并实时校验 Emby 库 / MoviePilot 查重与硬门槛
@@ -727,7 +731,7 @@ class CuratorToolRuntime:
             self._record_usage("check_pt_availability")
             return _dump_compact_json({"error": "当前环境未配置 PT 站检索能力"})
 
-        season_num = _safe_int_arg(season, 1, 1, 50) if mtype == "tv" else 0
+        season_num = _safe_int_arg(season, 1, 1, 200) if mtype == "tv" else 0
         cache_key = (mtype, tid, season_num)
 
         # 串行执行 PT 站查询，并在获锁后复核 cancel_event/stop_event，防止超时丢弃的线程醒来继续扫站和扣额度
@@ -762,18 +766,49 @@ class CuratorToolRuntime:
             except Exception as exc:  # noqa: BLE001
                 return _dump_compact_json({"error": f"PT 站点检索异常 ({_safe_error_label(exc)})"})
 
-            payload = {
+            min_seeders = max(0, _safe_int_arg(self.cfg.min_pt_seeders, 5, 0, 100))
+            total_torrents = _safe_int_arg(summary.get("total_torrents"), 0, 0, 100000)
+            seeded_torrents = _safe_int_arg(summary.get("seeded_torrents"), 0, 0, 100000)
+            healthy_torrents = _safe_int_arg(summary.get("healthy_torrents"), 0, 0, 100000)
+            max_seeders = _safe_int_arg(summary.get("max_seeders"), 0, 0, 1000000)
+
+            meets_min_seeders = (max_seeders >= min_seeders) if min_seeders > 0 else True
+            downloadable = meets_min_seeders if min_seeders > 0 else (seeded_torrents > 0)
+            if not downloadable:
+                healthy_torrents = 0
+                resolutions: List[str] = []
+                has_cn_sub = False
+                has_free = False
+                sites: List[str] = []
+            else:
+                if min_seeders > 0 and healthy_torrents == 0:
+                    healthy_torrents = 1
+                resolutions = list(summary.get("resolutions") or [])[:4]
+                has_cn_sub = bool(summary.get("has_chinese_sub_hint"))
+                has_free = bool(summary.get("has_free"))
+                sites = [_clean_text(s, 30) for s in (summary.get("sites") or [])[:3]]
+
+            payload: Dict[str, Any] = {
                 "key": format_candidate_key(mtype, tid, season_num if mtype == "tv" else None),
-                "total_torrents": int(summary.get("total_torrents") or 0),
-                "seeded_torrents": int(summary.get("seeded_torrents") or 0),
-                "healthy_torrents": int(summary.get("healthy_torrents") or 0),
-                "max_seeders": int(summary.get("max_seeders") or 0),
-                "resolutions": list(summary.get("resolutions") or [])[:4],
-                "has_chinese_sub_hint": bool(summary.get("has_chinese_sub_hint")),
-                "has_free": bool(summary.get("has_free")),
-                "sites": [_clean_text(s, 30) for s in (summary.get("sites") or [])[:3]],
-                "downloadable": int(summary.get("seeded_torrents") or 0) > 0,
+                "total_torrents": total_torrents,
+                "seeded_torrents": seeded_torrents,
+                "healthy_torrents": healthy_torrents,
+                "max_seeders": max_seeders,
+                "min_seeders_required": min_seeders,
+                "meets_min_seeders": meets_min_seeders,
+                "resolutions": resolutions,
+                "has_chinese_sub_hint": has_cn_sub,
+                "has_free": has_free,
+                "sites": sites,
+                "downloadable": downloadable,
             }
+            if not downloadable:
+                if min_seeders > 0 and max_seeders > 0:
+                    payload["warning"] = f"最高做种数仅 {max_seeders}，低于最低门槛 {min_seeders}，请勿入选"
+                elif min_seeders > 0:
+                    payload["warning"] = "站点暂无满足做种门槛的资源，请勿入选"
+                else:
+                    payload["warning"] = "站点暂无有效做种资源，请勿入选"
             with self._lock:
                 self._pt_cache[cache_key] = payload
             return _dump_compact_json(payload)
@@ -1517,11 +1552,13 @@ class CuratorToolRuntime:
                 }
             )
         if self.cfg.llm_pt_check_enabled and self._check_pt_fn is not None:
+            min_seeders = max(0, _safe_int_arg(self.cfg.min_pt_seeders, 5, 0, 100))
+            seeder_hint = f"（当前要求最高做种数 >= {min_seeders}，低于此值不可选）" if min_seeders > 0 else ""
             specs.append(
                 {
                     "name": "check_pt_availability",
                     "description": (
-                        f"在确定最终推荐名单前，只读检索 PT 站点是否有有效做种资源（做种数/画质/中字提示）。"
+                        f"在确定最终推荐名单前，只读检索 PT 站点是否有有效做种资源（做种数/画质/中字提示）{seeder_hint}。"
                         f"全轮最多查 {self._max_pt_checks} 部，请只对最后准备入选的头部候选调用。"
                     ),
                     "parameters": {

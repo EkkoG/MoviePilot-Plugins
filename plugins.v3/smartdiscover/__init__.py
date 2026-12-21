@@ -17,6 +17,7 @@ from apscheduler.triggers.interval import IntervalTrigger
 from app.application.subscription.delete import SubscribeDeletionActor
 from app.chain.douban import DoubanChain
 from app.chain.media import MediaChain
+from app.chain.search import SearchChain
 from app.chain.subscribe import SubscribeChain
 from app.chain.tmdb import TmdbChain
 from app.schemas.types import EventType, MediaSource, MediaType, MessageType, NotificationChannel
@@ -92,6 +93,8 @@ from .tools import (
 )
 
 _T = TypeVar("_T")
+_PT_RES_RE = re.compile(r"(2160p|4k|1080p|720p)", re.IGNORECASE)
+_PT_SUB_MARKERS = ("中字", "中文字幕", "简繁", "简体", "繁体", "国语", "国粤", "特效字幕", "chinese", "chs", "cht")
 
 
 class MpDedupQueryError(RuntimeError):
@@ -114,7 +117,7 @@ def _safe_int(value: Any, default: int, min_val: int, max_val: int) -> int:
         return default
     try:
         num = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return max(min_val, min(max_val, num))
 
@@ -279,7 +282,7 @@ class SmartDiscover(_PluginBase):
         "自动发现并订阅库外高分电影、已完结单季短剧、已看剧集下一季和系列续集（支持复用主程序 AI 终选）。"
     )
     plugin_icon = "Youtube_A.png"
-    plugin_version = "1.6.1"
+    plugin_version = "1.7.0"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "smartdiscover_"
@@ -322,6 +325,7 @@ class SmartDiscover(_PluginBase):
         self._llm_enabled: bool = False
         self._llm_tools_enabled: bool = True
         self._llm_pt_check_enabled: bool = True
+        self._min_pt_seeders: int = 5
         self._llm_web_search_enabled: bool = True
 
     def init_plugin(self, config: Optional[Dict[str, Any]] = None) -> None:
@@ -363,6 +367,7 @@ class SmartDiscover(_PluginBase):
             self._llm_enabled = bool(config.get("llm_enabled", False))
             self._llm_tools_enabled = bool(config.get("llm_tools_enabled", True))
             self._llm_pt_check_enabled = bool(config.get("llm_pt_check_enabled", True))
+            self._min_pt_seeders = _safe_int(config.get("min_pt_seeders"), 5, 0, 100)
             self._llm_web_search_enabled = bool(config.get("llm_web_search_enabled", True))
 
     def _snapshot_config(self) -> DiscoveryConfig:
@@ -373,6 +378,7 @@ class SmartDiscover(_PluginBase):
                 llm_enabled=self._llm_enabled,
                 llm_tools_enabled=self._llm_tools_enabled,
                 llm_pt_check_enabled=self._llm_pt_check_enabled,
+                min_pt_seeders=self._min_pt_seeders,
                 llm_web_search_enabled=self._llm_web_search_enabled,
                 daily_limit=self._daily_limit,
                 min_rating=self._min_rating,
@@ -2161,8 +2167,6 @@ class SmartDiscover(_PluginBase):
         media_chain = MediaChain()
         tmdb_chain = TmdbChain()
         plugin_chain = self.chain
-        res_re = re.compile(r"(2160p|4k|1080p|720p)", re.IGNORECASE)
-        sub_markers = ("中字", "中文字幕", "简繁", "简体", "繁体", "国语", "国粤", "特效字幕", "chinese", "chs", "cht")
 
         def _search_media_cb(query: str, mtype: str, year: str) -> List[Dict[str, Any]]:
             mp_mtype = MediaType.MOVIE if mtype == "movie" else MediaType.TV
@@ -2256,78 +2260,14 @@ class SmartDiscover(_PluginBase):
             return person_info, works
 
         def _check_pt_cb(tmdb_id: int, mtype: str, title: str, year: str, season: int) -> Dict[str, Any]:
-            from app.chain.search import SearchChain
-
-            mp_mtype = MediaType.MOVIE if mtype == "movie" else MediaType.TV
-            search_chain = SearchChain()
-            contexts = (
-                search_chain.search_by_id(
-                    media_source=MediaSource.TMDB,
-                    media_id=str(tmdb_id),
-                    mtype=mp_mtype,
-                    season=season if mtype == "tv" else None,
-                    cache_local=False,
-                )
-                or []
+            return self._query_pt_availability(
+                tmdb_id,
+                mtype,
+                title,
+                year,
+                season,
+                min_seeders=cfg.min_pt_seeders,
             )
-            total = 0
-            seeded = 0
-            healthy = 0
-            max_seeders = 0
-            resolutions: List[str] = []
-            seen_res: Set[str] = set()
-            has_cn_sub = False
-            has_free = False
-            sites: List[str] = []
-            seen_sites: Set[str] = set()
-
-            for ctx in contexts:
-                tinfo = getattr(ctx, "torrent_info", None)
-                minfo = getattr(ctx, "meta_info", None)
-                if tinfo is None:
-                    continue
-                total += 1
-                seeders = int(getattr(tinfo, "seeders", 0) or 0)
-                if seeders >= 1:
-                    seeded += 1
-                if seeders >= 3:
-                    healthy += 1
-                if seeders > max_seeders:
-                    max_seeders = seeders
-                pix = str(getattr(minfo, "resource_pix", "") or "").strip() if minfo is not None else ""
-                ttitle = str(getattr(tinfo, "title", "") or "")
-                tdesc = str(getattr(tinfo, "description", "") or "")
-                tlabels = " ".join(str(x) for x in (getattr(tinfo, "labels", None) or []))
-                if not pix:
-                    m_res = res_re.search(ttitle)
-                    if m_res:
-                        pix = m_res.group(1).lower()
-                if pix:
-                    pix_norm = "4K" if pix.lower() in ("2160p", "4k") else pix.lower()
-                    if pix_norm not in seen_res:
-                        seen_res.add(pix_norm)
-                        resolutions.append(pix_norm)
-                haystack = f"{ttitle} {tdesc} {tlabels}".lower()
-                if not has_cn_sub and any(mk in haystack for mk in sub_markers):
-                    has_cn_sub = True
-                dl_factor = getattr(tinfo, "downloadvolumefactor", None)
-                if dl_factor is not None and dl_factor == 0:
-                    has_free = True
-                sname = str(getattr(tinfo, "site_name", "") or "").strip()
-                if sname and sname not in seen_sites:
-                    seen_sites.add(sname)
-                    sites.append(sname)
-
-            return {
-                "total_torrents": total,
-                "seeded_torrents": seeded,
-                "healthy_torrents": healthy,
-                "max_seeders": max_seeders,
-                "resolutions": resolutions,
-                "has_chinese_sub_hint": has_cn_sub,
-                "has_free": has_free,
-                "sites": sites,
-            }
 
         def _web_search_cb(query: str, max_results: int) -> List[Dict[str, Any]]:
             # 直接在工作线程调用同步 DDGS，避免实例化宿主 MoviePilotTool 或跨事件循环操作全局 asyncio.Semaphore
@@ -2444,6 +2384,99 @@ class SmartDiscover(_PluginBase):
             stop_event=self._stop_event,
         )
 
+    @staticmethod
+    def _query_pt_availability(
+        tmdb_id: int,
+        mtype: str,
+        title: str,
+        year: str,
+        season: int,
+        *,
+        min_seeders: int = 5,
+    ) -> Dict[str, Any]:
+        """只读检索 PT 站点有效做种情况，画质/中字/站点仅统计达到做种门槛的资源。"""
+        mp_mtype = MediaType.MOVIE if mtype == "movie" else MediaType.TV
+        search_chain = SearchChain()
+        contexts = (
+            search_chain.search_by_id(
+                media_source=MediaSource.TMDB,
+                media_id=str(tmdb_id),
+                mtype=mp_mtype,
+                season=season if mtype == "tv" else None,
+                cache_local=False,
+            )
+            or []
+        )
+        eff_min = _safe_int(min_seeders, 5, 0, 100)
+        qualify_min = eff_min if eff_min > 0 else 1
+        healthy_min = eff_min if eff_min > 0 else 5
+
+        total = 0
+        seeded = 0
+        healthy = 0
+        max_seeders = 0
+        resolutions: List[str] = []
+        seen_res: Set[str] = set()
+        has_cn_sub = False
+        has_free = False
+        sites: List[str] = []
+        seen_sites: Set[str] = set()
+
+        for ctx in contexts:
+            tinfo = getattr(ctx, "torrent_info", None)
+            minfo = getattr(ctx, "meta_info", None)
+            if tinfo is None:
+                continue
+            total += 1
+            seeders = _safe_int(getattr(tinfo, "seeders", 0), 0, 0, 1000000)
+            if seeders >= 1:
+                seeded += 1
+            if seeders >= healthy_min:
+                healthy += 1
+            if seeders > max_seeders:
+                max_seeders = seeders
+            if seeders < qualify_min:
+                continue
+
+            pix = str(getattr(minfo, "resource_pix", "") or "").strip() if minfo is not None else ""
+            ttitle = str(getattr(tinfo, "title", "") or "")
+            tdesc = str(getattr(tinfo, "description", "") or "")
+            tlabels = " ".join(str(x) for x in (getattr(tinfo, "labels", None) or []))
+            if not pix:
+                m_res = _PT_RES_RE.search(ttitle)
+                if m_res:
+                    pix = m_res.group(1).lower()
+            if pix:
+                pix_norm = "4K" if pix.lower() in ("2160p", "4k") else pix.lower()
+                if pix_norm not in seen_res:
+                    seen_res.add(pix_norm)
+                    resolutions.append(pix_norm)
+            haystack = f"{ttitle} {tdesc} {tlabels}".lower()
+            if not has_cn_sub and any(mk in haystack for mk in _PT_SUB_MARKERS):
+                has_cn_sub = True
+            dl_factor = getattr(tinfo, "downloadvolumefactor", None)
+            if dl_factor is not None and not isinstance(dl_factor, bool):
+                try:
+                    if float(dl_factor) == 0.0:
+                        has_free = True
+                except (TypeError, ValueError):
+                    pass
+            sname = str(getattr(tinfo, "site_name", "") or "").strip()
+            if sname and sname not in seen_sites:
+                seen_sites.add(sname)
+                sites.append(sname)
+
+        return {
+            "total_torrents": total,
+            "seeded_torrents": seeded,
+            "healthy_torrents": healthy,
+            "max_seeders": max_seeders,
+            "resolutions": resolutions,
+            "has_chinese_sub_hint": has_cn_sub,
+            "has_free": has_free,
+            "sites": sites,
+        }
+
     def _curate_with_host_llm(
         self,
         shortlist: Sequence[DiscoveryCandidate],
@@ -2459,6 +2492,7 @@ class SmartDiscover(_PluginBase):
         recent_subscribed: Sequence[str] = (),
         rejected_titles: Sequence[str] = (),
         skip_llm: bool = False,
+        pt_cache_out: Optional[Dict[Tuple[str, int, int], Dict[str, Any]]] = None,
     ) -> Tuple[List[DiscoveryCandidate], Set[str]]:
         """
         第三阶段 AI 宽漏斗语义排雷与终选编排（最多 65 候选，支持只读工具深查）：
@@ -2488,6 +2522,7 @@ class SmartDiscover(_PluginBase):
                 rejected_titles=rejected_titles,
                 tools_enabled=True,
                 pt_check_enabled=cfg.llm_pt_check_enabled,
+                min_pt_seeders=cfg.min_pt_seeders,
                 web_search_enabled=cfg.llm_web_search_enabled,
             )
             runtime = self._build_curator_tool_runtime(
@@ -2514,6 +2549,9 @@ class SmartDiscover(_PluginBase):
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[SmartDiscover] AI 工具深查循环异常，回退单轮 AI 终选: {exc}")
                 loop_res = ToolLoopResult(tool_supported=False, error=str(exc))
+            finally:
+                if pt_cache_out is not None:
+                    pt_cache_out.update(runtime.get_pt_cache_snapshot())
 
             if loop_res.tool_supported and loop_res.content:
                 content = loop_res.content
@@ -2761,6 +2799,7 @@ class SmartDiscover(_PluginBase):
             pick_target = max(cfg.daily_limit, min(4, len(shortlist))) if dry_run else remaining
             use_wide_funnel = bool(cfg.llm_enabled and not llm_failed)
             curate_target = min(len(shortlist), max(pick_target + 6, 10)) if use_wide_funnel else pick_target
+            pt_cache: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
             curated_picks, rejected_keys = self._curate_with_host_llm(
                 shortlist,
                 curate_target,
@@ -2774,6 +2813,7 @@ class SmartDiscover(_PluginBase):
                 recent_subscribed=recent_subscribed,
                 rejected_titles=rejected_titles,
                 skip_llm=llm_failed,
+                pt_cache_out=pt_cache,
             )
 
             # 构造按 AI 优先级排序 + 非陷阱兜底队列；
@@ -2785,20 +2825,32 @@ class SmartDiscover(_PluginBase):
                     ordered_raw.append(cand)
                     seen_order_keys.add(cand.candidate_key)
 
+            def _cand_pt_key(cand: DiscoveryCandidate) -> Tuple[str, int, int]:
+                s_num = _safe_int(cand.season, 1, 1, 200) if cand.media_type == "tv" else 0
+                return (cand.media_type, cand.tmdb_id, s_num)
+
             if dry_run:
-                if use_wide_funnel:
-                    selected = []
-                    for cand in ordered_raw:
-                        if self._stop_event.is_set() or len(selected) >= pick_target:
-                            break
-                        if not self._verify_movie_candidate(cand, library_snap, mp_index, cfg, today):
+                selected = []
+                for cand in ordered_raw:
+                    if self._stop_event.is_set() or len(selected) >= pick_target:
+                        break
+                    if is_already_known(cand, library_snap, mp_index):
+                        continue
+                    if use_wide_funnel and not self._verify_movie_candidate(cand, library_snap, mp_index, cfg, today):
+                        continue
+                    cached_pt = pt_cache.get(_cand_pt_key(cand))
+                    if cfg.min_pt_seeders > 0 and cached_pt is not None:
+                        cached_seeders = _safe_int(cached_pt.get("max_seeders"), 0, 0, 1000000)
+                        if cached_seeders < cfg.min_pt_seeders:
+                            logger.info(
+                                f"[SmartDiscover] 试跑跳过做种不足候选：《{cand.display_title}》"
+                                f"（最高做种 {cached_seeders} < 最低门槛 {cfg.min_pt_seeders}）"
+                            )
                             continue
-                        selected.append(cand)
-                else:
-                    selected = ordered_raw[:pick_target]
+                    selected.append(cand)
 
                 if not selected:
-                    msg = "候选影片经详情复核与去重后无剩余可推荐条目"
+                    msg = "候选影片经详情复核、去重与做种筛查后无剩余可推荐条目"
                     logger.info(f"[SmartDiscover] {msg}")
                     self._save_status(level="info", mode=mode_label, message=msg)
                     self.save_data(
@@ -2807,10 +2859,17 @@ class SmartDiscover(_PluginBase):
                     )
                     return {"code": 0, "msg": msg, "added": 0, "items": []}
 
-                preview_items = [
-                    self._serialize_candidate(cand, status="preview", message="试跑预览（未订阅）", now_str=now_str)
-                    for cand in selected
-                ]
+                preview_items = []
+                for cand in selected:
+                    cached_pt = pt_cache.get(_cand_pt_key(cand))
+                    if cached_pt is not None:
+                        c_seeders = _safe_int(cached_pt.get("max_seeders"), 0, 0, 1000000)
+                        p_msg = f"试跑预览（未订阅，最高做种 {c_seeders}）"
+                    else:
+                        p_msg = "试跑预览（未订阅）"
+                    preview_items.append(
+                        self._serialize_candidate(cand, status="preview", message=p_msg, now_str=now_str)
+                    )
                 stale_note = f"，检测到 {len(stale_subs)} 条超时可清理订阅" if stale_subs else ""
                 summary = (
                     f"从「{server_name}」({library_snap.total_movies}部电影/{library_snap.total_series}部剧集/"
@@ -2831,10 +2890,14 @@ class SmartDiscover(_PluginBase):
                 logger.info(f"[SmartDiscover] 试跑完成：{summary}")
                 return {"code": 0, "msg": summary, "dry_run": True, "items": preview_items}
 
-            # 5. 正式下单订阅：若头部候选中途返回「已存在」或详情核验不通过，从 ordered_raw 顺位懒核验补足今日额度
+            # 5. 正式下单订阅：若头部候选中途返回「已存在」、详情核验不通过或做种数不足，从 ordered_raw 顺位懒核验补足今日额度
             subscribe_chain = SubscribeChain()
             added_records: List[Dict[str, Any]] = []
             run_records: List[Dict[str, Any]] = []
+            max_fresh_pt_checks = max(8, remaining * 4)
+            fresh_pt_checks = 0
+            skipped_low_seeders = 0
+            pt_budget_warned = False
 
             for cand in ordered_raw:
                 if self._stop_event.is_set() or len(added_records) >= remaining:
@@ -2843,6 +2906,47 @@ class SmartDiscover(_PluginBase):
                     continue
                 if use_wide_funnel and not self._verify_movie_candidate(cand, library_snap, mp_index, cfg, today):
                     continue
+
+                pt_seeders_verified: Optional[int] = None
+                if cfg.min_pt_seeders > 0:
+                    pt_key = _cand_pt_key(cand)
+                    pt_info = pt_cache.get(pt_key)
+                    if pt_info is None:
+                        if fresh_pt_checks >= max_fresh_pt_checks:
+                            if not pt_budget_warned:
+                                logger.warning(
+                                    f"[SmartDiscover] 订阅前站点查种已达本轮上限（{max_fresh_pt_checks} 部），"
+                                    "跳过其余未查种候选以避免频繁请求站点"
+                                )
+                                pt_budget_warned = True
+                            continue
+                        fresh_pt_checks += 1
+                        try:
+                            pt_info = self._query_pt_availability(
+                                cand.tmdb_id,
+                                cand.media_type,
+                                cand.title,
+                                cand.year,
+                                pt_key[2] or 1,
+                                min_seeders=cfg.min_pt_seeders,
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning(
+                                f"[SmartDiscover] 跳过候选《{cand.display_title}》：订阅前站点查种异常（{type(exc).__name__}）"
+                            )
+                            continue
+                        pt_cache[pt_key] = pt_info
+                        if self._stop_event.is_set():
+                            break
+                    max_seeders = _safe_int(pt_info.get("max_seeders"), 0, 0, 1000000)
+                    if max_seeders < cfg.min_pt_seeders:
+                        skipped_low_seeders += 1
+                        logger.info(
+                            f"[SmartDiscover] 跳过做种不足候选：《{cand.display_title}》"
+                            f"（最高做种 {max_seeders} < 最低门槛 {cfg.min_pt_seeders}）"
+                        )
+                        continue
+                    pt_seeders_verified = max_seeders
 
                 mtype = MediaType.MOVIE if cand.media_type == "movie" else MediaType.TV
                 try:
@@ -2862,10 +2966,11 @@ class SmartDiscover(_PluginBase):
 
                 msg_text = str(err_msg or "").strip()
                 if sid and "已存在" not in msg_text:
+                    seed_suffix = f"，最高做种 {pt_seeders_verified}" if pt_seeders_verified is not None else ""
                     record = self._serialize_candidate(
                         cand,
                         status="subscribed",
-                        message=f"订阅成功 (ID: {sid})",
+                        message=f"订阅成功 (ID: {sid}{seed_suffix})",
                         now_str=now_str,
                         subscribe_id=int(sid),
                     )
@@ -2894,9 +2999,14 @@ class SmartDiscover(_PluginBase):
                 self.save_data("history", history)
 
             stale_text = f"，并自动清理 {cleaned_stale} 条超时未下载订阅" if cleaned_stale else ""
+            seeder_skip_text = (
+                f"，跳过 {skipped_low_seeders} 部做种不足候选（门槛 >= {cfg.min_pt_seeders}）"
+                if skipped_low_seeders
+                else ""
+            )
             summary = (
                 f"本次新增淘片订阅 {len(added_records)} 部（今日累计 {already_today + len(added_records)}/{cfg.daily_limit}）"
-                f"{stale_text}"
+                f"{seeder_skip_text}{stale_text}"
             )
             self._save_status(level="success", mode=mode_label, message=summary)
             logger.info(f"[SmartDiscover] {summary}")
@@ -3276,7 +3386,7 @@ class SmartDiscover(_PluginBase):
                         "content": [
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
+                                "props": {"cols": 12, "md": 3},
                                 "content": [
                                     {
                                         "component": "VTextField",
@@ -3291,7 +3401,7 @@ class SmartDiscover(_PluginBase):
                             },
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
+                                "props": {"cols": 12, "md": 3},
                                 "content": [
                                     {
                                         "component": "VTextField",
@@ -3305,7 +3415,23 @@ class SmartDiscover(_PluginBase):
                             },
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "min_pt_seeders",
+                                            "type": "number",
+                                            "label": "最低做种数门槛（0 为不限）",
+                                            "hint": "订阅前核查站点最高做种数，低于此值自动跳过顺位补齐，默认 5",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
                                 "content": [
                                     {
                                         "component": "VTextField",
@@ -3384,6 +3510,7 @@ class SmartDiscover(_PluginBase):
             "llm_enabled": False,
             "llm_tools_enabled": True,
             "llm_pt_check_enabled": True,
+            "min_pt_seeders": 5,
             "llm_web_search_enabled": True,
             "skip_adult_providers": True,
             "cron": "0 2 * * *",

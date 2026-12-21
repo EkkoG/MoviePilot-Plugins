@@ -614,6 +614,7 @@ def _load_smartdiscover_plugin_module():
     _add_mod("app.chain")
     _add_mod("app.chain.douban", DoubanChain=MagicMock())
     _add_mod("app.chain.media", MediaChain=MagicMock())
+    _add_mod("app.chain.search", SearchChain=MagicMock())
     _add_mod("app.chain.subscribe", SubscribeChain=MagicMock())
     _add_mod("app.chain.tmdb", TmdbChain=MagicMock())
     _add_mod("app.schemas")
@@ -810,12 +811,28 @@ def test_smartdiscover_e2e_dry_run_subscribe_backfill_stale_cleanup_and_clone_ui
     plugin.chain.tmdb_info.return_value = {"adult": False, "external_ids": {"imdb_id": "tt0000001"}}
     plugin.chain.sync_subscription_delete_scope = _delete_scope
 
+    search_chain_inst = MagicMock()
+    search_chain_inst.search_by_id.return_value = [
+        SimpleNamespace(
+            torrent_info=SimpleNamespace(
+                seeders=8,
+                title="Test.Movie.2024.1080p.WEB-DL.中字",
+                description="",
+                labels=[],
+                downloadvolumefactor=0,
+                site_name="SiteA",
+            ),
+            meta_info=SimpleNamespace(resource_pix="1080p"),
+        )
+    ]
+
     with (
         patch.object(plugin, "_resolve_media_server", return_value=("EmbyMain", fake_svc, fake_provider, ())),
         patch.object(plugin_mod, "list_subscriptions", return_value=subs_page),
         patch.object(plugin_mod, "list_subscription_history", return_value=empty_page),
         patch.object(plugin_mod, "list_download_history", return_value=empty_page),
         patch.object(plugin_mod, "TmdbChain", return_value=tmdb_inst),
+        patch.object(plugin_mod, "SearchChain", return_value=search_chain_inst),
         patch.object(plugin_mod, "SubscribeChain", return_value=sub_chain_inst),
     ):
         # 2. 先试跑预览：不下单、不删僵尸订阅、不触发未看剧集的 tmdb_seasons
@@ -2453,6 +2470,363 @@ def test_v160_four_new_tools_and_lean_tool_prompt():
     assert "中字/4K 有种" in sys_t and "中字/4K 有种" not in sys_no_pt
     assert "冗长简介文本" not in usr_t
     assert "冗长简介文本" in usr_f
+
+
+def test_v170_min_pt_seeders_tool_and_hard_presubscribe_gate():
+    import json
+
+    plugin_mod, disc_mod, _stubs = _load_smartdiscover_plugin_module()
+    plugin = plugin_mod.SmartDiscover()
+
+    # 1. 配置解析与表单校验：默认 min_pt_seeders=5，支持 0 关闭与边界钳制，float('inf') 不抛 OverflowError
+    form, defaults = plugin.get_form()
+    assert defaults["min_pt_seeders"] == 5
+    assert "min_pt_seeders" in str(form)
+
+    plugin.init_plugin({"enabled": True, "min_pt_seeders": True})
+    assert plugin._snapshot_config().min_pt_seeders == 5
+    plugin.init_plugin({"enabled": True, "min_pt_seeders": float("inf")})
+    assert plugin._snapshot_config().min_pt_seeders == 5
+    plugin.init_plugin({"enabled": True, "min_pt_seeders": 0})
+    assert plugin._snapshot_config().min_pt_seeders == 0
+    plugin.init_plugin({"enabled": True, "min_pt_seeders": 5})
+    assert plugin._snapshot_config().min_pt_seeders == 5
+
+    # 1b. sanitize_secret_text 在 secrets=[] 时仍自动脱敏常见 URL 凭据/passkey/apikey/Bearer
+    redacted = disc_mod.sanitize_secret_text(
+        "proxy http://alice:topsecret@10.0.0.1:8080 failed for https://pt.example/api?passkey=abc123456&apikey=k999 Authorization: Bearer tok_xyz",
+        [],
+    )
+    assert "topsecret" not in redacted and "abc123456" not in redacted and "k999" not in redacted and "tok_xyz" not in redacted
+    assert "http://***@10.0.0.1:8080" in redacted
+
+    # 2. _query_pt_availability：不达标种子(0/1/4做种)绝不污染画质/中字/站点，非法 seeders 与 bool/str downloadvolumefactor 安全处理
+    def _mk_ctx(seeders, title, pix="", sub="", site="SiteA", free=False, dl_factor=None):
+        return SimpleNamespace(
+            torrent_info=SimpleNamespace(
+                seeders=seeders,
+                title=title,
+                description=sub,
+                labels=[],
+                downloadvolumefactor=(0 if free else 1) if dl_factor is None else dl_factor,
+                site_name=site,
+            ),
+            meta_info=SimpleNamespace(resource_pix=pix),
+        )
+
+    sc_mock = MagicMock()
+    sc_mock.search_by_id.return_value = [
+        _mk_ctx(0, "Dead.4K.2160p.中字", pix="2160p", site="DeadSite", free=True),
+        _mk_ctx(1, "Weak.1080p.中字", pix="1080p", site="WeakSite", free=True),
+        _mk_ctx(4, "BelowFive.1080p.中字", pix="1080p", site="WeakSite2", free=True),
+        _mk_ctx(True, "BoolSeeder.4K", pix="2160p", site="BadSite"),
+        _mk_ctx(-5, "NegSeeder.4K", pix="2160p", site="BadSite"),
+        _mk_ctx(float("inf"), "InfSeeder.4K", pix="2160p", site="BadSite"),
+    ]
+    with patch.object(plugin_mod, "SearchChain", return_value=sc_mock):
+        low = plugin._query_pt_availability(101, "movie", "冷门片", "2024", 1, min_seeders=5)
+    assert low["total_torrents"] == 6
+    assert low["seeded_torrents"] == 2
+    assert low["healthy_torrents"] == 0
+    assert low["max_seeders"] == 4
+    assert low["resolutions"] == []
+    assert low["has_chinese_sub_hint"] is False
+    assert low["has_free"] is False
+    assert low["sites"] == []
+
+    # dl_factor=False 不得误判为免费；dl_factor="0.0" 应识别为免费
+    sc_mock.search_by_id.return_value = [
+        _mk_ctx(1, "Weak.4K.2160p", pix="2160p", site="WeakSite", free=True),
+        _mk_ctx(5, "Healthy.1080p.中字", pix="1080p", site="GoodSite", dl_factor=False),
+    ]
+    with patch.object(plugin_mod, "SearchChain", return_value=sc_mock):
+        mixed = plugin._query_pt_availability(102, "movie", "混合片", "2024", 1, min_seeders=5)
+    assert mixed["max_seeders"] == 5
+    assert mixed["healthy_torrents"] == 1
+    assert mixed["resolutions"] == ["1080p"]
+    assert mixed["has_chinese_sub_hint"] is True
+    assert mixed["has_free"] is False
+    assert mixed["sites"] == ["GoodSite"]
+
+    sc_mock.search_by_id.return_value = [
+        _mk_ctx(6, "StrFree.1080p", pix="1080p", site="GoodSite", dl_factor="0.0"),
+    ]
+    with patch.object(plugin_mod, "SearchChain", return_value=sc_mock):
+        str_free = plugin._query_pt_availability(103, "movie", "免费片", "2024", 1, min_seeders=5)
+    assert str_free["has_free"] is True
+
+    # 3. CuratorToolRuntime.check_pt_availability：1/4 做种在 min_pt_seeders=5 下必须 downloadable=False
+    snap = disc_mod.MediaLibrarySnapshot(
+        server_type="emby",
+        server_name="EmbyMain",
+        total_movies=5,
+        total_series=5,
+        user_count=2,
+    )
+    mp_index = disc_mod.MpDedupIndex()
+
+    def _pt_stub(tid, mtype, title, year, season):
+        if tid == 700:
+            return {
+                "total_torrents": 2,
+                "seeded_torrents": 0,
+                "healthy_torrents": 0,
+                "max_seeders": 0,
+                "resolutions": ["4K"],
+                "has_chinese_sub_hint": True,
+                "has_free": True,
+                "sites": ["DeadSite"],
+            }
+        if tid == 701:
+            return {
+                "total_torrents": 2,
+                "seeded_torrents": 1,
+                "healthy_torrents": 0,
+                "max_seeders": 4,
+                "resolutions": ["4K"],
+                "has_chinese_sub_hint": True,
+                "has_free": True,
+                "sites": ["SiteA"],
+            }
+        return {
+            "total_torrents": 3,
+            "seeded_torrents": 2,
+            "healthy_torrents": 1,
+            "max_seeders": 5,
+            "resolutions": ["1080p"],
+            "has_chinese_sub_hint": True,
+            "has_free": False,
+            "sites": ["SiteB"],
+        }
+
+    cfg_strict = disc_mod.DiscoveryConfig(llm_enabled=True, llm_tools_enabled=True, llm_pt_check_enabled=True, min_pt_seeders=5)
+    rt_strict = plugin_mod.CuratorToolRuntime(
+        library_snap=snap, mp_index=mp_index, cfg=cfg_strict, today=date(2026, 12, 22), shortlist=[], check_pt_fn=_pt_stub
+    )
+    out_weak = json.loads(rt_strict.check_pt_availability(701, "movie"))
+    assert out_weak["downloadable"] is False
+    assert out_weak["meets_min_seeders"] is False
+    assert out_weak["min_seeders_required"] == 5
+    assert out_weak["healthy_torrents"] == 0
+    assert out_weak["resolutions"] == []
+    assert out_weak["has_chinese_sub_hint"] is False
+    assert "低于最低门槛 5" in out_weak.get("warning", "")
+
+    out_ok = json.loads(rt_strict.check_pt_availability(702, "movie"))
+    assert out_ok["downloadable"] is True
+    assert out_ok["meets_min_seeders"] is True
+    assert "warning" not in out_ok
+
+    # 支持超长剧集季号（season=60 不被截断到 50）
+    out_s60 = json.loads(rt_strict.check_pt_availability(702, "tv", season=60))
+    assert out_s60["key"] == "tv:702:s60"
+    assert ("tv", 702, 60) in rt_strict.get_pt_cache_snapshot()
+
+    # 快照隔离：修改返回快照不影响 runtime 内部缓存
+    pt_snap = rt_strict.get_pt_cache_snapshot()
+    assert ("movie", 701, 0) in pt_snap and pt_snap[("movie", 701, 0)]["max_seeders"] == 4
+    pt_snap[("movie", 701, 0)]["max_seeders"] = 999
+    assert rt_strict.get_pt_cache_snapshot()[("movie", 701, 0)]["max_seeders"] == 4
+
+    # 工具规范与提示词明确告知门槛
+    pt_spec = [s for s in rt_strict.build_tool_specs() if s["name"] == "check_pt_availability"][0]
+    assert ">= 5" in pt_spec["description"]
+    sys_p, _ = disc_mod.build_llm_prompt([], 2, ["剧情"], tools_enabled=True, pt_check_enabled=True, min_pt_seeders=5)
+    assert ">= 5" in sys_p and "max_seeders < 5" in sys_p
+
+    # min_pt_seeders=0 时允许低做种为 downloadable=True，但 0 做种仍 downloadable=False 且清空死种画质/中字
+    cfg_zero = disc_mod.DiscoveryConfig(llm_enabled=True, llm_tools_enabled=True, llm_pt_check_enabled=True, min_pt_seeders=0)
+    rt_zero = plugin_mod.CuratorToolRuntime(
+        library_snap=snap, mp_index=mp_index, cfg=cfg_zero, today=date(2026, 12, 22), shortlist=[], check_pt_fn=_pt_stub
+    )
+    out_zero = json.loads(rt_zero.check_pt_availability(701, "movie"))
+    assert out_zero["downloadable"] is True and out_zero["meets_min_seeders"] is True
+    out_dead_zero = json.loads(rt_zero.check_pt_availability(700, "movie"))
+    assert out_dead_zero["downloadable"] is False
+    assert out_dead_zero["resolutions"] == [] and out_dead_zero["has_chinese_sub_hint"] is False
+    assert out_dead_zero["has_free"] is False and out_dead_zero["sites"] == []
+
+    # 4. execute_discovery Step 5 硬校验：复用缓存跳过 1 做种、fresh 查种跳过 4 做种与异常（且日志不泄密）、顺位补齐高做种候选
+    plugin.init_plugin(
+        {
+            "enabled": True,
+            "daily_limit": 1,
+            "stale_days": 0,
+            "llm_enabled": False,
+            "min_pt_seeders": 5,
+            "notify": False,
+        }
+    )
+    c_already_in_lib = disc_mod.DiscoveryCandidate(
+        media_type="movie", tmdb_id=900, title="已在库片", year="2020",
+        channel="seed_movie", vote_average=9.0, vote_count=2000, release_date="2020-01-01",
+    )
+    c_cached_weak = disc_mod.DiscoveryCandidate(
+        media_type="tv", tmdb_id=901, season=1, title="缓存1做种剧", year="2016",
+        channel="llm_pick", vote_average=8.5, vote_count=1000, release_date="2016-01-01",
+    )
+    c_fresh_weak = disc_mod.DiscoveryCandidate(
+        media_type="movie", tmdb_id=902, title="现查4做种片", year="2020",
+        channel="seed_movie", vote_average=8.4, vote_count=1000, release_date="2020-01-01",
+    )
+    c_fresh_err = disc_mod.DiscoveryCandidate(
+        media_type="movie", tmdb_id=903, title="查种报错片", year="2021",
+        channel="seed_movie", vote_average=8.3, vote_count=1000, release_date="2021-01-01",
+    )
+    c_good = disc_mod.DiscoveryCandidate(
+        media_type="movie", tmdb_id=904, title="高做种好片", year="2022",
+        channel="seed_movie", vote_average=8.2, vote_count=1000, release_date="2022-01-01",
+    )
+    shortlist_gate = [c_already_in_lib, c_cached_weak, c_fresh_weak, c_fresh_err, c_good]
+
+    snap_with_900 = disc_mod.MediaLibrarySnapshot(
+        server_type="emby",
+        server_name="EmbyMain",
+        movie_tmdb_ids={900},
+        total_movies=5,
+        total_series=5,
+        user_count=2,
+    )
+    fake_provider = MagicMock()
+    fake_provider.scan.return_value = snap_with_900
+    fake_svc = SimpleNamespace(type="emby", config=SimpleNamespace(sync_libraries=[]))
+    empty_page = SimpleNamespace(items=[], has_next=False)
+
+    def _fake_curate(shortlist, pick_count, *args, pt_cache_out=None, **kwargs):
+        if pt_cache_out is not None:
+            # 模拟阶段 4 AI 已查过 tv:901:s1 且仅 1 做种
+            pt_cache_out[("tv", 901, 1)] = {"max_seeders": 1, "downloadable": False}
+        return list(shortlist), set()
+
+    queried_pt_ids: list[int] = []
+
+    def _fake_query_pt(tmdb_id, mtype, title, year, season, *, min_seeders=5):
+        queried_pt_ids.append(tmdb_id)
+        if tmdb_id == 902:
+            return {"max_seeders": 4, "seeded_torrents": 1, "healthy_torrents": 0}
+        if tmdb_id == 903:
+            raise RuntimeError("GET https://pt.example/api?passkey=SUPER_SECRET_PASSKEY failed")
+        if tmdb_id == 904:
+            return {"max_seeders": 12, "seeded_torrents": 4, "healthy_torrents": 3}
+        return {"max_seeders": 0}
+
+    sub_inst = MagicMock()
+    sub_inst.add.return_value = (2001, "新增订阅成功")
+    plugin_mod.logger.warning.reset_mock()
+
+    with (
+        patch.object(plugin, "_resolve_media_server", return_value=("EmbyMain", fake_svc, fake_provider, ())),
+        patch.object(plugin_mod, "list_subscriptions", return_value=empty_page),
+        patch.object(plugin_mod, "list_subscription_history", return_value=empty_page),
+        patch.object(plugin_mod, "list_download_history", return_value=empty_page),
+        patch.object(plugin, "_collect_candidates", return_value=(shortlist_gate, [], None, None, False)),
+        patch.object(plugin, "_curate_with_host_llm", side_effect=_fake_curate),
+        patch.object(plugin, "_query_pt_availability", side_effect=_fake_query_pt),
+        patch.object(plugin_mod, "SubscribeChain", return_value=sub_inst),
+    ):
+        # 4a. dry_run（即使非宽漏斗模式）应跳过已在库的 900 与缓存中仅 1 做种的 tv:901:s1，且不触发额外查种
+        dry = plugin.execute_discovery(dry_run=True, send_global_notify=False)
+        assert dry["code"] == 0
+        assert [it["tmdb_id"] for it in dry["items"]] == [902, 903, 904]
+        assert queried_pt_ids == []
+
+        # 4b. 正式运行：tv:901:s1 走缓存跳过（不重查），902(4做种)与 903(查种异常)跳过，最终仅订阅 904(12做种)
+        live = plugin.execute_discovery(dry_run=False, send_global_notify=False)
+        assert live["code"] == 0
+        assert live["added"] == 1
+        assert queried_pt_ids == [902, 903, 904]  # 901 命中缓存零重复查询
+        assert sub_inst.add.call_count == 1
+        assert sub_inst.add.call_args.kwargs["media_id"] == "904"
+        assert "最高做种 12" in live["items"][0]["message"]
+        assert "跳过 2 部做种不足候选" in live["msg"]
+        # 确认异常日志绝不打印 passkey 原文
+        warn_texts = " ".join(str(c) for c in plugin_mod.logger.warning.call_args_list)
+        assert "SUPER_SECRET_PASSKEY" not in warn_texts
+        assert "RuntimeError" in warn_texts
+
+    # 5. min_pt_seeders=0 时完全关闭订阅前查种，跳过已在库的 900 后直接订阅 901
+    plugin.save_data("history", [])
+    plugin.init_plugin(
+        {
+            "enabled": True,
+            "daily_limit": 1,
+            "stale_days": 0,
+            "llm_enabled": False,
+            "min_pt_seeders": 0,
+            "notify": False,
+        }
+    )
+    queried_pt_ids.clear()
+    sub_inst.reset_mock()
+    sub_inst.add.return_value = (2002, "新增订阅成功")
+    with (
+        patch.object(plugin, "_resolve_media_server", return_value=("EmbyMain", fake_svc, fake_provider, ())),
+        patch.object(plugin_mod, "list_subscriptions", return_value=empty_page),
+        patch.object(plugin_mod, "list_subscription_history", return_value=empty_page),
+        patch.object(plugin_mod, "list_download_history", return_value=empty_page),
+        patch.object(plugin, "_collect_candidates", return_value=(shortlist_gate, [], None, None, False)),
+        patch.object(plugin, "_curate_with_host_llm", side_effect=_fake_curate),
+        patch.object(plugin, "_query_pt_availability", side_effect=_fake_query_pt),
+        patch.object(plugin_mod, "SubscribeChain", return_value=sub_inst),
+    ):
+        res_off = plugin.execute_discovery(dry_run=False, send_global_notify=False)
+        assert res_off["added"] == 1
+        assert queried_pt_ids == []
+        assert sub_inst.add.call_args.kwargs["media_id"] == "901"
+
+    # 6. fresh PT 查种达上限后不再查询未缓存候选，但队列后方已缓存且达标的候选仍可顺利订阅
+    plugin.save_data("history", [])
+    plugin.init_plugin(
+        {
+            "enabled": True,
+            "daily_limit": 1,
+            "stale_days": 0,
+            "llm_enabled": False,
+            "min_pt_seeders": 5,
+            "notify": False,
+        }
+    )
+    many_weak = [
+        disc_mod.DiscoveryCandidate(
+            media_type="movie", tmdb_id=1000 + i, title=f"低种片{i}", year="2020",
+            channel="seed_movie", vote_average=8.0, vote_count=500, release_date="2020-01-01",
+        )
+        for i in range(10)
+    ]
+    cached_good_tail = disc_mod.DiscoveryCandidate(
+        media_type="movie", tmdb_id=1099, title="队尾缓存好片", year="2023",
+        channel="seed_movie", vote_average=8.5, vote_count=1000, release_date="2023-01-01",
+    )
+    budget_list = many_weak + [cached_good_tail]
+
+    def _curate_with_tail_cache(shortlist, pick_count, *args, pt_cache_out=None, **kwargs):
+        if pt_cache_out is not None:
+            pt_cache_out[("movie", 1099, 0)] = {"max_seeders": 20, "downloadable": True}
+        return list(shortlist), set()
+
+    budget_queries: list[int] = []
+
+    def _always_weak(tmdb_id, mtype, title, year, season, *, min_seeders=5):
+        budget_queries.append(tmdb_id)
+        return {"max_seeders": 1, "seeded_torrents": 1, "healthy_torrents": 0}
+
+    sub_inst.reset_mock()
+    sub_inst.add.return_value = (2003, "新增订阅成功")
+    with (
+        patch.object(plugin, "_resolve_media_server", return_value=("EmbyMain", fake_svc, fake_provider, ())),
+        patch.object(plugin_mod, "list_subscriptions", return_value=empty_page),
+        patch.object(plugin_mod, "list_subscription_history", return_value=empty_page),
+        patch.object(plugin_mod, "list_download_history", return_value=empty_page),
+        patch.object(plugin, "_collect_candidates", return_value=(budget_list, [], None, None, False)),
+        patch.object(plugin, "_curate_with_host_llm", side_effect=_curate_with_tail_cache),
+        patch.object(plugin, "_query_pt_availability", side_effect=_always_weak),
+        patch.object(plugin_mod, "SubscribeChain", return_value=sub_inst),
+    ):
+        res_budget = plugin.execute_discovery(dry_run=False, send_global_notify=False)
+        assert len(budget_queries) == 8  # max(8, 1 * 4) = 8，严守限额
+        assert res_budget["added"] == 1
+        assert sub_inst.add.call_args.kwargs["media_id"] == "1099"
+
 
 
 

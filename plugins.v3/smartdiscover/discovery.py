@@ -87,6 +87,7 @@ class DiscoveryConfig:
     llm_enabled: bool = False
     llm_tools_enabled: bool = True
     llm_pt_check_enabled: bool = True
+    min_pt_seeders: int = 5
     llm_web_search_enabled: bool = True
     daily_limit: int = 2
     min_rating: float = 7.5
@@ -2054,16 +2055,25 @@ def build_llm_prompt(
     rejected_titles: Sequence[str] = (),
     tools_enabled: bool = False,
     pt_check_enabled: bool = False,
+    min_pt_seeders: int = 5,
     web_search_enabled: bool = False,
 ) -> tuple[str, str]:
     """构造第三阶段宽漏斗语义排雷与终选编排提示词（支持 60+ 候选宽漏斗紧凑编码与只读工具深查）。"""
     rhythm = calendar or build_calendar_rhythm()
     if tools_enabled:
-        pt_step = (
-            "3) 落笔前查种：强烈建议对最终拟排在前 4-6 位的候选调用 check_pt_availability，优先挑选 downloadable=true 且做种健康的片（避免订了半个月下不来）；\n"
-            if pt_check_enabled
-            else ""
-        )
+        if pt_check_enabled and min_pt_seeders > 0:
+            pt_step = (
+                f"3) 落笔前查种：强烈建议对最终拟排在前 4-6 位的候选调用 check_pt_availability，"
+                f"必须挑选 downloadable=true 且最高做种数 >= {min_pt_seeders} 的片，"
+                f"严禁将 max_seeders < {min_pt_seeders} 或无种死种排入前排（避免订了半个月下不来）；\n"
+            )
+        elif pt_check_enabled:
+            pt_step = (
+                "3) 落笔前查种：强烈建议对最终拟排在前 4-6 位的候选调用 check_pt_availability，"
+                "优先挑选 downloadable=true 且做种数充足的片（避免订了半个月下不来）；\n"
+            )
+        else:
+            pt_step = ""
         web_hint = "或对 2025-2026 新片调用 web_search 核实口碑/是否烂尾" if web_search_enabled else ""
         pt_reason_hint = "、中字/4K 有种" if pt_check_enabled else ""
         system_prompt = (
@@ -2244,13 +2254,24 @@ def count_today_subscribed(history: Sequence[Mapping[str, Any]], today_str: str)
     return count
 
 
+_SECRET_URL_AUTH_RE = re.compile(r"(https?|socks5h?|ftp)://[^/\s@]+@", re.IGNORECASE)
+_SECRET_KV_RE = re.compile(
+    r"(?i)\b(passkey|apikey|api_key|access_token|token|secret|auth|cookie|password|passwd)\b(\s*[=:]\s*)([^\s&;,\"'\]\)]+)"
+)
+_SECRET_BEARER_RE = re.compile(r"(?i)(bearer\s+)([^\s,\"']+)")
+
+
 def sanitize_secret_text(text: str, secrets: Iterable[Optional[str]]) -> str:
-    """从日志或错误消息中脱敏敏感密钥。"""
+    """从日志或错误消息中脱敏显式密钥及常见 URL/凭据参数。"""
     result = str(text or "")
     for secret in secrets:
         s = (secret or "").strip()
         if s and len(s) >= 4:
             result = result.replace(s, "***")
+    if result:
+        result = _SECRET_URL_AUTH_RE.sub(r"\1://***@", result)
+        result = _SECRET_KV_RE.sub(r"\1\2***", result)
+        result = _SECRET_BEARER_RE.sub(r"\1***", result)
     return result
 
 
