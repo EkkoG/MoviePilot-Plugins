@@ -294,7 +294,7 @@ class SmartDiscover(_PluginBase):
         "自动发现并订阅库外高分电影、已完结单季短剧、已看剧集下一季和系列续集（支持复用主程序 AI 终选）。"
     )
     plugin_icon = "Youtube_A.png"
-    plugin_version = "1.8.0"
+    plugin_version = "1.9.0"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "smartdiscover_"
@@ -1606,6 +1606,7 @@ class SmartDiscover(_PluginBase):
         media_chain = MediaChain()
         total_verified = 0
         total_proposed = 0
+        douban_fallback_lookups = 0
         triggered_round2 = False
         collision_feedback: List[str] = []
         seen_prop_keys: Set[Tuple[str, str]] = set()
@@ -1733,8 +1734,27 @@ class SmartDiscover(_PluginBase):
                     collision_feedback.append(f"《{cand.title}》(库内或订阅记录已有)")
                     continue
                 if not validate_release_and_quality(cand, cfg, today=today):
-                    collision_feedback.append(f"《{cand.title}》(未达评分/票数/上映门槛)")
-                    continue
+                    # 仅对已上映且未触发排除类型的冷门候选查豆瓣公共评分（避免对未上映/排除类型白耗外部请求额度）
+                    rel_d = parse_iso_date(cand.release_date)
+                    excl_l = {g.strip().lower() for g in cfg.excluded_genres if g.strip()}
+                    has_excl = bool(excl_l) and any(
+                        any(ex in g.lower() for ex in excl_l) for g in cand.genres
+                    )
+                    if (
+                        cand.douban_rating <= 0
+                        and not cand.adult
+                        and not has_excl
+                        and rel_d is not None
+                        and rel_d <= today
+                        and douban_fallback_lookups < 6
+                    ):
+                        douban_fallback_lookups += 1
+                        db_score = self._lookup_douban_public_rating(cand.title, mtype, cand.year, cand.imdb_id)
+                        if db_score > 0:
+                            cand.douban_rating = db_score
+                    if not validate_release_and_quality(cand, cfg, today=today):
+                        collision_feedback.append(f"《{cand.title}》(未达评分/票数/上映门槛)")
+                        continue
 
                 # 对 AI 提名的剧集当轮立即核验完结单季短剧，防止多季连载虚高存活数压制第 2 轮补挖
                 if mtype == "tv":
@@ -1778,16 +1798,20 @@ class SmartDiscover(_PluginBase):
                     if prev is not None:
                         cand.matched_users |= prev.matched_users
                         cand.douban_rating = max(cand.douban_rating, prev.douban_rating)
-                        if prev.channel in ("douban_wish", "douban_consensus"):
+                        if prev.channel in ("douban_wish", "douban_consensus", "douban_peer_endorse"):
                             cand.channel = prev.channel
+                            if prev.peer_note and not cand.peer_note:
+                                cand.peer_note = prev.peer_note
                     raw_movie_recs[tid] = cand
                 else:
                     prev = raw_tv_recs.get(tid)
                     if prev is not None:
                         cand.matched_users |= prev.matched_users
                         cand.douban_rating = max(cand.douban_rating, prev.douban_rating)
-                        if prev.channel in ("douban_wish", "douban_consensus"):
+                        if prev.channel in ("douban_wish", "douban_consensus", "douban_peer_endorse"):
                             cand.channel = prev.channel
+                            if prev.peer_note and not cand.peer_note:
+                                cand.peer_note = prev.peer_note
                     raw_tv_recs[tid] = cand
                 total_verified += 1
 
@@ -1849,8 +1873,8 @@ class SmartDiscover(_PluginBase):
         media_chain = MediaChain()
         added = 0
         lookups = 0
-        for pick in douban_picks[:24]:
-            if self._stop_event.is_set() or lookups >= 12:
+        for pick in douban_picks[:28]:
+            if self._stop_event.is_set() or lookups >= 18:
                 break
             mtype = str(pick.get("media_type") or "movie")
             if mtype == "movie" and not cfg.include_movies:
@@ -1901,19 +1925,21 @@ class SmartDiscover(_PluginBase):
                 channel=str(pick.get("channel") or "douban_wish"),
                 vote_average=item["vote_average"],
                 vote_count=item["vote_count"],
+                douban_rating=float(pick.get("public_rating") or 0.0),
                 release_date=item["release_date"],
                 genres=item["genres"] or tuple(pick.get("genres") or ()),
                 overview=item["overview"],
                 poster_url=item["poster_url"],
                 matched_users=set(pick.get("matched_users") or ()),
                 runtime_minutes=item["runtime_minutes"],
+                peer_note=str(pick.get("peer_note") or ""),
                 adult=item["adult"],
             )
             if is_already_known(cand, library_snap, mp_index):
                 continue
             if not validate_release_and_quality(cand, cfg, today=today):
                 continue
-            channel_rank = {"douban_wish": 3, "douban_consensus": 2}
+            channel_rank = {"douban_wish": 3, "douban_consensus": 2, "douban_peer_endorse": 1}
             if mtype == "movie":
                 prev = raw_movie_recs.get(tid)
                 if prev is None:
@@ -1921,6 +1947,9 @@ class SmartDiscover(_PluginBase):
                     added += 1
                 else:
                     prev.matched_users |= cand.matched_users
+                    prev.douban_rating = max(prev.douban_rating, cand.douban_rating)
+                    if cand.peer_note and not prev.peer_note:
+                        prev.peer_note = cand.peer_note
                     if channel_rank.get(cand.channel, 0) > channel_rank.get(prev.channel, 0):
                         prev.channel = cand.channel
                     if cand.runtime_minutes > 0 and prev.runtime_minutes <= 0:
@@ -1932,8 +1961,146 @@ class SmartDiscover(_PluginBase):
                     added += 1
                 else:
                     prev.matched_users |= cand.matched_users
+                    prev.douban_rating = max(prev.douban_rating, cand.douban_rating)
+                    if cand.peer_note and not prev.peer_note:
+                        prev.peer_note = cand.peer_note
                     if channel_rank.get(cand.channel, 0) > channel_rank.get(prev.channel, 0):
                         prev.channel = cand.channel
+        return added
+
+    def _lookup_douban_public_rating(
+        self, title: str, media_type: str, year: str, imdb_id: str = ""
+    ) -> float:
+        """查询豆瓣公共评分（仅用于 AI 跨圈层深挖的华语/日韩冷门佳作在 TMDB 票数偏少时二次核验，带类型与年份核对）。"""
+        if not title:
+            return 0.0
+        mp_mtype = MediaType.MOVIE if media_type == "movie" else MediaType.TV
+        try:
+            info = self.chain.match_doubaninfo(
+                name=title,
+                imdbid=imdb_id or None,
+                mtype=mp_mtype,
+                year=year or None,
+            )
+            if isinstance(info, dict):
+                ret_type = normalize_mp_media_type(info.get("type"))
+                if ret_type and ret_type != media_type:
+                    return 0.0
+                ret_year = str(info.get("year") or "").strip()[:4]
+                if year.isdigit() and ret_year.isdigit() and abs(int(year) - int(ret_year)) > 1:
+                    return 0.0
+                r_obj = info.get("rating")
+                if isinstance(r_obj, dict):
+                    raw_v = r_obj.get("value") if r_obj.get("value") is not None else r_obj.get("average")
+                else:
+                    raw_v = info.get("vote_average") or r_obj
+                if raw_v is not None and not isinstance(raw_v, bool):
+                    val = float(raw_v)
+                    if 0.0 < val <= 10.0:
+                        return round(val, 1)
+        except Exception:  # noqa: BLE001
+            pass
+        return 0.0
+
+    def _collect_douban_offlib_similar_candidates(
+        self,
+        library_snap: MediaLibrarySnapshot,
+        mp_index: MpDedupIndex,
+        cfg: DiscoveryConfig,
+        today: date,
+        tmdb_chain: TmdbChain,
+        raw_movie_recs: Dict[int, DiscoveryCandidate],
+        raw_tv_recs: Dict[int, DiscoveryCandidate],
+    ) -> int:
+        """将成员在豆瓣打 5★ 或想看的库外代表作转为少量 TMDB 相似片种子（最多 3 个种子，防超额请求）。"""
+        seeds = list(library_snap.douban_offlib_similar_seeds or ())[:3]
+        if not seeds:
+            return 0
+        media_chain = MediaChain()
+        added = 0
+        for sd in seeds:
+            if self._stop_event.is_set():
+                break
+            mtype = str(sd.get("media_type") or "movie")
+            if mtype == "movie" and not cfg.include_movies:
+                continue
+            if mtype == "tv" and not cfg.include_short_series:
+                continue
+            title = str(sd.get("title") or "").strip()
+            year = str(sd.get("year") or "").strip()
+            has_season_suffix = bool(sd.get("has_season_suffix"))
+            if not title:
+                continue
+            mp_mtype = MediaType.MOVIE if mtype == "movie" else MediaType.TV
+            q_str = title if (mtype == "tv" and has_season_suffix) else f"{title} {year}".strip()
+            try:
+                rec = media_chain.recognize_by_meta(
+                    MetaInfo(q_str, force_video=True, mtype=mp_mtype),
+                    media_source=MediaSource.TMDB,
+                    mtype=mp_mtype,
+                    obtain_images=False,
+                )
+            except Exception:  # noqa: BLE001
+                continue
+            if not rec:
+                continue
+            item = _extract_media_info_fields(rec)
+            seed_tid = item["tmdb_id"]
+            if not seed_tid or (item["media_type"] and item["media_type"] != mtype):
+                continue
+            if year.isdigit() and item["year"].isdigit():
+                if mtype == "tv" and has_season_suffix:
+                    if int(year) < int(item["year"]) - 1:
+                        continue
+                elif abs(int(year) - int(item["year"])) > 1:
+                    continue
+            try:
+                recs = (
+                    (tmdb_chain.movie_recommend(seed_tid) or [])
+                    if mtype == "movie"
+                    else (tmdb_chain.tv_recommend(seed_tid) or [])
+                )
+            except Exception:  # noqa: BLE001
+                continue
+            actor = str(sd.get("actor_id") or "")
+            users_set = {actor} if actor else set()
+            for media in recs[:8]:
+                m_item = _extract_media_info_fields(media)
+                tid = m_item["tmdb_id"]
+                if not tid or not m_item["title"]:
+                    continue
+                cand = DiscoveryCandidate(
+                    media_type=mtype,
+                    tmdb_id=tid,
+                    imdb_id=m_item["imdb_id"],
+                    title=m_item["title"],
+                    original_title=m_item["original_title"],
+                    year=m_item["year"],
+                    season=1 if mtype == "tv" else None,
+                    channel="seed_movie" if mtype == "movie" else "seed_short_series",
+                    vote_average=m_item["vote_average"],
+                    vote_count=m_item["vote_count"],
+                    release_date=m_item["release_date"],
+                    genres=m_item["genres"],
+                    overview=m_item["overview"],
+                    poster_url=m_item["poster_url"],
+                    source_seed_title=f"豆瓣:{title}",
+                    source_seed_year=year,
+                    matched_users=set(users_set),
+                    runtime_minutes=m_item["runtime_minutes"],
+                    adult=m_item["adult"],
+                )
+                if is_already_known(cand, library_snap, mp_index):
+                    continue
+                if not validate_release_and_quality(cand, cfg, today=today):
+                    continue
+                target_map = raw_movie_recs if mtype == "movie" else raw_tv_recs
+                prev = target_map.get(tid)
+                if prev is None:
+                    target_map[tid] = cand
+                    added += 1
+                else:
+                    prev.matched_users |= users_set
         return added
 
     def _collect_candidates(
@@ -2203,11 +2370,18 @@ class SmartDiscover(_PluginBase):
         if cfg.include_douban and not self._stop_event.is_set():
             self._collect_douban_candidates(library_snap, mp_index, cfg, today, raw_movie_recs, raw_tv_recs)
 
-        # 4a. 内置豆瓣数据源：成员想看 & 全家高星共识典藏补齐
+        # 4a. 内置豆瓣数据源：成员想看、全家高星共识与亲友好评安利补齐 + 库外 5★/想看相似种子召回
         if douban_user_picks and not self._stop_event.is_set():
             self._collect_douban_user_candidates(
                 douban_user_picks, library_snap, mp_index, cfg, today, raw_movie_recs, raw_tv_recs
             )
+        if library_snap.douban_offlib_similar_seeds and not self._stop_event.is_set():
+            self._collect_douban_offlib_similar_candidates(
+                library_snap, mp_index, cfg, today, tmdb_chain, raw_movie_recs, raw_tv_recs
+            )
+        if library_snap.douban_top_directors:
+            for d_name, d_w in library_snap.douban_top_directors.items():
+                favorite_directors[d_name] = favorite_directors.get(d_name, 0) + max(1, int(round(d_w)))
 
         # 4b. 常看影人库外代表作补完（Filmography Gap）
         if cfg.include_creators and not self._stop_event.is_set():
@@ -3818,6 +3992,7 @@ class SmartDiscover(_PluginBase):
             "AI 跨圈层发掘": "AI发掘",
             "成员豆瓣想看": "豆瓣想看",
             "全家豆瓣高星典藏": "豆瓣典藏",
+            "亲友好评安利": "亲友安利",
             "猜你喜欢电影": "猜你喜欢",
             "已完结单季短剧": "完结短剧",
             "豆瓣口碑精选": "豆瓣口碑",

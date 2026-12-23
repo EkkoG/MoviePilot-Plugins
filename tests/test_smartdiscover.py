@@ -2694,7 +2694,7 @@ def test_douban_source_parse_normalize_incremental_and_circuit_breaker():
                 ],
             },
         ),
-        "https://m.douban.com/rexxar/api/v2/user/alice_db/interests?type=movie&status=wish&count=50&start=0": (
+        "https://m.douban.com/rexxar/api/v2/user/alice_db/interests?type=movie&status=mark&count=50&start=0": (
             200,
             {
                 "total": 1,
@@ -2775,7 +2775,7 @@ def test_douban_source_parse_normalize_incremental_and_circuit_breaker():
                     ],
                 },
             )
-        if "status=wish&count=50&start=0" in url:
+        if "status=mark&count=50&start=0" in url:
             return (200, {"total": 0, "interests": []})
         return (404, None)
 
@@ -2814,7 +2814,7 @@ def test_douban_source_parse_normalize_incremental_and_circuit_breaker():
                 for i in range(10)
             ]
             return (200, {"total": 60, "interests": items})
-        if "status=wish" in url:
+        if "status=mark" in url:
             return (200, {"total": 0, "interests": []})
         return (404, None)
 
@@ -3046,6 +3046,237 @@ def test_genre_digestion_rate_excluded_order_and_movie_runtime_balance():
     assert saved_cfg2.get("import_douban_once") is False
     assert "alice_db" in saved_cfg2.get("douban_users", "")
     assert "10000001" in saved_cfg2.get("douban_users", "")
+
+
+def test_v190_douban_status_mark_peer_endorse_no_tmdb_vote_gate_and_llm_taste():
+    douban_mod = douban_source
+    disc = discovery
+
+    # 1. parse_interest_entry parses public_rating, sanitized comment, tags, and rejects cross-status mismatch
+    raw_done = {
+        "status": "done",
+        "create_time": "2026-12-20 20:00:00",
+        "rating": {"value": 5},
+        "comment": "克制\n好片\t强推",
+        "tags": ["华语", "经典"],
+        "subject": {
+            "id": "5551",
+            "title": "一一",
+            "year": "2000",
+            "type": "movie",
+            "rating": {"value": 9.1},
+            "genres": ["剧情", "家庭"],
+            "directors": [{"name": "杨德昌"}],
+        },
+    }
+    parsed_done = douban_mod.parse_interest_entry(raw_done, "done")
+    assert parsed_done is not None
+    assert parsed_done["public_rating"] == 9.1
+    assert parsed_done["comment"] == "克制 好片 强推"
+    assert "华语" in parsed_done["tags"]
+    # A "done" record must be rejected when parsing "wish" (expects raw status == "mark")
+    assert douban_mod.parse_interest_entry(raw_done, "wish") is None
+
+    # 2. Single-member 5★ peer endorsement in >=3-member household + proportion/star external watched rule
+    snap = disc.MediaLibrarySnapshot(
+        server_type="emby",
+        server_name="EmbyMain",
+        user_name_to_id={"alice": "uid_a", "bob": "uid_b", "carol": "uid_c"},
+        user_count=3,
+    )
+    cache = {
+        "users": {
+            "alice_db": {
+                "done_items": [
+                    {
+                        "subject_id": "5551",
+                        "title": "一一",
+                        "year": "2000",
+                        "type": "movie",
+                        "rating": 5,
+                        "public_rating": 9.1,
+                        "comment": "镜头绝美",
+                        "genres": ["剧情"],
+                        "directors": ["杨德昌"],
+                        "create_time": "2026-12-10 20:00:00",
+                    },
+                    {
+                        "subject_id": "5552",
+                        "title": "烂片甲",
+                        "year": "2024",
+                        "type": "movie",
+                        "rating": 1,
+                        "comment": "太难看",
+                        "genres": ["喜剧"],
+                        "create_time": "2026-12-09 20:00:00",
+                    },
+                ],
+                "wish_items": [
+                    {"subject_id": "5552", "title": "烂片甲", "year": "2024", "type": "movie", "genres": ["喜剧"]},  # overlaps done -> skipped!
+                    {"subject_id": "5553", "title": "牯岭街少年杀人事件", "year": "1991", "type": "movie", "public_rating": 8.9, "comment": "周末必补", "genres": ["剧情"], "directors": ["杨德昌"]},
+                ],
+            },
+            "bob_db": {"done_items": [{"subject_id": "5554", "title": "普通片", "year": "2022", "type": "movie", "rating": 3, "genres": ["动作"]}], "wish_items": []},
+            "carol_db": {"done_items": [{"subject_id": "5554", "title": "普通片", "year": "2022", "type": "movie", "rating": 3, "genres": ["动作"]}], "wish_items": []},
+        }
+    }
+    stats = douban_mod.merge_douban_into_snapshot(
+        snap,
+        cache,
+        [("alice", "alice_db"), ("bob", "bob_db"), ("carol", "carol_db")],
+        now_utc=datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc),
+    )
+    picks_by_title = {p["title"]: p for p in stats["consensus_picks"]}
+    assert "一一" in picks_by_title and picks_by_title["一一"]["channel"] == "douban_peer_endorse"
+    assert "1位成员看过5★" in picks_by_title["一一"]["peer_note"]
+    assert "牯岭街少年杀人事件" in picks_by_title and picks_by_title["牯岭街少年杀人事件"]["channel"] == "douban_wish"
+    assert "烂片甲" not in picks_by_title  # 1★ + overlapping wish must NOT surface
+    assert "杨德昌" in snap.douban_top_directors
+    assert snap.douban_offlib_similar_seeds
+
+    # External watched rule: 1-of-3 high-star ("一一") -> NO penalty (+0.20 boost); 2-of-3 mid-star ("普通片") -> -1.5; 1★ ("烂片甲") -> -1.5
+    c_peer = disc.DiscoveryCandidate(media_type="movie", tmdb_id=10, title="一一", year="2000", channel="seed_movie")
+    c_half = disc.DiscoveryCandidate(media_type="movie", tmdb_id=11, title="普通片", year="2022", channel="seed_movie")
+    c_bad = disc.DiscoveryCandidate(media_type="movie", tmdb_id=12, title="烂片甲", year="2024", channel="seed_movie")
+    assert disc.compute_external_watched_penalty(c_peer, snap) > 0
+    assert disc.compute_external_watched_penalty(c_half, snap) <= -1.4
+    assert disc.compute_external_watched_penalty(c_bad, snap) <= -1.4
+
+    # 3. Personal Douban channels (douban_wish / douban_peer_endorse / douban_consensus) MUST pass even when TMDB vote_count == 0!
+    cfg = disc.DiscoveryConfig(min_rating=7.5, min_votes=150)
+    cn_wish_zero_tmdb = disc.DiscoveryCandidate(
+        media_type="movie", tmdb_id=20, title="冷门华语佳作", year="2022", channel="douban_wish",
+        vote_average=0.0, vote_count=0, douban_rating=8.6, release_date="2022-05-01",
+    )
+    cn_peer_low_tmdb = disc.DiscoveryCandidate(
+        media_type="movie", tmdb_id=21, title="一一", year="2000", channel="douban_peer_endorse",
+        vote_average=6.5, vote_count=3, douban_rating=9.1, release_date="2000-09-20",
+    )
+    assert disc.validate_release_and_quality(cn_wish_zero_tmdb, cfg, today=date(2026, 12, 23)) is True
+    assert disc.validate_release_and_quality(cn_peer_low_tmdb, cfg, today=date(2026, 12, 23)) is True
+
+    # llm_pick dual-rating: low TMDB votes passes when douban_rating >= cfg.min_rating, fails when douban_rating == 0
+    llm_cn_gem = disc.DiscoveryCandidate(
+        media_type="movie", tmdb_id=22, title="华语冷门遗珠", year="2021", channel="llm_pick",
+        vote_average=7.0, vote_count=5, douban_rating=8.4, release_date="2021-06-01",
+    )
+    llm_no_db = disc.DiscoveryCandidate(
+        media_type="movie", tmdb_id=23, title="无分冷门", year="2021", channel="llm_pick",
+        vote_average=7.0, vote_count=5, douban_rating=0.0, release_date="2021-06-01",
+    )
+    assert disc.validate_release_and_quality(llm_cn_gem, cfg, today=date(2026, 12, 23)) is True
+    assert disc.validate_release_and_quality(llm_no_db, cfg, today=date(2026, 12, 23)) is False
+
+    # 4. AI taste profiler prompt & query_library_taste expose Douban 5★ / 1★ / wish examples
+    _sys_p, user_p = disc.build_llm_taste_profile_prompt(snap, favorite_directors=["杨德昌"])
+    assert "douban_5star_favorites" in user_p and "镜头绝美" in user_p
+    assert "douban_disliked_avoid" in user_p and "烂片甲" in user_p
+    assert "douban_wishlist_craving" in user_p and "牯岭街少年杀人事件" in user_p
+
+    plugin_mod, _disc_mod, _stubs = _load_smartdiscover_plugin_module()
+    runtime = plugin_mod.CuratorToolRuntime(
+        library_snap=snap, mp_index=disc.MpDedupIndex(), cfg=cfg, today=date(2026, 12, 23), shortlist=[]
+    )
+    loved_json = runtime.query_library_taste(category="douban_loved")
+    assert "一一" in loved_json and "镜头绝美" in loved_json
+    disliked_json = runtime.query_library_taste(category="douban_disliked")
+    assert "烂片甲" in disliked_json
+    wanted_json = runtime.query_library_taste(category="wanted")
+    assert "牯岭街少年杀人事件" in wanted_json
+
+    # 5. Regression tests for v1.9.0 cold-review fixes:
+    # (a) Mixed 5★ + 3★ watched in 3-person household must NOT emit douban_peer_endorse;
+    #     20+ wishes must NOT starve douban_peer_endorse out of top-18; homonym movie diff year preserved!
+    snap_starve = disc.MediaLibrarySnapshot(
+        server_type="emby", server_name="EmbyMain",
+        user_name_to_id={"alice": "uid_a", "bob": "uid_b", "carol": "uid_c"}, user_count=3,
+    )
+    many_wishes = [
+        {"subject_id": "w_hom", "title": "无名", "year": "2023", "type": "movie", "public_rating": 8.0, "genres": ["悬疑"]},
+        *[
+            {"subject_id": f"w{i}", "title": f"想看片{i}", "year": "2024", "type": "movie", "public_rating": 8.5, "genres": ["剧情"]}
+            for i in range(20)
+        ],
+    ]
+    cache_starve = {
+        "users": {
+            "alice_db": {
+                "done_items": [
+                    {"subject_id": "d_hom_old", "title": "无名", "year": "2000", "type": "movie", "rating": 4, "genres": ["剧情"]},
+                    {"subject_id": "d_mix", "title": "大家其实看过", "year": "2021", "type": "movie", "rating": 5, "genres": ["剧情"], "create_time": "2026-12-15 20:00:00"},
+                    {"subject_id": "d_only1", "title": "独享神作", "year": "2022", "type": "movie", "rating": 5, "public_rating": 8.8, "genres": ["剧情"], "create_time": "2026-12-18 20:00:00"},
+                ],
+                "wish_items": many_wishes,
+            },
+            "bob_db": {"done_items": [{"subject_id": "d_mix", "title": "大家其实看过", "year": "2021", "type": "movie", "rating": 3, "genres": ["剧情"]}], "wish_items": []},
+            "carol_db": {"done_items": [{"subject_id": "d_mix", "title": "大家其实看过", "year": "2021", "type": "movie", "rating": 0, "genres": ["剧情"]}], "wish_items": []},
+        }
+    }
+    st_starve = douban_mod.merge_douban_into_snapshot(
+        snap_starve, cache_starve, [("alice", "alice_db"), ("bob", "bob_db"), ("carol", "carol_db")],
+        now_utc=datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc),
+    )
+    top18 = st_starve["consensus_picks"][:18]
+    assert any(p["title"] == "独享神作" and p["channel"] == "douban_peer_endorse" for p in top18)
+    assert not any(p["title"] == "大家其实看过" for p in st_starve["consensus_picks"])
+    assert any(w["title"] == "无名" and w["year"] == "2023" for w in snap_starve.douban_wish_examples)
+
+    # (b) v1 -> v2 schema upgrade immediately clears polluted wish_items and persists schema_version=2 even if wish hits 429
+    v1_cache = {
+        "users": {
+            "upg_u": {
+                "douban_id": "upg_u",
+                "nickname": "Upg",
+                "last_sync_utc": "2026-12-23T08:00:00+00:00",
+                "full_done_backfill": True,
+                "full_wish_backfill": True,
+                "done_items": [{"subject_id": "1", "title": "旧", "year": "2020", "type": "movie", "rating": 5}],
+                "wish_items": [{"subject_id": "1", "title": "旧污染", "year": "2020", "type": "movie", "rating": 5}],
+            }
+        }
+    }
+    def _upg_get(_s, url, timeout=10.0):
+        if "status=done" in url:
+            return (200, {"total": 1, "interests": [{"status": "done", "create_time": "2026-12-20 10:00:00", "rating": {"value": 5}, "comment": "新版短评", "subject": {"id": "1", "title": "旧", "year": "2020", "type": "movie", "rating": {"value": 8.5}}}]})
+        if "status=mark" in url:
+            return (429, None)
+        return (404, None)
+    with patch.object(douban_mod, "_get_json_bounded", side_effect=_upg_get):
+        upg_doc, upg_stats = douban_mod.sync_douban_cache(
+            v1_cache, [("u", "upg_u")], now_utc=datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc), page_delay_sec=0.0
+        )
+    assert upg_stats["rate_limited"] is True
+    assert upg_doc["users"]["upg_u"]["schema_version"] == 2
+    assert upg_doc["users"]["upg_u"]["full_done_backfill"] is True
+    assert upg_doc["users"]["upg_u"]["full_wish_backfill"] is False
+    assert upg_doc["users"]["upg_u"]["wish_items"] == []  # polluted v1 wish cleared!
+    assert upg_doc["users"]["upg_u"]["done_items"][0]["comment"] == "新版短评"
+
+    # (c) _collect_douban_offlib_similar_candidates calls TmdbChain.movie_recommend / tv_recommend (NOT tmdb_recommend)
+    #     and _lookup_douban_public_rating parses rating.average & rejects year mismatch
+    plugin = plugin_mod.SmartDiscover()
+    plugin.chain = MagicMock()
+    plugin.chain.match_doubaninfo.side_effect = [
+        {"type": "电影", "year": "2021", "rating": {"average": 8.3}},
+        {"type": "电影", "year": "1999", "rating": {"average": 9.0}},  # year mismatch!
+    ]
+    assert plugin._lookup_douban_public_rating("华语冷门", "movie", "2021", "tt123") == 8.3
+    assert plugin._lookup_douban_public_rating("华语冷门", "movie", "2021", "tt123") == 0.0
+
+    fake_mc = MagicMock()
+    fake_mc.recognize_by_meta.return_value = {"id": 8801, "media_type": "movie", "title": "一一", "release_date": "2000-09-20", "vote_average": 8.2, "vote_count": 500}
+    fake_tc = MagicMock()
+    fake_tc.movie_recommend.return_value = [
+        {"id": 8802, "media_type": "movie", "title": "海滩的一天", "release_date": "1983-01-01", "vote_average": 8.1, "vote_count": 300}
+    ]
+    raw_m: dict = {}
+    raw_t: dict = {}
+    with patch.object(plugin_mod, "MediaChain", return_value=fake_mc):
+        sim_cnt = plugin._collect_douban_offlib_similar_candidates(
+            snap, disc.MpDedupIndex(), cfg, date(2026, 12, 23), fake_tc, raw_m, raw_t
+        )
+    assert sim_cnt == 1 and 8802 in raw_m
+    fake_tc.movie_recommend.assert_called_with(8801)
 
 
 

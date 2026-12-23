@@ -824,6 +824,42 @@ class CuratorToolRuntime:
                 {"category": "recent_subscribed", "count": len(matched), "items": matched[:lim]}
             )
 
+        if cat in ("douban_loved", "douban_disliked"):
+            src_list = (
+                self.library_snap.douban_loved_examples
+                if cat == "douban_loved"
+                else self.library_snap.douban_disliked_examples
+            )
+            d_out: List[Dict[str, Any]] = []
+            for x in src_list:
+                if mtype_filter != "all" and x.get("media_type") != mtype_filter:
+                    continue
+                if q:
+                    hay = " ".join(
+                        [
+                            str(x.get("title") or ""),
+                            str(x.get("year") or ""),
+                            *(x.get("genres") or ()),
+                            *(x.get("tags") or ()),
+                        ]
+                    ).casefold()
+                    if q not in hay:
+                        continue
+                row_d: Dict[str, Any] = {
+                    "title": _clean_text(x.get("title") or "", 64),
+                    "year": _clean_text(x.get("year") or "", 8),
+                    "media_type": x.get("media_type") or "movie",
+                    "douban_star": int(x.get("rating") or 0),
+                    "in_library": bool(x.get("in_library")),
+                    "genres": [_clean_text(g, 20) for g in (x.get("genres") or ())[:3] if _clean_text(g, 20)],
+                }
+                if x.get("comment"):
+                    row_d["comment"] = _clean_text(x["comment"], 64)
+                d_out.append(row_d)
+                if len(d_out) >= lim:
+                    break
+            return _dump_compact_json({"category": cat, "query": query, "count": len(d_out), "items": d_out})
+
         if cat == "abandoned":
             seeds = list(self.library_snap.abandoned_seeds)
         else:
@@ -862,6 +898,33 @@ class CuratorToolRuntime:
             out.append(row)
             if len(out) >= lim:
                 break
+
+        if cat == "wanted" and len(out) < lim and self.library_snap.douban_wish_examples:
+            seen_t = {str(r.get("title") or "").casefold() for r in out}
+            for x in self.library_snap.douban_wish_examples:
+                if mtype_filter != "all" and x.get("media_type") != mtype_filter:
+                    continue
+                title_s = str(x.get("title") or "").strip()
+                if not title_s or title_s.casefold() in seen_t:
+                    continue
+                if q:
+                    hay = " ".join([title_s, str(x.get("year") or ""), *(x.get("genres") or ()), *(x.get("tags") or ())]).casefold()
+                    if q not in hay:
+                        continue
+                seen_t.add(title_s.casefold())
+                w_row: Dict[str, Any] = {
+                    "title": _clean_text(title_s, 64),
+                    "year": _clean_text(x.get("year") or "", 8),
+                    "media_type": x.get("media_type") or "movie",
+                    "genres": [_clean_text(g, 20) for g in (x.get("genres") or ())[:3] if _clean_text(g, 20)],
+                    "in_library": bool(x.get("in_library")),
+                    "source": "douban_wish",
+                }
+                if x.get("comment"):
+                    w_row["comment"] = _clean_text(x["comment"], 56)
+                out.append(w_row)
+                if len(out) >= lim:
+                    break
 
         return _dump_compact_json(
             {
@@ -1441,9 +1504,9 @@ class CuratorToolRuntime:
                         "query": {"type": "string", "default": "", "description": "可选关键词（类型名如科幻/悬疑，或片名片段）"},
                         "category": {
                             "type": "string",
-                            "enum": ["watched", "favorites", "wanted", "abandoned", "rejected", "recent_subscribed"],
+                            "enum": ["watched", "favorites", "wanted", "abandoned", "rejected", "recent_subscribed", "douban_loved", "douban_disliked"],
                             "default": "watched",
-                            "description": "查询维度：watched(已看)、favorites(收藏)、wanted(豆瓣想看)、abandoned(弃剧)、rejected(管理员删订)、recent_subscribed(近期已淘)",
+                            "description": "查询维度：watched(已看)、favorites(收藏)、wanted(豆瓣想看含库外)、abandoned(弃剧)、rejected(管理员删订)、recent_subscribed(近期已淘)、douban_loved(豆瓣4-5星好评含库外与短评)、douban_disliked(豆瓣1-2星避雷含库外与短评)",
                         },
                         "media_type": {
                             "type": "string",

@@ -17,12 +17,13 @@ from .discovery import (
     parse_iso_datetime,
 )
 
+_CACHE_SCHEMA_VERSION = 2  # v2: status=mark 想看修正 + public_rating/comment/tags + total 尾页判断
 _PAGE_SIZE = 50
 _MAX_INITIAL_DONE_PAGES = 30  # 首次回填最多 1,500 条看过
-_MAX_INITIAL_WISH_PAGES = 6   # 想看最多 300 条
+_MAX_INITIAL_WISH_PAGES = 16  # 想看最多 800 条（Douban Rexxar 使用 status=mark）
 _MAX_INCREMENTAL_PAGES = 6    # 日常增量最多翻 6 页
 _MAX_DONE_ITEMS_CAP = 1500    # 单用户持久化上限，防止 plugindata 无限膨胀
-_MAX_WISH_ITEMS_CAP = 300
+_MAX_WISH_ITEMS_CAP = 800
 _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 _MIN_SYNC_INTERVAL_HOURS = 12.0
 _CIRCUIT_BREAK_HOURS = 6.0
@@ -122,10 +123,35 @@ def _safe_star_rating(val: Any) -> int:
         return 0
 
 
+def _safe_public_rating(val: Any) -> float:
+    if isinstance(val, bool) or val is None:
+        return 0.0
+    try:
+        rv = float(val)
+        return round(rv, 1) if 0.0 < rv <= 10.0 else 0.0
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+
+
+def _sanitize_short_text(val: Any, max_len: int = 100) -> str:
+    if not val:
+        return ""
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", str(val))
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > max_len:
+        return text[: max(1, max_len - 1)].rstrip() + "…"
+    return text
+
+
 def parse_interest_entry(raw: Any, status: str) -> Optional[Dict[str, Any]]:
     """将豆瓣 Rexxar interest 字典提炼为紧凑持久化结构。"""
     if not isinstance(raw, Mapping):
         return None
+    raw_status = str(raw.get("status") or "").strip().lower()
+    if raw_status:
+        expected_raw = "mark" if status == "wish" else status.lower()
+        if raw_status != expected_raw:
+            return None
     subj = raw.get("subject")
     if not isinstance(subj, Mapping):
         return None
@@ -147,6 +173,17 @@ def parse_interest_entry(raw: Any, status: str) -> Optional[Dict[str, Any]]:
 
     r_obj = raw.get("rating")
     rating = _safe_star_rating(r_obj.get("value") if isinstance(r_obj, Mapping) else 0)
+
+    sr_obj = subj.get("rating")
+    public_rating = _safe_public_rating(sr_obj.get("value") if isinstance(sr_obj, Mapping) else 0)
+    comment = _sanitize_short_text(raw.get("comment"), 100)
+    user_tags: List[str] = []
+    for t in raw.get("tags") or []:
+        ts = _sanitize_short_text(t, 20)
+        if ts and ts not in user_tags:
+            user_tags.append(ts)
+            if len(user_tags) >= 6:
+                break
 
     genres: List[str] = []
     for g in subj.get("genres") or []:
@@ -173,7 +210,10 @@ def parse_interest_entry(raw: Any, status: str) -> Optional[Dict[str, Any]]:
         "type": stype,
         "status": status,
         "rating": rating,
+        "public_rating": public_rating,
         "create_time": str(raw.get("create_time") or "").strip(),
+        "comment": comment,
+        "tags": user_tags,
         "genres": genres,
         "directors": directors,
     }
@@ -270,6 +310,7 @@ def sync_douban_cache(
                 "douban_id": str(v.get("douban_id") or k),
                 "nickname": str(v.get("nickname") or ""),
                 "last_sync_utc": str(v.get("last_sync_utc") or ""),
+                "schema_version": int(v.get("schema_version") or 0),
                 "full_done_backfill": bool(v.get("full_done_backfill")),
                 "full_wish_backfill": bool(v.get("full_wish_backfill")),
                 "done_items": list(v.get("done_items") or [])[:_MAX_DONE_ITEMS_CAP],
@@ -307,15 +348,18 @@ def sync_douban_cache(
                     "douban_id": did,
                     "nickname": "",
                     "last_sync_utc": "",
+                    "schema_version": 0,
                     "full_done_backfill": False,
                     "full_wish_backfill": False,
                     "done_items": [],
                     "wish_items": [],
                 },
             )
+            needs_upgrade = int(ucache.get("schema_version") or 0) < _CACHE_SCHEMA_VERSION
             last_sync = parse_iso_datetime(ucache.get("last_sync_utc"))
             if (
                 not force_refresh
+                and not needs_upgrade
                 and ucache.get("full_done_backfill")
                 and ucache.get("full_wish_backfill")
                 and last_sync is not None
@@ -323,6 +367,14 @@ def sync_douban_cache(
             ):
                 stats["cached_users"] += 1
                 continue
+            if needs_upgrade:
+                # 立即清空旧版受 status=wish 污染的想看缓存并升级 schema_version，
+                # 避免 wish 中途触发限流后下次重试重复全量拉取 30 页 done
+                ucache["full_done_backfill"] = False
+                ucache["full_wish_backfill"] = False
+                ucache["wish_items"] = []
+                ucache["schema_version"] = _CACHE_SCHEMA_VERSION
+                stats["dirty"] = True
 
             try:
                 if not ucache.get("nickname"):
@@ -411,6 +463,7 @@ def sync_douban_cache(
                     continue
 
                 ucache["full_wish_backfill"] = True
+                ucache["schema_version"] = _CACHE_SCHEMA_VERSION
                 ucache["last_sync_utc"] = ref_now.isoformat()
                 consecutive_errors = 0
                 stats["synced_users"] += 1
@@ -500,6 +553,8 @@ def _sync_single_status(
     hit_known = False
     stopped = False
 
+    # Douban Rexxar 使用 status=mark 表示「想看」；传 status=wish 会混返全部状态！
+    api_status = "mark" if status == "wish" else status
     for page in range(max_pages):
         if stop_event is not None and getattr(stop_event, "is_set", lambda: False)():
             stopped = True
@@ -507,7 +562,7 @@ def _sync_single_status(
         start = page * _PAGE_SIZE
         url = (
             f"https://m.douban.com/rexxar/api/v2/user/{douban_id}/interests"
-            f"?type=movie&status={status}&count={_PAGE_SIZE}&start={start}"
+            f"?type=movie&status={api_status}&count={_PAGE_SIZE}&start={start}"
         )
         http_code, data = _get_json_bounded(sess, url, timeout=timeout)
         if _is_rate_limited(http_code):
@@ -535,6 +590,7 @@ def _sync_single_status(
                 and prev is not None
                 and str(prev.get("create_time") or "") == parsed["create_time"]
                 and _safe_star_rating(prev.get("rating")) == parsed["rating"]
+                and str(prev.get("comment") or "") == parsed["comment"]
             ):
                 hit_known = True
                 break
@@ -641,8 +697,16 @@ def merge_douban_into_snapshot(
                 seeds_by_title.setdefault((s.media_type, nbt), []).append(s)
 
     ext_watched_users_by_key: Dict[Tuple[str, str, str], set[str]] = {}
+    ext_high_star_by_key: Dict[Tuple[str, str, str], set[str]] = {}
+    ext_low_star_by_key: Dict[Tuple[str, str, str], set[str]] = {}
     offlib_candidates: Dict[str, Dict[str, Any]] = {}
     active_actors: set[str] = set()
+    loved_examples: List[Dict[str, Any]] = []
+    disliked_examples: List[Dict[str, Any]] = []
+    wish_examples: List[Dict[str, Any]] = []
+    offlib_directors: Dict[str, float] = {}
+    offlib_similar_by_user: Dict[str, List[Dict[str, Any]]] = {}
+    seen_similar_seed_keys: set[str] = set()
 
     for emby_user_hint, did in user_entries:
         ucache = users_map.get(did)
@@ -662,6 +726,9 @@ def merge_douban_into_snapshot(
             elif hint_norm in emby_uid_norm:
                 actor_id = emby_uid_norm[hint_norm]
         active_actors.add(actor_id)
+        user_done_sids: set[str] = set()
+        user_done_keys: set[Tuple[str, str, str]] = set()
+        user_wish_genre_count = 0
 
         for it in done_items:
             if not isinstance(it, Mapping):
@@ -673,17 +740,32 @@ def merge_douban_into_snapshot(
             if not nt:
                 continue
             year = str(it.get("year") or "").strip()
+            done_sid_raw = str(it.get("subject_id") or "").strip()
+            if done_sid_raw:
+                user_done_sids.add(done_sid_raw)
+            exact_nt = normalize_title(title)
+            if exact_nt:
+                user_done_keys.add((mtype, exact_nt, year))
             rating = _safe_star_rating(it.get("rating"))
+            pub_rating = _safe_public_rating(it.get("public_rating"))
+            comment = _sanitize_short_text(it.get("comment"), 80)
+            tags = [str(t).strip() for t in (it.get("tags") or []) if str(t).strip()][:4]
             genres = [str(g).strip() for g in (it.get("genres") or []) if str(g).strip()]
+            directors = [str(d).strip() for d in (it.get("directors") or []) if str(d).strip()][:2]
+            create_time_s = str(it.get("create_time") or "").strip()
             result["done_records"] += 1
 
-            # 1) 全量豆瓣看过（含库外）按星级贡献流派正负偏好
+            # 1) 全量豆瓣看过（含库外）按星级贡献流派正负偏好与常看导演
             if rating == 5:
                 for g in genres:
                     snap.genre_positive_weights[g] = snap.genre_positive_weights.get(g, 0.0) + 1.5
+                for d in directors:
+                    offlib_directors[d] = offlib_directors.get(d, 0.0) + 1.5
             elif rating == 4:
                 for g in genres:
                     snap.genre_positive_weights[g] = snap.genre_positive_weights.get(g, 0.0) + 0.9
+                for d in directors:
+                    offlib_directors[d] = offlib_directors.get(d, 0.0) + 0.8
             elif rating == 2:
                 for g in genres:
                     snap.genre_abandoned_weights[g] = snap.genre_abandoned_weights.get(g, 0.0) + 0.6
@@ -698,6 +780,40 @@ def merge_douban_into_snapshot(
             matched_seed = _match_single_seed(
                 seeds_by_title, mtype, nt, year, allow_later_season_year=(mtype == "tv" and has_season_suffix)
             )
+            in_lib_flag = matched_seed is not None or _is_in_library_title_keys(
+                snap, mtype, nt, year, has_season_suffix=has_season_suffix
+            )
+            if rating >= 4 and len(loved_examples) < 120:
+                loved_examples.append(
+                    {
+                        "title": base_title,
+                        "year": year,
+                        "media_type": mtype,
+                        "rating": rating,
+                        "public_rating": pub_rating,
+                        "comment": comment,
+                        "tags": tags,
+                        "genres": genres[:3],
+                        "in_library": in_lib_flag,
+                        "create_time": create_time_s,
+                    }
+                )
+            elif 1 <= rating <= 2 and len(disliked_examples) < 80:
+                disliked_examples.append(
+                    {
+                        "title": base_title,
+                        "year": year,
+                        "media_type": mtype,
+                        "rating": rating,
+                        "public_rating": pub_rating,
+                        "comment": comment,
+                        "tags": tags,
+                        "genres": genres[:3],
+                        "in_library": in_lib_flag,
+                        "create_time": create_time_s,
+                    }
+                )
+
             if matched_seed is not None:
                 result["matched_seeds"] += 1
                 if rating >= 4:
@@ -711,11 +827,33 @@ def merge_douban_into_snapshot(
                         matched_seed.manual_watched_users.add(actor_id)
                 continue
 
-            # 3) 库外豆瓣看过：记录外部已看人数（供防重惩罚）+ 统计高星共识典藏
-            if not _is_in_library_title_keys(snap, mtype, nt, year, has_season_suffix=has_season_suffix):
-                ext_watched_users_by_key.setdefault((mtype, nt, year), set()).add(actor_id)
+            # 3) 库外豆瓣看过：记录外部已看人数与星级分布（供防重惩罚 & 亲友安利）+ 收集库外高星相似种子
+            if not in_lib_flag:
+                ext_keys = [(mtype, nt, year)]
                 if mtype == "tv":
-                    ext_watched_users_by_key.setdefault((mtype, nt, ""), set()).add(actor_id)
+                    ext_keys.append((mtype, nt, ""))
+                for ek in ext_keys:
+                    ext_watched_users_by_key.setdefault(ek, set()).add(actor_id)
+                    if rating >= 4:
+                        ext_high_star_by_key.setdefault(ek, set()).add(actor_id)
+                    elif 1 <= rating <= 2:
+                        ext_low_star_by_key.setdefault(ek, set()).add(actor_id)
+
+                if rating == 5 and len(offlib_similar_by_user.get(actor_id, ())) < 4:
+                    sk = f"{mtype}:{nt}:{year}"
+                    if sk not in seen_similar_seed_keys:
+                        seen_similar_seed_keys.add(sk)
+                        offlib_similar_by_user.setdefault(actor_id, []).append(
+                            {
+                                "title": base_title,
+                                "year": year,
+                                "media_type": mtype,
+                                "has_season_suffix": has_season_suffix,
+                                "actor_id": actor_id,
+                                "source": "douban_5star",
+                            }
+                        )
+
                 sid = str(it.get("subject_id") or "").strip()
                 cand_dedup_key = f"tv:{nt}" if mtype == "tv" else f"sid:{sid}"
                 if sid:
@@ -728,18 +866,30 @@ def merge_douban_into_snapshot(
                             "year": year,
                             "has_season_suffix": has_season_suffix,
                             "genres": tuple(genres),
+                            "public_rating": pub_rating,
+                            "watched_users": set(),
                             "wish_users": set(),
                             "high_star_users": set(),
+                            "high_star_by_user": {},
+                            "high_star_latest_by_user": {},
+                            "high_star_comment": "",
                             "low_star_users": set(),
                             "star_sum": 0,
                             "star_cnt": 0,
                         },
                     )
+                    entry["watched_users"].add(actor_id)
+                    if pub_rating > entry["public_rating"]:
+                        entry["public_rating"] = pub_rating
                     if rating >= 4:
                         if actor_id not in entry["high_star_users"]:
                             entry["high_star_users"].add(actor_id)
+                            entry["high_star_by_user"][actor_id] = rating
+                            entry["high_star_latest_by_user"][actor_id] = create_time_s
                             entry["star_sum"] += rating
                             entry["star_cnt"] += 1
+                        if comment and not entry["high_star_comment"]:
+                            entry["high_star_comment"] = comment
                     elif 1 <= rating <= 2:
                         entry["low_star_users"].add(actor_id)
 
@@ -754,11 +904,54 @@ def merge_douban_into_snapshot(
             if not nt or not sid:
                 continue
             year = str(it.get("year") or "").strip()
+            exact_nt = normalize_title(title)
+            if sid in user_done_sids or (exact_nt and (mtype, exact_nt, year) in user_done_keys):
+                continue
+            pub_rating = _safe_public_rating(it.get("public_rating"))
+            comment = _sanitize_short_text(it.get("comment"), 80)
+            tags = [str(t).strip() for t in (it.get("tags") or []) if str(t).strip()][:4]
             genres = [str(g).strip() for g in (it.get("genres") or []) if str(g).strip()]
+            directors = [str(d).strip() for d in (it.get("directors") or []) if str(d).strip()][:2]
             result["wish_records"] += 1
 
-            if _is_in_library_title_keys(snap, mtype, nt, year, has_season_suffix=has_season_suffix):
+            # 想看风向同步温和滋养流派偏好与常看导演（单用户上限 40 条，防囤积几百条想看淹没已看历史）
+            if user_wish_genre_count < 40:
+                user_wish_genre_count += 1
+                for g in genres:
+                    snap.genre_positive_weights[g] = snap.genre_positive_weights.get(g, 0.0) + 0.35
+                for d in directors:
+                    offlib_directors[d] = offlib_directors.get(d, 0.0) + 0.35
+
+            in_lib_wish = _is_in_library_title_keys(snap, mtype, nt, year, has_season_suffix=has_season_suffix)
+            if len(wish_examples) < 60:
+                wish_examples.append(
+                    {
+                        "title": base_title,
+                        "year": year,
+                        "media_type": mtype,
+                        "public_rating": pub_rating,
+                        "comment": comment,
+                        "tags": tags,
+                        "genres": genres[:3],
+                        "in_library": in_lib_wish,
+                    }
+                )
+            if in_lib_wish:
                 continue
+            if len(offlib_similar_by_user.get(actor_id, ())) < 4:
+                sk = f"{mtype}:{nt}:{year}"
+                if sk not in seen_similar_seed_keys:
+                    seen_similar_seed_keys.add(sk)
+                    offlib_similar_by_user.setdefault(actor_id, []).append(
+                        {
+                            "title": base_title,
+                            "year": year,
+                            "media_type": mtype,
+                            "has_season_suffix": has_season_suffix,
+                            "actor_id": actor_id,
+                            "source": "douban_wish",
+                        }
+                    )
             cand_dedup_key = f"tv:{nt}" if mtype == "tv" else f"sid:{sid}"
             entry = offlib_candidates.setdefault(
                 cand_dedup_key,
@@ -769,27 +962,80 @@ def merge_douban_into_snapshot(
                     "year": year,
                     "has_season_suffix": has_season_suffix,
                     "genres": tuple(genres),
+                    "public_rating": pub_rating,
+                    "watched_users": set(),
                     "wish_users": set(),
                     "high_star_users": set(),
+                    "high_star_by_user": {},
+                    "high_star_latest_by_user": {},
+                    "high_star_comment": "",
                     "low_star_users": set(),
                     "star_sum": 0,
                     "star_cnt": 0,
                 },
             )
+            if pub_rating > entry["public_rating"]:
+                entry["public_rating"] = pub_rating
             entry["wish_users"].add(actor_id)
 
     snap.external_watched_counts = {k: len(v) for k, v in ext_watched_users_by_key.items()}
+    snap.external_watched_high_star_counts = {k: len(v) for k, v in ext_high_star_by_key.items()}
+    snap.external_watched_low_star_counts = {k: len(v) for k, v in ext_low_star_by_key.items()}
     snap.external_watched_user_total = len(active_actors)
     result["active_douban_users"] = len(active_actors)
 
-    picks: List[Dict[str, Any]] = []
+    def _dedup_examples(items: List[Dict[str, Any]], limit: int) -> List[Dict[str, Any]]:
+        seen_t: set[str] = set()
+        out: List[Dict[str, Any]] = []
+        for x in items:
+            nt = normalize_title(x.get("title"))
+            if not nt or nt in seen_t:
+                continue
+            seen_t.add(nt)
+            out.append(x)
+            if len(out) >= limit:
+                break
+        return out
+
+    loved_examples.sort(
+        key=lambda x: (int(x.get("rating") or 0), int(bool(x.get("comment"))), str(x.get("create_time") or "")),
+        reverse=True,
+    )
+    disliked_examples.sort(key=lambda x: (int(x.get("rating") or 5), -int(bool(x.get("comment")))))
+    snap.douban_loved_examples = _dedup_examples(loved_examples, 24)
+    snap.douban_disliked_examples = _dedup_examples(disliked_examples, 16)
+    snap.douban_wish_examples = _dedup_examples(wish_examples, 20)
+    snap.douban_top_directors = dict(sorted(offlib_directors.items(), key=lambda kv: (-kv[1], kv[0]))[:16])
+    # 按成员轮换公平抽取库外相似片种子（最多 6 个），防止首位成员包揽全部名额
+    rr_similar_seeds: List[Dict[str, Any]] = []
+    if offlib_similar_by_user:
+        for idx in range(4):
+            for u_k in sorted(offlib_similar_by_user.keys()):
+                u_seeds = offlib_similar_by_user[u_k]
+                if idx < len(u_seeds):
+                    rr_similar_seeds.append(u_seeds[idx])
+                    if len(rr_similar_seeds) >= 6:
+                        break
+            if len(rr_similar_seeds) >= 6:
+                break
+    snap.douban_offlib_similar_seeds = rr_similar_seeds
+
+    max_g_pos = max(snap.genre_positive_weights.values(), default=1.0) or 1.0
+    total_household = max(len(active_actors), int(snap.user_count or 0))
+    recent_90d_cutoff = (ref_now - timedelta(days=90)).strftime("%Y-%m-%d")
+
+    wish_picks: List[Dict[str, Any]] = []
+    consensus_only_picks: List[Dict[str, Any]] = []
+    peer_endorse_by_user: Dict[str, List[Dict[str, Any]]] = {}
     for entry in offlib_candidates.values():
         if entry["low_star_users"]:
             continue
         w_cnt = len(entry["wish_users"])
         h_cnt = len(entry["high_star_users"])
+        watched_cnt = len(entry["watched_users"])
+        pub_r = float(entry.get("public_rating") or 0.0)
         if w_cnt >= 1:
-            picks.append(
+            wish_picks.append(
                 {
                     "subject_id": entry["subject_id"],
                     "media_type": entry["media_type"],
@@ -797,15 +1043,18 @@ def merge_douban_into_snapshot(
                     "year": entry["year"],
                     "has_season_suffix": bool(entry.get("has_season_suffix")),
                     "genres": entry["genres"],
+                    "public_rating": pub_r,
                     "channel": "douban_wish",
                     "matched_users": set(entry["wish_users"]) | set(entry["high_star_users"]),
-                    "priority": w_cnt * 2.5 + h_cnt * 1.2,
+                    "priority": w_cnt * 2.5 + h_cnt * 1.2 + (pub_r * 0.05),
                 }
             )
         elif h_cnt >= 2:
             avg_star = entry["star_sum"] / max(1, entry["star_cnt"])
             if avg_star >= 4.2:
-                picks.append(
+                unwatched_cnt = max(0, total_household - watched_cnt)
+                peer_note = f"{h_cnt}位成员看过均{avg_star:.1f}★" + (f"，其余{unwatched_cnt}人未看" if unwatched_cnt > 0 else "")
+                consensus_only_picks.append(
                     {
                         "subject_id": entry["subject_id"],
                         "media_type": entry["media_type"],
@@ -813,14 +1062,74 @@ def merge_douban_into_snapshot(
                         "year": entry["year"],
                         "has_season_suffix": bool(entry.get("has_season_suffix")),
                         "genres": entry["genres"],
+                        "public_rating": pub_r,
+                        "peer_note": peer_note,
                         "channel": "douban_consensus",
                         "matched_users": set(entry["high_star_users"]),
-                        "priority": h_cnt * 1.6 + (avg_star - 4.0),
+                        "priority": h_cnt * 1.6 + (avg_star - 4.0) + (pub_r * 0.05),
+                    }
+                )
+        elif h_cnt == 1 and watched_cnt == 1 and total_household >= 3:
+            # 严格校验全家庭仅此 1 位成员看过（不含其他成员 3★/未打分已看），确保其余多数人确实没看过
+            endorser = next(iter(entry["high_star_users"]))
+            star = int(entry["high_star_by_user"].get(endorser, 0))
+            ctime = str(entry["high_star_latest_by_user"].get(endorser, "") or "")
+            is_recent_90d = bool(ctime and ctime[:10] >= recent_90d_cutoff)
+            if star == 5 or (star >= 4 and is_recent_90d):
+                g_aff = (
+                    sum(snap.genre_positive_weights.get(g, 0.0) / max_g_pos for g in entry["genres"]) / max(1, len(entry["genres"]))
+                    if entry["genres"]
+                    else 0.0
+                )
+                unwatched_cnt = max(1, total_household - watched_cnt)
+                note = f"1位成员看过{star}★，其余{unwatched_cnt}人未看"
+                if entry.get("high_star_comment"):
+                    note += f"（短评：{entry['high_star_comment'][:24]}）"
+                peer_endorse_by_user.setdefault(endorser, []).append(
+                    {
+                        "subject_id": entry["subject_id"],
+                        "media_type": entry["media_type"],
+                        "title": entry["title"],
+                        "year": entry["year"],
+                        "has_season_suffix": bool(entry.get("has_season_suffix")),
+                        "genres": entry["genres"],
+                        "public_rating": pub_r,
+                        "peer_note": note,
+                        "channel": "douban_peer_endorse",
+                        "matched_users": {endorser},
+                        "priority": (1.6 if is_recent_90d else 1.0) + (0.45 if star == 5 else 0.15) + g_aff * 0.5 + pub_r * 0.04,
+                        "_sort_key": (int(is_recent_90d), star, round(g_aff, 3), pub_r, ctime),
                     }
                 )
 
-    picks.sort(key=lambda x: (-x["priority"], x["title"]))
-    result["consensus_picks"] = picks[:24]
+    selected_peer: List[Dict[str, Any]] = []
+    if peer_endorse_by_user:
+        for u_list in peer_endorse_by_user.values():
+            u_list.sort(key=lambda x: x["_sort_key"], reverse=True)
+        for slot_idx in range(2):
+            for u_key in sorted(peer_endorse_by_user.keys()):
+                u_list = peer_endorse_by_user[u_key]
+                if slot_idx < len(u_list):
+                    item = dict(u_list[slot_idx])
+                    item.pop("_sort_key", None)
+                    selected_peer.append(item)
+                    if len(selected_peer) >= 6:
+                        break
+            if len(selected_peer) >= 6:
+                break
+
+    wish_picks.sort(key=lambda x: (-float(x["priority"]), str(x.get("title") or "")))
+    consensus_only_picks.sort(key=lambda x: (-float(x["priority"]), str(x.get("title") or "")))
+    selected_peer.sort(key=lambda x: (-float(x["priority"]), str(x.get("title") or "")))
+
+    # 在前 18 个 TMDB 核验名额内为三条豆瓣通道保留保底配额（想看 9 + 全家高星 4 + 亲友安利 5），避免大户想看饿死亲友安利！
+    reserved: List[Dict[str, Any]] = []
+    reserved.extend(wish_picks[:9])
+    reserved.extend(consensus_only_picks[:4])
+    reserved.extend(selected_peer[:5])
+    overflow = wish_picks[9:] + consensus_only_picks[4:] + selected_peer[5:]
+    overflow.sort(key=lambda x: (-float(x["priority"]), str(x.get("title") or "")))
+    result["consensus_picks"] = (reserved + overflow)[:28]
 
     _finalize_seed_lists(snap, seeds_by_key, now_utc=ref_now)
     return result
