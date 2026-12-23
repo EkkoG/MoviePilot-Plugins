@@ -1,0 +1,37 @@
+# MoviePilot-Plugins (v3) Development Guide
+
+## Scope & Architecture Principles
+- Collection of MoviePilot v3 plugins (`SmartDiscover`, `AnnualReport`, `MatureTagGuard`, etc.) under `plugins.v3/<pkg>/`, registered in `package.v3.json`.
+- Keep every plugin generic, standalone, and media-server-extensible: never hardcode private server IPs, household user names, or secret tokens; keep optional integrations (e.g. Douban) disabled-safe.
+- Respect host boundaries: torrent selection and seeder/quality filtering belong to MoviePilot's own filter rule groups—plugins should subscribe via host capabilities rather than duplicating torrent selection logic.
+
+## Host Capability Reuse & Network Hygiene
+- **Media Server**: Discover servers via `MediaServerHelper().get_services()`; normalize schemeless `host`, strip trailing `/emby`, and set `requests.Session().trust_env = False` so container proxy env vars never hijack LAN requests. Treat `"all"` in `sync_libraries` as unrestricted.
+- **External Requests**: For outbound calls (TMDB, Douban, etc.), reuse a shared session configured with `settings.PROXY`.
+- **Host LLM**: Call `LLMHelper.get_llm(streaming=False, thinking_level="auto")` on `main_loop_registry.current` via `asyncio.run_coroutine_threadsafe` (never pass `thinking_level="off"` or omit it—`None` resolves to `"off"` which injects `reasoning_effort="none"` and fails with HTTP `400` on LiteLLM/reasoning models); never hardcode `temperature`; pass `SystemMessage`/`HumanMessage`; always `await LLMHelper.close_llm(llm)`. For multi-stage reasoning (e.g. `AnnualReport`), widen timeouts, compact tool outputs, lower wave concurrency, and short-circuit follow-up LLM calls in the same run on failure.
+- **Metadata & Chains**: `self.chain.tmdb_info(tmdbid, MediaType.MOVIE)` already includes `credits`; `TmdbChain().person_credits()` is cast-only (filter `order > 8` cameos and `Self/Himself/Herself`); verify LLM-proposed titles with `MediaChain().recognize_by_meta(...)` (`±1` year check); rewrite TMDB image URLs with `settings.TMDB_IMAGE_DOMAIN`.
+- **Notifications & Cron**: Pass `timezone=settings.TZ` to `CronTrigger`; for private/direct delivery (e.g. Telegram `private_delivery`), always pass the explicit notification channel instance `source` alongside the target user ID.
+
+## FastAPI Endpoints, Security & Emby 4.8–4.11 Gotchas
+- **PageRender.vue POST Payloads & Auth**: FastAPI routes invoked by Vuetify `PageRender.vue` POST buttons send JSON bodies—declare body parameters with `Body(default=None)` instead of query-only params. Protect state-mutating/admin endpoints with `super_user` admin auth dependencies, and use `plugin_id = self.__class__.__name__` for clone safety.
+- **Emby REST Gotchas**:
+  - Always use `Filters=IsPlayed`, `Filters=IsFavorite`, `Filters=IsResumable` (never bare `IsResumable=true`).
+  - Request `Fields=...,UserData,UserDataLastPlayedDate,UserDataPlayCount` so `LastPlayedDate`/`PlayCount` are not omitted/zeroed; roll up `Episode` `PlaybackPositionTicks` via `SeriesId`.
+  - Support both Emby 4.8 and 4.9/4.10/4.11+ `ActivityLog` formats when distinguishing real playback from manual watched marks.
+  - When writing tags (`/Tags/Add`, `/Tags/Delete`, or item update), lock **only** `LockedFields=["Tags"]` with `LockData=False`; treat `404` on delete as already removed; add delayed read-back verification + retry to guard against concurrent metadata writers (e.g. `MediaInfoKeeper`), and guard manual whitelist/ledger updates against TOCTOU races.
+- **Douban & Analytics Rules**:
+  - Preserve both `status=mark` (wishlist) and `collect` (watched) as dual sources—never overwrite watched history with wishlist data.
+  - Treat Douban ratings as personal/small-group ratings; never apply public TMDB vote-count gates to them.
+  - Exclude `best_version` wash/upgrade subscriptions from new-title conversion metrics.
+
+## Vuetify UI, Copy & Ledger Safety
+- Follow `maoyanrank` detail-page layout: top 4 `VCard variant="tonal"` stat tiles, no nested outer `VCard` wrappers, monochrome `rounded="lg"` action buttons aligned right on the first section header, `VAlert` only for `warning`/`error`, visual components preferred over walls of text, and flatten any LLM dict/list fact items into clean Chinese strings before rendering.
+- Keep copy in concise plain Chinese without emojis, developer/ML jargon, or e-commerce/BI buzzwords.
+- Clear/reset UI buttons may only clear transient preview caches, never persistent subscription history, audit ledgers, or daily quota counters.
+
+## Verification Before Pushing
+1. Run syntax checks and unit tests (including FastAPI `TestClient` tests for button/admin routes):
+   ```bash
+   python3 -m py_compile plugins.v3/<pkg>/*.py && pytest -v tests/test_<pkg>.py
+   ```
+2. Bump both `plugin_version` and `package.v3.json` in lockstep when releasing.
