@@ -481,6 +481,7 @@ class EmbyInventoryClient:
             restrict_signals_to_library=bool(seed_excluded_lib_ids),
             real_playback_by_user=real_playback_by_user,
             playback_window_start_utc=playback_window_start,
+            user_name_to_id={uname: uid for uid, uname in users if uname and uid},
         )
 
 

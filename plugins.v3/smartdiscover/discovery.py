@@ -47,6 +47,8 @@ CHANNEL_LABELS: dict[str, str] = {
     "sequel": "系列作品补全",
     "theatrical_prequel": "院线热映补前作",
     "creator_gap": "最爱影人补完",
+    "douban_wish": "成员豆瓣想看",
+    "douban_consensus": "全家豆瓣高星典藏",
     "llm_pick": "AI 跨圈层发掘",
     "seed_movie": "猜你喜欢电影",
     "seed_short_series": "完结短剧精选",
@@ -108,6 +110,8 @@ class DiscoveryConfig:
     subscribe_username: str = "智能淘片"
     discovery_tag: str = "智能淘片"
     tag_ttl_days: int = 14
+    douban_enabled: bool = False
+    douban_users: str = ""
 
 
 @dataclass(frozen=True)
@@ -248,6 +252,11 @@ class MediaLibrarySnapshot:
     abandoned_seeds: list[MediaSeed] = field(default_factory=list)
     genre_positive_weights: dict[str, float] = field(default_factory=dict)
     genre_abandoned_weights: dict[str, float] = field(default_factory=dict)
+    genre_inventory_counts: dict[str, int] = field(default_factory=dict)
+    genre_watched_item_counts: dict[str, int] = field(default_factory=dict)
+    user_name_to_id: dict[str, str] = field(default_factory=dict)
+    external_watched_counts: dict[tuple[str, str, str], int] = field(default_factory=dict)
+    external_watched_user_total: int = 0
     total_movies: int = 0
     total_series: int = 0
     user_count: int = 0
@@ -286,6 +295,7 @@ class DiscoveryCandidate:
     source_seed_year: str = ""
     matched_users: set[str] = field(default_factory=set)
     episode_count: int = 0
+    runtime_minutes: int = 0
     adult: bool = False
     is_later_sequel: bool = True
     is_hidden_gem: bool = False
@@ -419,6 +429,7 @@ def build_library_snapshot(
     now_utc: Optional[datetime] = None,
     real_playback_by_user: Optional[Mapping[str, set[str]]] = None,
     playback_window_start_utc: Optional[datetime] = None,
+    user_name_to_id: Optional[Mapping[str, str]] = None,
 ) -> MediaLibrarySnapshot:
     """
     从标准化媒体库条目与多用户观影行为构建库存与画像快照。
@@ -438,6 +449,7 @@ def build_library_snapshot(
         server_type=server_type,
         server_name=server_name,
         user_count=len(user_signals),
+        user_name_to_id=dict(user_name_to_id) if user_name_to_id else {},
     )
     # item_id -> (mtype, tmdb_id, title, year, genres, allowed_for_seed)
     item_id_to_meta: dict[str, tuple[str, Optional[int], str, str, tuple[str, ...], bool]] = {}
@@ -502,6 +514,22 @@ def build_library_snapshot(
 
         if item_id:
             item_id_to_meta[item_id] = (mtype, tmdb_id, title, year, genres, allowed_for_seed)
+        elif allowed_for_seed:
+            for g in set(genres):
+                snap.genre_inventory_counts[g] = snap.genre_inventory_counts.get(g, 0) + 1
+
+    # 统一在去重合并完 item_id_to_meta 后再统计各流派库存数（解决排除库先扫描、主库后扫描时的漏计问题）
+    seen_inv_works: set[tuple[str, int]] = set()
+    for _iid, (imtype, itmdb, _ititle, _iyear, igenres, iallowed) in item_id_to_meta.items():
+        if not iallowed:
+            continue
+        if itmdb:
+            wkey = (imtype, itmdb)
+            if wkey in seen_inv_works:
+                continue
+            seen_inv_works.add(wkey)
+        for g in set(igenres):
+            snap.genre_inventory_counts[g] = snap.genre_inventory_counts.get(g, 0) + 1
 
     # 第二遍：扫描 Season，按 SeriesId 或 ParentId 关联剧集，按 tmdb_id 聚合最高本地季号（绝不默认给 1）
     for season_item in seasons_raw:
@@ -664,6 +692,12 @@ def build_library_snapshot(
             seed.abandoned_users.add(uid)
             for g in seed.genres:
                 snap.genre_abandoned_weights[g] = snap.genre_abandoned_weights.get(g, 0.0) + 0.6
+
+    # 统计库内每个流派实际被至少一位用户看过/收藏过的独立影片数（供题材消化率调节淘片权重）
+    for seed in seeds_by_key.values():
+        if seed.has_watched or seed.favorited_users:
+            for g in set(seed.genres):
+                snap.genre_watched_item_counts[g] = snap.genre_watched_item_counts.get(g, 0) + 1
 
     _finalize_seed_lists(snap, seeds_by_key, now_utc=now)
     return snap
@@ -1289,7 +1323,15 @@ def validate_release_and_quality(
 
     rel_date = parse_iso_date(candidate.release_date)
     if rel_date is None:
-        if candidate.channel in ("sequel", "next_season", "theatrical_prequel", "llm_pick", "creator_gap"):
+        if candidate.channel in (
+            "sequel",
+            "next_season",
+            "theatrical_prequel",
+            "llm_pick",
+            "creator_gap",
+            "douban_wish",
+            "douban_consensus",
+        ):
             return False
     else:
         if rel_date > ref_today:
@@ -1320,6 +1362,20 @@ def validate_release_and_quality(
             return False
         return True
 
+    if candidate.channel == "douban_wish":
+        if candidate.vote_average < max(6.8, cfg.min_rating - 0.5):
+            return False
+        if candidate.vote_count < max(20, min(50, cfg.min_votes // 3)):
+            return False
+        return True
+
+    if candidate.channel == "douban_consensus":
+        if candidate.vote_average < max(7.2, cfg.min_rating - 0.2):
+            return False
+        if candidate.vote_count < max(30, min(60, cfg.min_votes // 3)):
+            return False
+        return True
+
     if candidate.channel == "douban":
         effective_rating = max(candidate.vote_average, candidate.douban_rating)
         if effective_rating < cfg.min_rating:
@@ -1340,6 +1396,105 @@ def validate_release_and_quality(
     return True
 
 
+def compute_genre_digestion_bonus(
+    genres: Sequence[str],
+    library_snap: MediaLibrarySnapshot,
+) -> float:
+    """
+    基于库内「题材消化率（已看影片数 ÷ 库存影片数）」动态调节淘片权重：
+    - 囤积了大量影片但几乎无人看过的流派自动刹车（最高 -0.45）；
+    - 库存不大但消化率极高的紧缺刚需流派适当倾斜补货（最高 +0.35）。
+    """
+    inv = library_snap.genre_inventory_counts
+    watched = library_snap.genre_watched_item_counts
+    if not genres or not inv:
+        return 0.0
+
+    valid_rates = [
+        min(1.0, watched.get(g, 0) / cnt)
+        for g, cnt in inv.items()
+        if cnt >= 8
+    ]
+    if not valid_rates:
+        return 0.0
+    avg_rate = sum(valid_rates) / len(valid_rates)
+
+    deltas: list[float] = []
+    for g in genres:
+        cnt = inv.get(g, 0)
+        if cnt < 8:
+            continue
+        rate = min(1.0, watched.get(g, 0) / cnt)
+        if rate >= max(0.45, avg_rate * 1.4) and cnt <= 60:
+            starve_scale = min(1.0, (rate - max(0.40, avg_rate)) / 0.45)
+            deltas.append(0.15 + 0.20 * max(0.0, starve_scale))
+        elif cnt >= 25 and rate <= min(0.08, avg_rate * 0.45):
+            hoard_scale = min(1.0, (cnt - 20) / 60.0)
+            deltas.append(-(0.18 + 0.27 * hoard_scale))
+
+    if not deltas:
+        return 0.0
+    avg_delta = sum(deltas) / len(deltas)
+    return max(-0.45, min(0.35, avg_delta))
+
+
+def compute_runtime_balance_bonus(
+    candidate: DiscoveryCandidate,
+    rhythm: CalendarRhythm,
+) -> float:
+    """电影片长软平衡：工作日偏爱 85~125 分钟紧凑佳作、轻避 165 分钟以上超长片；周末放宽史诗长片。"""
+    if candidate.media_type != "movie" or candidate.runtime_minutes <= 0:
+        return 0.0
+    rt = candidate.runtime_minutes
+    if not rhythm.is_pre_weekend:
+        if 85 <= rt <= 125:
+            return 0.18
+        if rt >= 165:
+            return -0.22
+        return 0.0
+    if 135 <= rt <= 210:
+        return 0.15
+    if rt > 210:
+        return -0.10
+    return 0.0
+
+
+def compute_external_watched_penalty(
+    candidate: DiscoveryCandidate,
+    library_snap: MediaLibrarySnapshot,
+) -> float:
+    """若候选片已被多位家庭成员在豆瓣标过「看过」（如影院看过），降低淘片优先级，避免重复入库。"""
+    ext_counts = library_snap.external_watched_counts
+    if not ext_counts or candidate.channel in ("next_season", "douban_consensus", "douban_wish"):
+        return 0.0
+
+    mtype = candidate.media_type
+    year_s = (candidate.year or "").strip()
+    years_to_check = [year_s]
+    if mtype == "movie" and year_s.isdigit():
+        yi = int(year_s)
+        years_to_check.extend([str(yi - 1), str(yi + 1)])
+    elif mtype == "tv":
+        years_to_check.append("")
+
+    max_watched = 0
+    for raw_t in (candidate.title, candidate.original_title):
+        nt = normalize_title(raw_t)
+        if not nt:
+            continue
+        for y in years_to_check:
+            cnt = ext_counts.get((mtype, nt, y), 0)
+            if cnt > max_watched:
+                max_watched = cnt
+
+    if max_watched <= 0:
+        return 0.0
+    total_users = max(1, library_snap.external_watched_user_total)
+    if max_watched >= 2 or (total_users >= 2 and (max_watched / total_users) >= 0.5):
+        return -1.5
+    return -0.35
+
+
 def score_candidate(
     candidate: DiscoveryCandidate,
     library_snap: MediaLibrarySnapshot,
@@ -1348,7 +1503,7 @@ def score_candidate(
     today: Optional[date] = None,
     calendar: Optional[CalendarRhythm] = None,
 ) -> float:
-    """计算候选项综合推荐分（贝叶斯口碑 + 频道优先级 + 多人共振 + 口味匹配 + 小众遗珠 + 周末节奏）。"""
+    """计算候选项综合推荐分（贝叶斯口碑 + 频道优先级 + 多人共振 + 口味匹配 + 消化率 + 片长平衡 + 小众遗珠 + 周末节奏）。"""
     ref_today = today or date.today()
     rhythm = calendar or build_calendar_rhythm(ref_today)
 
@@ -1363,9 +1518,11 @@ def score_candidate(
 
     channel_bonus = {
         "next_season": 1.8,
+        "douban_wish": 1.55,
         "sequel": 1.5 if candidate.is_later_sequel else 1.25,
         "theatrical_prequel": 1.45,
         "llm_pick": 1.35,
+        "douban_consensus": 1.3,
         "creator_gap": 1.25,
         "seed_short_series": 1.05,
         "seed_movie": 1.0,
@@ -1382,6 +1539,10 @@ def score_candidate(
         neg_sum = sum(library_snap.genre_abandoned_weights.get(g, 0.0) / max_pos for g in candidate.genres)
         avg_affinity = (pos_sum - neg_sum * 0.8) / len(candidate.genres)
         genre_bonus = max(-0.8, min(1.0, avg_affinity * 1.1))
+
+    digestion_bonus = compute_genre_digestion_bonus(candidate.genres, library_snap)
+    runtime_bonus = compute_runtime_balance_bonus(candidate, rhythm)
+    ext_watched_penalty = compute_external_watched_penalty(candidate, library_snap)
 
     # 小众遗珠加权：高分且投票数处于非流量爆款区间（150~2500 票），避免只淘烂大街热门（幂等赋值）
     is_gem = (
@@ -1415,6 +1576,9 @@ def score_candidate(
         + channel_bonus
         + resonance_bonus
         + genre_bonus
+        + digestion_bonus
+        + runtime_bonus
+        + ext_watched_penalty
         + hidden_gem_bonus
         + rhythm_bonus
         + recency_bonus
@@ -1456,6 +1620,11 @@ def build_default_reason(candidate: DiscoveryCandidate) -> str:
         seed = f"《{candidate.source_seed_title}》" if candidate.source_seed_title else "常看电影"
         people = f"，{candidate.matched_user_count}位成员口味重合" if candidate.matched_user_count >= 2 else ""
         return f"喜欢{seed}的观众常看{people}（{rating_text}）"
+    if candidate.channel == "douban_wish":
+        people = f"{candidate.matched_user_count}位成员" if candidate.matched_user_count >= 2 else "家庭成员"
+        return f"{people}在豆瓣标记了想看，库里尚未收录（{rating_text}）"
+    if candidate.channel == "douban_consensus":
+        return f"{candidate.matched_user_count}位成员在豆瓣打出高星好评的库外经典（{rating_text}）"
     if candidate.channel == "douban":
         extra = f"，全季完结共{candidate.episode_count}集" if candidate.media_type == "tv" and candidate.episode_count else ""
         return f"豆瓣高分口碑榜入选{extra}，{gem_tag}库里尚未收录（{rating_text}）"
@@ -2118,6 +2287,8 @@ def build_llm_prompt(
             row["u"] = c.matched_user_count
         if c.media_type == "tv" and c.episode_count > 0:
             row["eps"] = c.episode_count
+        if c.media_type == "movie" and c.runtime_minutes > 0:
+            row["min"] = c.runtime_minutes
         # 有工具时不在 65 部宽漏斗里平铺碎片化简介，节省数千 token 留给按需调用的 get_media_detail / get_douban_info
         if c.overview and not tools_enabled:
             row["ov"] = c.overview[:65]

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from enum import Enum
 import importlib.util
 from pathlib import Path
@@ -37,6 +37,7 @@ _prov_pkg.__path__ = [str(_PLUGIN_DIR / "providers")]  # type: ignore[attr-defin
 sys.modules["smartdiscover_testpkg.providers"] = _prov_pkg
 
 discovery = _load_pkg_module("smartdiscover_testpkg.discovery", _PLUGIN_DIR / "discovery.py")
+douban_source = _load_pkg_module("smartdiscover_testpkg.douban_source", _PLUGIN_DIR / "douban_source.py")
 prov_base = _load_pkg_module("smartdiscover_testpkg.providers.base", _PLUGIN_DIR / "providers" / "base.py")
 prov_emby = _load_pkg_module("smartdiscover_testpkg.providers.emby", _PLUGIN_DIR / "providers" / "emby.py")
 providers = _load_pkg_module("smartdiscover_testpkg.providers", _PLUGIN_DIR / "providers" / "__init__.py")
@@ -2626,6 +2627,427 @@ def test_v171_host_aligned_pt_tool_dead_torrent_isolation_and_secret_redaction()
         assert live["added"] == 1
         assert sub_inst.add.call_args.kwargs["media_id"] == "904"
         assert pt_spy.call_count == 0
+
+
+def test_douban_source_parse_normalize_incremental_and_circuit_breaker():
+    douban_mod = douban_source
+
+    # 1. ID normalization & URL safety (including movie.douban.com and #fragment)
+    assert douban_mod.normalize_douban_id("alice_db") == "alice_db"
+    assert douban_mod.normalize_douban_id("https://www.douban.com/people/10000001/") == "10000001"
+    assert douban_mod.normalize_douban_id("https://m.douban.com/people/alice_db/statuses#top") == "alice_db"
+    assert douban_mod.normalize_douban_id("https://movie.douban.com/people/bob_db/collect") == "bob_db"
+    assert douban_mod.normalize_douban_id("../etc/passwd") == ""
+    assert douban_mod.normalize_douban_id("people") == ""
+
+    # 2. TV season suffix stripping
+    assert douban_mod.strip_tv_season_suffix("权力的游戏 第二季") == ("权力的游戏", True)
+    assert douban_mod.strip_tv_season_suffix("黑镜 S02") == ("黑镜", True)
+    assert douban_mod.strip_tv_season_suffix("Boys2") == ("Boys2", False)
+
+    # 3. Mixed mapping lines: emby=id, emby=url, bare id, bare url, comments, dedup
+    parsed = douban_mod.parse_douban_user_lines(
+        "# 家庭成员\n"
+        "alice=alice_db\n"
+        "bob=https://www.douban.com/people/bob_db/\n"
+        "10000001\n"
+        "https://movie.douban.com/people/10000002/collect\n"
+        "dup=alice_db\n"
+    )
+    assert parsed == [
+        ("alice", "alice_db"),
+        ("bob", "bob_db"),
+        (None, "10000001"),
+        (None, "10000002"),
+    ]
+
+    # 4. Sync initial backfill + 404 per-user skip (must NOT trip global breaker) + 429 mid-pagination preserving progress
+    now = datetime(2026, 12, 23, 8, 0, tzinfo=timezone.utc)
+    page0_items = [
+        {
+            "create_time": f"2026-12-20 20:00:{i:02d}",
+            "rating": {"value": 5},
+            "subject": {"id": f"p0_{i}", "title": f"片{i}", "year": "2020", "type": "movie", "genres": ["科幻"]},
+        }
+        for i in range(50)
+    ]
+    fake_responses = {
+        "https://m.douban.com/rexxar/api/v2/user/missing404": (404, None),
+        "https://m.douban.com/rexxar/api/v2/user/alice_db": (200, {"name": "示例用户"}),
+        "https://m.douban.com/rexxar/api/v2/user/alice_db/interests?type=movie&status=done&count=50&start=0": (
+            200,
+            {
+                "total": 1,
+                "interests": [
+                    {
+                        "create_time": "2026-12-20 20:00:00",
+                        "rating": {"value": 5},
+                        "subject": {
+                            "id": "1001",
+                            "title": "星际穿越",
+                            "year": "2014",
+                            "type": "movie",
+                            "genres": ["科幻", "冒险"],
+                            "directors": [{"name": "诺兰"}],
+                        },
+                    }
+                ],
+            },
+        ),
+        "https://m.douban.com/rexxar/api/v2/user/alice_db/interests?type=movie&status=wish&count=50&start=0": (
+            200,
+            {
+                "total": 1,
+                "interests": [
+                    {
+                        "create_time": "2026-12-21 10:00:00",
+                        "subject": {"id": "2002", "title": "新想看片", "year": "2025", "type": "movie", "genres": ["悬疑"]},
+                    }
+                ],
+            },
+        ),
+        "https://m.douban.com/rexxar/api/v2/user/rluser": (200, {"name": "限流用户"}),
+        "https://m.douban.com/rexxar/api/v2/user/rluser/interests?type=movie&status=done&count=50&start=0": (
+            200,
+            {"total": 100, "interests": page0_items},
+        ),
+        "https://m.douban.com/rexxar/api/v2/user/rluser/interests?type=movie&status=done&count=50&start=50": (429, None),
+    }
+
+    with patch.object(
+        douban_mod,
+        "_get_json_bounded",
+        side_effect=lambda _s, url, timeout=10.0: fake_responses.get(url, (404, None)),
+    ):
+        cache, stats = douban_mod.sync_douban_cache(
+            {},
+            [(None, "missing404"), ("alice", "alice_db"), (None, "rluser")],
+            now_utc=now,
+            page_delay_sec=0.0,
+        )
+        # missing404 did NOT trip global breaker -> alice_db succeeded!
+        assert stats["synced_users"] == 1
+        assert stats["rate_limited"] is True
+        assert stats["dirty"] is True
+        assert cache["users"]["alice_db"]["nickname"] == "示例用户"
+        assert len(cache["users"]["alice_db"]["done_items"]) == 1
+        assert len(cache["users"]["alice_db"]["wish_items"]) == 1
+        # Mid-pagination 429 preserved page 0 (50 items) without falsely marking backfill complete!
+        assert len(cache["users"]["rluser"]["done_items"]) == 50
+        assert cache["users"]["rluser"]["full_done_backfill"] is False
+        assert cache.get("circuit_open_until_utc")
+
+        # Within circuit-breaker window -> 0 HTTP calls, returns cached data
+        cache2, stats2 = douban_mod.sync_douban_cache(
+            cache,
+            [("alice", "alice_db")],
+            now_utc=now + timedelta(hours=1),
+            page_delay_sec=0.0,
+        )
+        assert stats2["rate_limited"] is True
+        assert stats2["cached_users"] == 1
+        assert len(cache2["users"]["alice_db"]["done_items"]) == 1
+        # Removed users pruned from cache
+        assert "rluser" not in cache2["users"]
+
+    # 5. Incremental sync stop + wish full-replace pruning after 12h + stop_event must NOT mark backfill done
+    later = now + timedelta(hours=15)
+    inc_calls = []
+
+    def _inc_get(_s, url, timeout=10.0):
+        inc_calls.append(url)
+        if "status=done&count=50&start=0" in url:
+            return (
+                200,
+                {
+                    "total": 2,
+                    "interests": [
+                        {
+                            "create_time": "2026-12-23 12:00:00",
+                            "rating": {"value": 4},
+                            "subject": {"id": "1002", "title": "新看过片", "year": "2026", "type": "movie", "genres": ["动作"]},
+                        },
+                        {
+                            "create_time": "2026-12-20 20:00:00",
+                            "rating": {"value": 5},
+                            "subject": {"id": "1001", "title": "星际穿越", "year": "2014", "type": "movie", "genres": ["科幻"]},
+                        },
+                    ],
+                },
+            )
+        if "status=wish&count=50&start=0" in url:
+            return (200, {"total": 0, "interests": []})
+        return (404, None)
+
+    with patch.object(douban_mod, "_get_json_bounded", side_effect=_inc_get):
+        cache3, stats3 = douban_mod.sync_douban_cache(
+            cache2, [("alice", "alice_db")], now_utc=later, page_delay_sec=0.0
+        )
+        assert stats3["synced_users"] == 1
+        assert [x["subject_id"] for x in cache3["users"]["alice_db"]["done_items"]] == ["1002", "1001"]
+        # Wish removed on Douban is pruned cleanly!
+        assert cache3["users"]["alice_db"]["wish_items"] == []
+
+    # stop_event set mid-backfill must NOT mark full_done_backfill=True
+    import threading
+
+    ev = threading.Event()
+    ev.set()
+    cache_stop, _ = douban_mod.sync_douban_cache(
+        {}, [("bob", "bob_db")], now_utc=later, page_delay_sec=0.0, stop_event=ev
+    )
+    assert cache_stop["users"] == {}
+
+    # 6. Partial page (49 items returned when total=60 due to deleted Douban subject) MUST continue to page 2!
+    def _partial_page_get(_s, url, timeout=10.0):
+        if url.endswith("/user/partial_u"):
+            return (200, {"name": "PartialUser"})
+        if "status=done&count=50&start=0" in url:
+            items = [
+                {"create_time": "2026-12-01 10:00:00", "rating": {"value": 4}, "subject": {"id": f"p0_{i}", "title": f"M{i}", "year": "2024", "type": "movie"}}
+                for i in range(49)
+            ]
+            return (200, {"total": 60, "interests": items})
+        if "status=done&count=50&start=50" in url:
+            items = [
+                {"create_time": "2026-11-01 10:00:00", "rating": {"value": 5}, "subject": {"id": f"p1_{i}", "title": f"N{i}", "year": "2023", "type": "movie"}}
+                for i in range(10)
+            ]
+            return (200, {"total": 60, "interests": items})
+        if "status=wish" in url:
+            return (200, {"total": 0, "interests": []})
+        return (404, None)
+
+    with patch.object(douban_mod, "_get_json_bounded", side_effect=_partial_page_get):
+        cache_pp, _ = douban_mod.sync_douban_cache({}, [("u", "partial_u")], now_utc=later, page_delay_sec=0.0)
+        assert len(cache_pp["users"]["partial_u"]["done_items"]) == 59
+
+
+def test_douban_merge_emby_dedup_ratings_external_watched_and_consensus():
+    douban_mod = douban_source
+    disc = discovery
+    dup_seed = disc.MediaSeed(
+        media_type="movie",
+        tmdb_id=100,
+        title="库内种子片",
+        year="2022",
+        genres=("科幻",),
+        watched_users={"uid_alice"},
+        abandoned_users={"uid_other"},
+    )
+    demote_seed = disc.MediaSeed(
+        media_type="movie",
+        tmdb_id=101,
+        title="看过但一星",
+        year="2023",
+        genres=("恐怖",),
+        watched_users={"uid_alice"},
+    )
+    series_seed = disc.MediaSeed(
+        media_type="tv",
+        tmdb_id=200,
+        title="权力的游戏",
+        year="2011",
+        genres=("奇幻",),
+        watched_users={"uid_alice"},
+    )
+    snap = disc.MediaLibrarySnapshot(
+        server_type="emby",
+        server_name="EmbyMain",
+        movie_tmdb_ids={100, 101},
+        tv_tmdb_ids={200},
+        title_keys={
+            ("movie", disc.normalize_title("库内种子片"), "2022"),
+            ("movie", disc.normalize_title("库内种子片"), ""),
+            ("movie", disc.normalize_title("看过但一星"), "2023"),
+            ("tv", disc.normalize_title("权力的游戏"), "2011"),
+            ("tv", disc.normalize_title("权力的游戏"), ""),
+        },
+        watched_movies=[dup_seed, demote_seed],
+        watched_series=[series_seed],
+        abandoned_seeds=[dup_seed],  # intentionally present in BOTH lists to test dedup!
+        user_name_to_id={"alice": "uid_alice"},
+        total_movies=2,
+        total_series=1,
+        user_count=1,
+    )
+    cache = {
+        "users": {
+            "alice_db": {
+                "done_items": [
+                    {"subject_id": "1", "title": "库内种子片", "year": "2022", "type": "movie", "rating": 5, "genres": ["科幻"]},
+                    {"subject_id": "1b", "title": "看过但一星", "year": "2023", "type": "movie", "rating": 1, "genres": ["恐怖"]},
+                    {"subject_id": "1c", "title": "权力的游戏 第三季", "year": "2013", "type": "tv", "rating": 5, "genres": ["奇幻"]},
+                    {"subject_id": "2", "title": "影院都看过", "year": "2024", "type": "movie", "rating": 3, "genres": ["动作"]},
+                    {"subject_id": "2t", "title": "站外热门剧 第一季", "year": "2023", "type": "tv", "rating": 3, "genres": ["剧情"]},
+                    {"subject_id": "3", "title": "全家典藏片", "year": "2019", "type": "movie", "rating": 5, "genres": ["悬疑"]},
+                ],
+                "wish_items": [
+                    {"subject_id": "5", "title": "豆瓣想看新片", "year": "2025", "type": "movie", "genres": ["科幻"]},
+                ],
+            },
+            "member2": {
+                "done_items": [
+                    {"subject_id": "2", "title": "影院都看过", "year": "2024", "type": "movie", "rating": 3, "genres": ["动作"]},
+                    {"subject_id": "2t", "title": "站外热门剧 第一季", "year": "2023", "type": "tv", "rating": 3, "genres": ["剧情"]},
+                    {"subject_id": "3", "title": "全家典藏片", "year": "2019", "type": "movie", "rating": 5, "genres": ["悬疑"]},
+                ],
+                "wish_items": [],
+            },
+        }
+    }
+
+    res = douban_mod.merge_douban_into_snapshot(
+        snap,
+        cache,
+        [("alice", "alice_db"), (None, "member2")],
+        now_utc=datetime(2026, 12, 23, 8, 0, tzinfo=timezone.utc),
+    )
+    assert res["active_douban_users"] == 2
+    # dup_seed, demote_seed, and TV season-suffixed series_seed ALL matched cleanly!
+    assert res["matched_seeds"] == 3
+    assert "uid_alice" in dup_seed.favorited_users
+    assert "douban:alice_db" not in dup_seed.positive_users
+    assert "uid_alice" in series_seed.favorited_users
+    # 1-star demotes Emby-watched seed out of watched_movies!
+    assert "uid_alice" not in demote_seed.watched_users
+    assert "uid_alice" in demote_seed.abandoned_users
+    assert all(s.tmdb_id != 101 for s in snap.watched_movies)
+    assert snap.genre_abandoned_weights.get("恐怖", 0) >= 1.0
+
+    # 共识与想看候选提取正确（库内剧集未泄漏进 consensus_picks）
+    pick_titles = {p["title"]: p["channel"] for p in res["consensus_picks"]}
+    assert pick_titles.get("豆瓣想看新片") == "douban_wish"
+    assert pick_titles.get("全家典藏片") == "douban_consensus"
+    assert "权力的游戏" not in pick_titles
+
+    # 影院都看过（电影）与 站外热门剧（剧集去季号）均受到显著外部已看降权
+    cfg = disc.DiscoveryConfig()
+    c_seen = disc.DiscoveryCandidate(
+        media_type="movie", tmdb_id=501, title="影院都看过", year="2024",
+        channel="seed_movie", vote_average=8.0, vote_count=1000, genres=("动作",),
+    )
+    c_fresh = disc.DiscoveryCandidate(
+        media_type="movie", tmdb_id=502, title="全新未看动作", year="2024",
+        channel="seed_movie", vote_average=8.0, vote_count=1000, genres=("动作",),
+    )
+    assert disc.score_candidate(c_fresh, snap, cfg, today=date(2026, 12, 23)) - disc.score_candidate(c_seen, snap, cfg, today=date(2026, 12, 23)) >= 1.4
+
+    tv_seen = disc.DiscoveryCandidate(
+        media_type="tv", tmdb_id=601, title="站外热门剧", year="2023", season=1,
+        channel="seed_short_series", vote_average=8.0, vote_count=1000, genres=("剧情",),
+    )
+    assert disc.compute_external_watched_penalty(tv_seen, snap) <= -1.4
+
+
+def test_genre_digestion_rate_excluded_order_and_movie_runtime_balance():
+    disc = discovery
+    # 1. Verify excluded-library-first duplicate item_id still counts in genre_inventory_counts
+    lib_items = [
+        {"Id": "1", "Type": "Movie", "Name": "A", "ProductionYear": 2022, "Genres": ["科幻"], "ProviderIds": {"Tmdb": "10"}, "_LibraryId": "excluded_lib"},
+        {"Id": "1", "Type": "Movie", "Name": "A", "ProductionYear": 2022, "Genres": ["科幻"], "ProviderIds": {"Tmdb": "10"}, "_LibraryId": "main_lib"},
+    ]
+    built_snap = disc.build_library_snapshot(lib_items, {}, seed_excluded_library_ids=("excluded_lib",))
+    assert built_snap.genre_inventory_counts.get("科幻") == 1
+
+    # 2. Starving high-digestion genre boosted vs hoarded stagnant genre penalized
+    snap = disc.MediaLibrarySnapshot(
+        genre_inventory_counts={"悬疑": 15, "剧情": 20, "恐怖": 45},
+        genre_watched_item_counts={"悬疑": 12, "剧情": 5, "恐怖": 1},
+    )
+    assert disc.compute_genre_digestion_bonus(("悬疑",), snap) > 0.15
+    assert disc.compute_genre_digestion_bonus(("恐怖",), snap) < -0.15
+
+    # 3. Movie runtime soft balance + unreleased douban_wish rejected
+    weekday = disc.build_calendar_rhythm(date(2026, 11, 18))
+    weekend = disc.build_calendar_rhythm(date(2026, 11, 20))
+    m_compact = disc.DiscoveryCandidate(media_type="movie", tmdb_id=1, title="A", year="2024", runtime_minutes=105)
+    m_epic = disc.DiscoveryCandidate(media_type="movie", tmdb_id=2, title="B", year="2024", runtime_minutes=180)
+    assert disc.compute_runtime_balance_bonus(m_compact, weekday) > 0
+    assert disc.compute_runtime_balance_bonus(m_epic, weekday) < 0
+    assert disc.compute_runtime_balance_bonus(m_epic, weekend) > 0
+
+    cfg = disc.DiscoveryConfig()
+    unreleased_wish = disc.DiscoveryCandidate(
+        media_type="movie", tmdb_id=9, title="未定档", year="", channel="douban_wish",
+        vote_average=8.5, vote_count=50, release_date="",
+    )
+    assert disc.validate_release_and_quality(unreleased_wish, cfg, today=date(2026, 12, 23)) is False
+
+    # 4. api_import_douban_users returns code=0 cleanly when DoubanSync is absent,
+    #    and imports users via MoviePilot v3 app.db.uow.run_sync_transaction + PluginInstance
+    plugin_mod, _disc_mod, _stubs = _load_smartdiscover_plugin_module()
+    plugin = plugin_mod.SmartDiscover()
+    imp_res = plugin.api_import_douban_users()
+    assert imp_res["code"] == 0
+
+    class _FakeCol:
+        def __eq__(self, _other):
+            return self
+        def __or__(self, _other):
+            return self
+
+    class _FakePluginInstance:
+        config_data = _FakeCol()
+        source_plugin_id = _FakeCol()
+        instance_id = _FakeCol()
+
+    class _FakeQuery:
+        def where(self, *_args, **_kwargs):
+            return self
+
+    class _FakeDB:
+        def execute(self, _stmt):
+            class _Res:
+                def all(self):
+                    return [('{"users": "alice_db, 10000001"}',)]
+            return _Res()
+
+    fake_sa = types.ModuleType("sqlalchemy")
+    fake_sa.select = lambda *_args, **_kwargs: _FakeQuery()
+    fake_pi_mod = types.ModuleType("app.db.models.plugininstance")
+    fake_pi_mod.PluginInstance = _FakePluginInstance
+    fake_uow_mod = types.ModuleType("app.db.uow")
+    fake_uow_mod.run_sync_transaction = lambda fn: fn(_FakeDB())
+
+    saved_cfg: dict = {}
+    plugin.get_config = lambda: dict(saved_cfg)
+    plugin.update_config = lambda c: saved_cfg.update(c)
+    with patch.dict(
+        sys.modules,
+        {
+            "sqlalchemy": fake_sa,
+            "app.db.models": types.ModuleType("app.db.models"),
+            "app.db.models.plugininstance": fake_pi_mod,
+            "app.db.uow": fake_uow_mod,
+        },
+    ):
+        v3_res = plugin.api_import_douban_users()
+    assert v3_res["code"] == 0
+    assert "已导入 2 位豆瓣用户" in v3_res["msg"]
+    assert "alice_db" in saved_cfg.get("douban_users", "")
+    assert "10000001" in saved_cfg.get("douban_users", "")
+
+    # Also test one-shot import_douban_once switch inside init_plugin
+    saved_cfg2: dict = {}
+    plugin2 = plugin_mod.SmartDiscover()
+    plugin2.update_config = lambda c: saved_cfg2.update(c)
+    with patch.dict(
+        sys.modules,
+        {
+            "sqlalchemy": fake_sa,
+            "app.db.models": types.ModuleType("app.db.models"),
+            "app.db.models.plugininstance": fake_pi_mod,
+            "app.db.uow": fake_uow_mod,
+        },
+    ):
+        plugin2.init_plugin({"enabled": True, "douban_enabled": False, "douban_users": "", "import_douban_once": True})
+    assert saved_cfg2.get("douban_enabled") is True
+    assert saved_cfg2.get("import_douban_once") is False
+    assert "alice_db" in saved_cfg2.get("douban_users", "")
+    assert "10000001" in saved_cfg2.get("douban_users", "")
+
+
 
 
 

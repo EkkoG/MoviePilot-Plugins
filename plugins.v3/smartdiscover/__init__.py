@@ -79,6 +79,12 @@ from .discovery import (
     validate_ended_short_series,
     validate_release_and_quality,
 )
+from .douban_source import (
+    merge_douban_into_snapshot,
+    normalize_douban_id,
+    parse_douban_user_lines,
+    sync_douban_cache,
+)
 from .providers import (
     MediaLibraryProvider,
     ProviderScanError,
@@ -243,6 +249,11 @@ def _extract_media_info_fields(media: Any) -> Dict[str, Any]:
         imdb_id = str(getattr(media, "imdb_id", None) or extract_detail_imdb_id(raw) or "").strip().lower()
         poster_url = _build_tmdb_poster_url(str(getattr(media, "poster_path", None) or raw.get("poster_path") or ""))
 
+    raw_rt = raw.get("runtime") if isinstance(media, dict) else (getattr(media, "runtime", None) or raw.get("runtime"))
+    rt_minutes = 0
+    if isinstance(raw_rt, (int, float)) and not isinstance(raw_rt, bool) and int(raw_rt) > 0:
+        rt_minutes = int(raw_rt)
+
     return {
         "tmdb_id": tmdb_id,
         "media_type": mtype,
@@ -257,6 +268,7 @@ def _extract_media_info_fields(media: Any) -> Dict[str, Any]:
         "genres": genres,
         "imdb_id": imdb_id,
         "poster_url": poster_url,
+        "runtime_minutes": rt_minutes,
         "raw": raw,
     }
 
@@ -282,7 +294,7 @@ class SmartDiscover(_PluginBase):
         "自动发现并订阅库外高分电影、已完结单季短剧、已看剧集下一季和系列续集（支持复用主程序 AI 终选）。"
     )
     plugin_icon = "Youtube_A.png"
-    plugin_version = "1.7.1"
+    plugin_version = "1.8.0"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "smartdiscover_"
@@ -326,6 +338,8 @@ class SmartDiscover(_PluginBase):
         self._llm_tools_enabled: bool = True
         self._llm_pt_check_enabled: bool = True
         self._llm_web_search_enabled: bool = True
+        self._douban_enabled: bool = False
+        self._douban_users: str = ""
 
     def init_plugin(self, config: Optional[Dict[str, Any]] = None) -> None:
         """读取并校验配置，不清除运行中停止信号，不产生隐式订阅副作用。"""
@@ -367,6 +381,31 @@ class SmartDiscover(_PluginBase):
             self._llm_tools_enabled = bool(config.get("llm_tools_enabled", True))
             self._llm_pt_check_enabled = bool(config.get("llm_pt_check_enabled", True))
             self._llm_web_search_enabled = bool(config.get("llm_web_search_enabled", True))
+            self._douban_enabled = bool(config.get("douban_enabled", False))
+            self._douban_users = str(config.get("douban_users") or "").strip()
+
+        if bool(config.get("import_douban_once", False)):
+            try:
+                imported_ids = self._discover_mp_douban_sync_users()
+                with self._config_lock:
+                    existing_text = self._douban_users
+                    existing_pairs = parse_douban_user_lines(existing_text)
+                    existing_dids = {did.casefold() for _eu, did in existing_pairs}
+                    new_lines = [did for did in imported_ids if did.casefold() not in existing_dids]
+                    if new_lines:
+                        self._douban_users = "\n".join([*([existing_text] if existing_text else []), *new_lines])
+                        self._douban_enabled = True
+                    updated_cfg = dict(config)
+                    updated_cfg["douban_users"] = self._douban_users
+                    updated_cfg["douban_enabled"] = self._douban_enabled
+                    updated_cfg["import_douban_once"] = False
+                self.update_config(updated_cfg)
+                if new_lines:
+                    logger.info(f"[SmartDiscover] 已从豆瓣同步插件导入 {len(new_lines)} 位豆瓣成员")
+                else:
+                    logger.info("[SmartDiscover] 未发现可新增的豆瓣同步插件成员")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[SmartDiscover] 保存时导入豆瓣成员失败: {sanitize_secret_text(str(exc), [])}")
 
     def _snapshot_config(self) -> DiscoveryConfig:
         with self._config_lock:
@@ -397,6 +436,8 @@ class SmartDiscover(_PluginBase):
                 subscribe_username=self._subscribe_username,
                 discovery_tag=self._discovery_tag,
                 tag_ttl_days=self._tag_ttl_days,
+                douban_enabled=self._douban_enabled,
+                douban_users=self._douban_users,
             )
 
     def get_state(self) -> bool:
@@ -654,6 +695,14 @@ class SmartDiscover(_PluginBase):
                 "summary": "立即同步推广标签",
                 "description": "为已入库的近期淘片补打推广标签，并摘除已过期的旧标签",
             },
+            {
+                "path": "/import_douban_users",
+                "endpoint": self.api_import_douban_users,
+                "auth": "bear",
+                "methods": ["POST"],
+                "summary": "从豆瓣同步插件预填豆瓣用户",
+                "description": "一次性读取同 MoviePilot 实例内已配置的豆瓣用户清单，补入本插件配置（不产生强依赖）",
+            },
         ]
 
     def stop_service(self) -> None:
@@ -715,6 +764,111 @@ class SmartDiscover(_PluginBase):
             message=str(res.get("msg") or "标签同步完成"),
         )
         return res
+
+    @staticmethod
+    def _discover_mp_douban_sync_users() -> List[str]:
+        """可选便捷辅助：读取同实例 MoviePilot 中「豆瓣同步」插件的成员 ID（失败静默返回空列表）。"""
+        imported_ids: List[str] = []
+        seen_l: set[str] = set()
+
+        def _collect_from_cfg(cfg_obj: Any) -> None:
+            if not isinstance(cfg_obj, dict):
+                return
+            raw_users = cfg_obj.get("users") or cfg_obj.get("user_ids") or ""
+            if isinstance(raw_users, list):
+                tokens = [str(x).strip() for x in raw_users if str(x).strip()]
+            else:
+                tokens = [p.strip() for p in re.split(r"[,，;\n\r]+", str(raw_users)) if p.strip()]
+            for tok in tokens:
+                did = normalize_douban_id(tok)
+                if did and did.casefold() not in seen_l:
+                    seen_l.add(did.casefold())
+                    imported_ids.append(did)
+
+        # 1. MoviePilot v3 主路径：查询 PluginInstance 表（source_plugin_id / instance_id 为 DoubanSync）
+        try:
+            from sqlalchemy import select
+            from app.db.models.plugininstance import PluginInstance
+            from app.db.uow import run_sync_transaction
+
+            def _q_douban_cfg(db: Any) -> List[Any]:
+                rows = db.execute(
+                    select(PluginInstance.config_data).where(
+                        (PluginInstance.source_plugin_id == "DoubanSync")
+                        | (PluginInstance.instance_id == "DoubanSync")
+                    )
+                ).all()
+                return [r[0] for r in rows if r and r[0]]
+
+            for raw_cfg in run_sync_transaction(_q_douban_cfg) or ():
+                if isinstance(raw_cfg, str):
+                    try:
+                        raw_cfg = json.loads(raw_cfg)
+                    except ValueError:
+                        continue
+                _collect_from_cfg(raw_cfg)
+        except ImportError:
+            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[SmartDiscover] 查询 v3 PluginInstance 豆瓣配置跳过: {sanitize_secret_text(str(exc), [])}")
+
+        # 2. 兼容兜底：查询 SystemConfigOper（兼容 v3 app.db.oper.systemconfig 与旧版 app.db.systemconfig_oper）
+        if not imported_ids:
+            oper_cls = None
+            for mod_path in ("app.db.oper.systemconfig", "app.db.systemconfig_oper"):
+                try:
+                    mod = __import__(mod_path, fromlist=["SystemConfigOper"])
+                    oper_cls = getattr(mod, "SystemConfigOper", None)
+                    if oper_cls is not None:
+                        break
+                except ImportError:
+                    continue
+            if oper_cls is not None:
+                try:
+                    oper = oper_cls()
+                    for key in ("DoubanSync", "plugin.DoubanSync", "PluginConfigs"):
+                        val = oper.get(key)
+                        if not isinstance(val, dict):
+                            continue
+                        if key == "PluginConfigs":
+                            sub = val.get("DoubanSync")
+                            if not isinstance(sub, dict):
+                                continue
+                            _collect_from_cfg(sub)
+                        else:
+                            _collect_from_cfg(val)
+                        if imported_ids:
+                            break
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(f"[SmartDiscover] 查询 SystemConfig 豆瓣配置跳过: {sanitize_secret_text(str(exc), [])}")
+
+        return imported_ids
+
+    def api_import_douban_users(self) -> Dict[str, Any]:
+        """一次性从同实例 MoviePilot 豆瓣插件预填用户清单（兼容 v3 PluginInstance 与旧版 SystemConfig，无强依赖）。"""
+        imported_ids = self._discover_mp_douban_sync_users()
+
+        if not imported_ids:
+            return {"code": 0, "msg": "未在当前 MoviePilot 中找到已配置的豆瓣用户，可直接在配置页粘贴「Emby用户名=豆瓣ID」"}
+
+        with self._config_lock:
+            existing_text = self._douban_users
+        existing_pairs = parse_douban_user_lines(existing_text)
+        existing_dids = {did.casefold() for _eu, did in existing_pairs}
+        new_lines = [did for did in imported_ids if did.casefold() not in existing_dids]
+        if not new_lines:
+            return {"code": 0, "msg": f"已检测到的 {len(imported_ids)} 位豆瓣用户均在列表中，无需重复导入"}
+
+        merged_text = "\n".join([*([existing_text] if existing_text else []), *new_lines])
+        try:
+            current_cfg = dict(self.get_config() or {})
+            current_cfg["douban_users"] = merged_text
+            current_cfg["douban_enabled"] = True
+            self.update_config(current_cfg)
+            self.init_plugin(current_cfg)
+        except Exception as exc:  # noqa: BLE001
+            return {"code": 1, "msg": f"保存导入结果失败：{sanitize_secret_text(str(exc), [])}"}
+        return {"code": 0, "msg": f"已导入 {len(new_lines)} 位豆瓣用户并开启豆瓣数据源（可在配置页补充 Emby 用户名映射）"}
 
     def sync_pending_tags(
         self,
@@ -1151,6 +1305,7 @@ class SmartDiscover(_PluginBase):
                 genres=item["genres"],
                 overview=item["overview"],
                 poster_url=item["poster_url"],
+                runtime_minutes=item["runtime_minutes"],
                 adult=item["adult"],
             )
             if is_already_known(cand, library_snap, mp_index):
@@ -1570,6 +1725,7 @@ class SmartDiscover(_PluginBase):
                     poster_url=item["poster_url"],
                     source_seed_title=prop.get("cluster") or "",
                     taste_cluster=prop.get("cluster") or "",
+                    runtime_minutes=item["runtime_minutes"],
                     adult=item["adult"],
                     reason=prop.get("reason") or "",
                 )
@@ -1622,12 +1778,16 @@ class SmartDiscover(_PluginBase):
                     if prev is not None:
                         cand.matched_users |= prev.matched_users
                         cand.douban_rating = max(cand.douban_rating, prev.douban_rating)
+                        if prev.channel in ("douban_wish", "douban_consensus"):
+                            cand.channel = prev.channel
                     raw_movie_recs[tid] = cand
                 else:
                     prev = raw_tv_recs.get(tid)
                     if prev is not None:
                         cand.matched_users |= prev.matched_users
                         cand.douban_rating = max(cand.douban_rating, prev.douban_rating)
+                        if prev.channel in ("douban_wish", "douban_consensus"):
+                            cand.channel = prev.channel
                     raw_tv_recs[tid] = cand
                 total_verified += 1
 
@@ -1666,9 +1826,115 @@ class SmartDiscover(_PluginBase):
                 cand.imdb_id = det_imdb
             if not cand.poster_url and detail.get("poster_path"):
                 cand.poster_url = _build_tmdb_poster_url(str(detail["poster_path"]))
+            raw_rt = detail.get("runtime")
+            if isinstance(raw_rt, (int, float)) and not isinstance(raw_rt, bool) and int(raw_rt) > 0:
+                cand.runtime_minutes = int(raw_rt)
         if cand.adult or not validate_release_and_quality(cand, cfg, today=today):
             return False
         return not is_already_known(cand, library_snap, mp_index)
+
+    def _collect_douban_user_candidates(
+        self,
+        douban_picks: Sequence[Mapping[str, Any]],
+        library_snap: MediaLibrarySnapshot,
+        mp_index: MpDedupIndex,
+        cfg: DiscoveryConfig,
+        today: date,
+        raw_movie_recs: Dict[int, DiscoveryCandidate],
+        raw_tv_recs: Dict[int, DiscoveryCandidate],
+    ) -> int:
+        """将内置豆瓣用户「想看 / 全家高星共识」库外候选经 TMDB 实名核验并入统一去重池。"""
+        if not douban_picks:
+            return 0
+        media_chain = MediaChain()
+        added = 0
+        lookups = 0
+        for pick in douban_picks[:24]:
+            if self._stop_event.is_set() or lookups >= 12:
+                break
+            mtype = str(pick.get("media_type") or "movie")
+            if mtype == "movie" and not cfg.include_movies:
+                continue
+            if mtype == "tv" and not cfg.include_short_series:
+                continue
+            title = str(pick.get("title") or "").strip()
+            year = str(pick.get("year") or "").strip()
+            has_season_suffix = bool(pick.get("has_season_suffix"))
+            if not title:
+                continue
+            lookups += 1
+            mp_mtype = MediaType.MOVIE if mtype == "movie" else MediaType.TV
+            query_str = title if (mtype == "tv" and has_season_suffix) else f"{title} {year}".strip()
+            try:
+                rec = media_chain.recognize_by_meta(
+                    MetaInfo(query_str, force_video=True, mtype=mp_mtype),
+                    media_source=MediaSource.TMDB,
+                    mtype=mp_mtype,
+                    obtain_images=False,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[SmartDiscover] 豆瓣成员候选《{title}》转 TMDB 失败: {exc}")
+                continue
+            if not rec:
+                continue
+            item = _extract_media_info_fields(rec)
+            tid = item["tmdb_id"]
+            if not tid or not item["title"]:
+                continue
+            if item["media_type"] and item["media_type"] != mtype:
+                continue
+            # 电影与第一季剧集严格 ±1 年校验；多季剧集后续季只要求不早于首播年前 1 年
+            if year.isdigit() and item["year"].isdigit():
+                if mtype == "tv" and has_season_suffix:
+                    if int(year) < int(item["year"]) - 1:
+                        continue
+                elif abs(int(year) - int(item["year"])) > 1:
+                    continue
+            cand = DiscoveryCandidate(
+                media_type=mtype,
+                tmdb_id=tid,
+                imdb_id=item["imdb_id"],
+                title=item["title"],
+                original_title=item["original_title"],
+                year=item["year"],
+                season=1 if mtype == "tv" else None,
+                channel=str(pick.get("channel") or "douban_wish"),
+                vote_average=item["vote_average"],
+                vote_count=item["vote_count"],
+                release_date=item["release_date"],
+                genres=item["genres"] or tuple(pick.get("genres") or ()),
+                overview=item["overview"],
+                poster_url=item["poster_url"],
+                matched_users=set(pick.get("matched_users") or ()),
+                runtime_minutes=item["runtime_minutes"],
+                adult=item["adult"],
+            )
+            if is_already_known(cand, library_snap, mp_index):
+                continue
+            if not validate_release_and_quality(cand, cfg, today=today):
+                continue
+            channel_rank = {"douban_wish": 3, "douban_consensus": 2}
+            if mtype == "movie":
+                prev = raw_movie_recs.get(tid)
+                if prev is None:
+                    raw_movie_recs[tid] = cand
+                    added += 1
+                else:
+                    prev.matched_users |= cand.matched_users
+                    if channel_rank.get(cand.channel, 0) > channel_rank.get(prev.channel, 0):
+                        prev.channel = cand.channel
+                    if cand.runtime_minutes > 0 and prev.runtime_minutes <= 0:
+                        prev.runtime_minutes = cand.runtime_minutes
+            else:
+                prev = raw_tv_recs.get(tid)
+                if prev is None:
+                    raw_tv_recs[tid] = cand
+                    added += 1
+                else:
+                    prev.matched_users |= cand.matched_users
+                    if channel_rank.get(cand.channel, 0) > channel_rank.get(prev.channel, 0):
+                        prev.channel = cand.channel
+        return added
 
     def _collect_candidates(
         self,
@@ -1679,6 +1945,7 @@ class SmartDiscover(_PluginBase):
         *,
         recent_subscribed: Sequence[str] = (),
         rejected_titles: Sequence[str] = (),
+        douban_user_picks: Sequence[Mapping[str, Any]] = (),
     ) -> Tuple[List[DiscoveryCandidate], List[str], CalendarRhythm, Optional[HouseholdTasteProfile], bool]:
         """从多频道召回候选并通过质量、完结短剧、影人补完、院线前作、AI 跨圈层与全库查重过滤。"""
         tmdb_chain = TmdbChain()
@@ -1936,6 +2203,12 @@ class SmartDiscover(_PluginBase):
         if cfg.include_douban and not self._stop_event.is_set():
             self._collect_douban_candidates(library_snap, mp_index, cfg, today, raw_movie_recs, raw_tv_recs)
 
+        # 4a. 内置豆瓣数据源：成员想看 & 全家高星共识典藏补齐
+        if douban_user_picks and not self._stop_event.is_set():
+            self._collect_douban_user_candidates(
+                douban_user_picks, library_snap, mp_index, cfg, today, raw_movie_recs, raw_tv_recs
+            )
+
         # 4b. 常看影人库外代表作补完（Filmography Gap）
         if cfg.include_creators and not self._stop_event.is_set():
             self._collect_creator_candidates(
@@ -2083,17 +2356,19 @@ class SmartDiscover(_PluginBase):
 
         shortlist = select_diverse_shortlist(candidates, limit=18, max_per_seed=2)
 
-        # 非 AI 模式：直接复核前 15 部进入候选池的电影详情
+        # 非 AI 模式：直接复核前 15 部进入候选池的电影详情（含片长 runtime_minutes），复核后按片长平衡重排
         verified: List[DiscoveryCandidate] = []
         for cand in shortlist:
             if self._stop_event.is_set():
                 break
             if not self._verify_movie_candidate(cand, library_snap, mp_index, cfg, today):
                 continue
+            cand.score = score_candidate(cand, library_snap, cfg, today=today, calendar=calendar)
             verified.append(cand)
             if len(verified) >= 15:
                 break
 
+        verified.sort(key=lambda c: (-c.score, -c.vote_count, c.tmdb_id))
         return verified, top_director_names, calendar, taste_profile, llm_failed
 
     # ------------------------------------------------------------------
@@ -2732,10 +3007,45 @@ class SmartDiscover(_PluginBase):
                 now_utc=now_utc,
                 local_tz=local_tz,
             )
+
+            # 2d. 可选内置豆瓣公开数据源（免 Cookie、增量缓存、1~5 星口味与库外去重，异常隔离绝不阻塞主流程）
+            douban_user_picks: List[Dict[str, Any]] = []
+            douban_note = ""
+            if cfg.douban_enabled and cfg.douban_users and not self._stop_event.is_set():
+                try:
+                    parsed_douban_users = parse_douban_user_lines(cfg.douban_users)
+                    if parsed_douban_users:
+                        raw_db_cache = self.get_data("douban_cache")
+                        updated_db_cache, db_stats = sync_douban_cache(
+                            raw_db_cache if isinstance(raw_db_cache, dict) else {},
+                            parsed_douban_users,
+                            now_utc=now_utc,
+                            stop_event=self._stop_event,
+                        )
+                        if db_stats.get("dirty"):
+                            self.save_data("douban_cache", updated_db_cache)
+                        db_merge = merge_douban_into_snapshot(
+                            library_snap,
+                            updated_db_cache,
+                            parsed_douban_users,
+                            now_utc=now_utc,
+                        )
+                        douban_user_picks = list(db_merge.get("consensus_picks") or [])
+                        douban_note = (
+                            f"，豆瓣成员 {db_merge['active_douban_users']} 人"
+                            f"（看过 {db_merge['done_records']} / 想看 {db_merge['wish_records']}）"
+                        )
+                        if db_stats.get("rate_limited"):
+                            logger.warning("[SmartDiscover] 豆瓣接口触发限流熔断，本次继续使用本地缓存数据")
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        f"[SmartDiscover] 豆瓣数据源融合异常，已平滑降级为纯媒体库模式: {sanitize_secret_text(str(exc), [])}"
+                    )
+
             logger.info(
                 f"[SmartDiscover] 媒体库「{server_name}」({library_snap.server_type}) 扫描完成："
                 f"电影 {library_snap.total_movies}，剧集 {library_snap.total_series}，活跃用户 {library_snap.user_count}，"
-                f"融合豆瓣想看/手动种子 {merged_wanted} 条，当前订阅 {len(subs)}，订阅历史 {len(sub_hist)}，下载历史 {len(dl_hist)}"
+                f"融合豆瓣想看/手动种子 {merged_wanted} 条{douban_note}，当前订阅 {len(subs)}，订阅历史 {len(sub_hist)}，下载历史 {len(dl_hist)}"
             )
 
             mp_index = build_mp_dedup_index(
@@ -2763,6 +3073,7 @@ class SmartDiscover(_PluginBase):
                 today,
                 recent_subscribed=recent_subscribed,
                 rejected_titles=rejected_titles,
+                douban_user_picks=douban_user_picks,
             )
             if not shortlist:
                 msg = "本次未发现满足评分与去重条件的新片"
@@ -3378,6 +3689,48 @@ class SmartDiscover(_PluginBase):
                         "content": [
                             {
                                 "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "douban_enabled",
+                                            "label": "启用内置豆瓣成员数据源（可选，免 Cookie）",
+                                        },
+                                    },
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "import_douban_once",
+                                            "label": "保存时从豆瓣同步插件导入成员",
+                                        },
+                                    },
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 8},
+                                "content": [
+                                    {
+                                        "component": "VTextarea",
+                                        "props": {
+                                            "model": "douban_users",
+                                            "rows": 3,
+                                            "label": "豆瓣成员清单（每行一条：Emby用户名=豆瓣ID 或直接填豆瓣ID）",
+                                            "placeholder": "alice=10000001\nbob=sample_user\n或直接写豆瓣 ID / 主页链接",
+                                            "hint": "100% 独立运行；支持与 Emby.DailyPicks 直接互拷文本。填 Emby 用户名可合并去重，不填也能作为独立成员参与淘片",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
                                 "props": {"cols": 12},
                                 "content": [
                                     {
@@ -3385,7 +3738,7 @@ class SmartDiscover(_PluginBase):
                                         "props": {
                                             "type": "info",
                                             "variant": "tonal",
-                                            "text": "媒体服务器与 AI 模型均直接复用 MoviePilot 主程序设置，无需重复填写密钥。淘片下载整理入库后会自动打上推广标签，与 Emby 每日精选联动优先曝光。",
+                                            "text": "媒体服务器与 AI 模型均直接复用 MoviePilot 主程序设置，无需重复填写密钥。内置题材消化率与电影片长软平衡自动生效；开启豆瓣成员数据源后自动按 1~5 星优化口味并避开成员已在站外看过的影片。",
                                         },
                                     }
                                 ],
@@ -3424,6 +3777,9 @@ class SmartDiscover(_PluginBase):
             "min_rating": 7.5,
             "min_votes": 150,
             "excluded_genres": "纪录,真人秀,脱口秀,新闻",
+            "douban_enabled": False,
+            "douban_users": "",
+            "import_douban_once": False,
         }
         return form, defaults
 
@@ -3460,6 +3816,8 @@ class SmartDiscover(_PluginBase):
             "院线热映补全前作": "院线补前作",
             "常看影人代表作": "常看影人",
             "AI 跨圈层发掘": "AI发掘",
+            "成员豆瓣想看": "豆瓣想看",
+            "全家豆瓣高星典藏": "豆瓣典藏",
             "猜你喜欢电影": "猜你喜欢",
             "已完结单季短剧": "完结短剧",
             "豆瓣口碑精选": "豆瓣口碑",
@@ -3690,6 +4048,26 @@ class SmartDiscover(_PluginBase):
 
         # 紧凑操作按钮组（统一单色主次 + rounded-lg，直接融入首个区块标题行右侧，不单独占行）
         action_btns: List[dict] = []
+        if not self._douban_users:
+            action_btns.append(
+                {
+                    "component": "VBtn",
+                    "props": {
+                        "variant": "text",
+                        "size": "x-small",
+                        "rounded": "lg",
+                        "color": "medium-emphasis",
+                        "prepend-icon": "mdi-account-arrow-down-outline",
+                    },
+                    "text": "导入豆瓣成员",
+                    "events": {
+                        "click": {
+                            "api": f"plugin/{plugin_id}/import_douban_users",
+                            "method": "post",
+                        }
+                    },
+                }
+            )
         if ignored_keys:
             action_btns.append(
                 {
