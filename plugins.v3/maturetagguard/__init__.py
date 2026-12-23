@@ -182,7 +182,7 @@ class MatureTagGuard(_PluginBase):
         "情色/血腥限制级标签，仅锁 Tags 单字段并支持白名单防重标。"
     )
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.0.0"
+    plugin_version = "1.0.1"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "maturetagguard_"
