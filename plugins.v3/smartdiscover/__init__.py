@@ -294,7 +294,7 @@ class SmartDiscover(_PluginBase):
         "自动发现并订阅库外高分电影、已完结单季短剧、已看剧集下一季和系列续集（支持复用主程序 AI 终选）。"
     )
     plugin_icon = "Youtube_A.png"
-    plugin_version = "1.9.0"
+    plugin_version = "1.9.1"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "smartdiscover_"
@@ -723,47 +723,59 @@ class SmartDiscover(_PluginBase):
             },
         )
 
+    @staticmethod
+    def _api_response(success: bool, message: str = "", data: Any = None) -> Dict[str, Any]:
+        """返回符合 MoviePilot v3 前端拦截器校验（严格 3 键 success/message/data）的标准响应信封。"""
+        return {
+            "success": bool(success),
+            "message": str(message or ""),
+            "data": data,
+        }
+
     def api_dry_run(self) -> Dict[str, Any]:
         """试跑预览：不修改插件配置、不添加订阅、不扣减今日额度。"""
-        return self.execute_discovery(dry_run=True)
+        res = self.execute_discovery(dry_run=True)
+        return self._api_response(res.get("code") == 0, str(res.get("msg") or ""), data=res)
 
     def api_run_now(self) -> Dict[str, Any]:
         """手动立即执行一次正式淘片。"""
-        return self.execute_discovery(dry_run=False)
+        res = self.execute_discovery(dry_run=False)
+        return self._api_response(res.get("code") == 0, str(res.get("msg") or ""), data=res)
 
     def api_clear_history(self) -> Dict[str, Any]:
         """仅清空试跑预览缓存，绝不清空淘片订阅记录（订阅记录用于每日额度统计、僵尸清理与追踪台账）。"""
         if not self._run_lock.acquire(blocking=False):
-            return {"code": 1, "msg": "正在执行淘片任务，请稍后再操作"}
+            return self._api_response(False, "正在执行淘片任务，请稍后再操作")
         try:
             self.save_data("last_preview", {})
             self._save_status(level="info", mode="clear", message="已清空试跑预览（淘片订阅记录永久保留）")
-            return {"code": 0, "msg": "已清空试跑预览"}
+            return self._api_response(True, "已清空试跑预览")
         finally:
             self._run_lock.release()
 
     def api_reset_ignored(self) -> Dict[str, Any]:
         """清空长期忽略名单并记录重置时间，避免历史记录在下次运行时重新写回已忽略条目。"""
         if not self._run_lock.acquire(blocking=False):
-            return {"code": 1, "msg": "正在执行淘片任务，请稍后再操作"}
+            return self._api_response(False, "正在执行淘片任务，请稍后再操作")
         try:
             reset_ts = datetime.now(_resolve_host_tz()).strftime("%Y-%m-%d %H:%M:%S")
             self.save_data("ignored_keys", [])
             self.save_data("ignored_reset_at", reset_ts)
             self._save_status(level="info", mode="reset_ignored", message="已重置长期忽略名单，历史超时或删除的条目可重新参与候选")
-            return {"code": 0, "msg": "已重置长期忽略名单"}
+            return self._api_response(True, "已重置长期忽略名单", data={"reset_at": reset_ts})
         finally:
             self._run_lock.release()
 
     def api_sync_tags(self) -> Dict[str, Any]:
         """手动触发一次推广标签补打与过期清理。"""
         res = self.sync_pending_tags(force_scan_history=True)
+        msg = str(res.get("msg") or "标签同步完成")
         self._save_status(
             level="success" if res.get("code") == 0 else "error",
             mode="sync_tags",
-            message=str(res.get("msg") or "标签同步完成"),
+            message=msg,
         )
-        return res
+        return self._api_response(res.get("code") == 0, msg, data=res)
 
     @staticmethod
     def _discover_mp_douban_sync_users() -> List[str]:
@@ -849,7 +861,11 @@ class SmartDiscover(_PluginBase):
         imported_ids = self._discover_mp_douban_sync_users()
 
         if not imported_ids:
-            return {"code": 0, "msg": "未在当前 MoviePilot 中找到已配置的豆瓣用户，可直接在配置页粘贴「Emby用户名=豆瓣ID」"}
+            return self._api_response(
+                True,
+                "未在当前 MoviePilot 中找到已配置的豆瓣用户，可直接在配置页粘贴「Emby用户名=豆瓣ID」",
+                data={"imported": 0},
+            )
 
         with self._config_lock:
             existing_text = self._douban_users
@@ -857,7 +873,11 @@ class SmartDiscover(_PluginBase):
         existing_dids = {did.casefold() for _eu, did in existing_pairs}
         new_lines = [did for did in imported_ids if did.casefold() not in existing_dids]
         if not new_lines:
-            return {"code": 0, "msg": f"已检测到的 {len(imported_ids)} 位豆瓣用户均在列表中，无需重复导入"}
+            return self._api_response(
+                True,
+                f"已检测到的 {len(imported_ids)} 位豆瓣用户均在列表中，无需重复导入",
+                data={"imported": 0, "existing": len(imported_ids)},
+            )
 
         merged_text = "\n".join([*([existing_text] if existing_text else []), *new_lines])
         try:
@@ -867,8 +887,12 @@ class SmartDiscover(_PluginBase):
             self.update_config(current_cfg)
             self.init_plugin(current_cfg)
         except Exception as exc:  # noqa: BLE001
-            return {"code": 1, "msg": f"保存导入结果失败：{sanitize_secret_text(str(exc), [])}"}
-        return {"code": 0, "msg": f"已导入 {len(new_lines)} 位豆瓣用户并开启豆瓣数据源（可在配置页补充 Emby 用户名映射）"}
+            return self._api_response(False, f"保存导入结果失败：{sanitize_secret_text(str(exc), [])}")
+        return self._api_response(
+            True,
+            f"已导入 {len(new_lines)} 位豆瓣用户并开启豆瓣数据源（可在配置页补充 Emby 用户名映射）",
+            data={"imported": len(new_lines), "users": new_lines},
+        )
 
     def sync_pending_tags(
         self,

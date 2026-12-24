@@ -817,9 +817,15 @@ def test_mp_user_closure_identity_graph_pt_growth_and_self_service(tmp_path: Pat
             plug.api_my_report(payload=SimpleNamespace(username="bob", super_user=False))
         assert ei_hijack.value.status_code == 404
 
+        def _assert_v3_envelope(resp: dict, expected_success: bool) -> dict:
+            assert set(resp.keys()) == {"success", "message", "data"}
+            assert isinstance(resp["success"], bool) and resp["success"] is expected_success
+            assert isinstance(resp["message"], str)
+            return resp
+
         # Admin batch push sends offline HTML file attachments ONLY to bound users (private_delivery=True, source, str file_path)
-        push_res = plug.api_push_users()
-        assert push_res["code"] == 0 and len(plug.messages) == 2
+        push_res = _assert_v3_envelope(plug.api_push_users(), True)
+        assert len(plug.messages) == 2
         by_uid = {m["userid"]: m for m in plug.messages}
         assert by_uid["wx_alice"]["channel"] == "Wechat" and by_uid["wx_alice"]["source"] == "微信"
         assert by_uid["89110715"]["channel"] == "Telegram" and by_uid["89110715"]["source"] == "tg"
@@ -831,13 +837,21 @@ def test_mp_user_closure_identity_graph_pt_growth_and_self_service(tmp_path: Pat
 
         # Single-user push sends ONLY that member's file, respects preferred channel, rejects invalid channel
         plug.messages.clear()
-        single_res = plug.api_push_single_user("alice", channel="wechat")
-        assert single_res["code"] == 0 and len(plug.messages) == 1
+        single_res = _assert_v3_envelope(plug.api_push_single_user("alice", channel="wechat"), True)
+        assert single_res["data"]["username"] == "alice" and len(plug.messages) == 1
         assert plug.messages[0]["userid"] == "wx_alice" and plug.messages[0]["source"] == "微信"
         assert plug.messages[0]["file_name"] == "alice_2026年度观影报告.html"
-        assert plug.api_push_single_user("alice", channel="telegram")["code"] == 1
-        assert plug.api_push_single_user("alice", channel="invalid_ch")["code"] == 1
-        assert plug.api_push_single_user("nobody")["code"] == 1
+        _assert_v3_envelope(plug.api_push_single_user("alice", channel="telegram"), False)
+        _assert_v3_envelope(plug.api_push_single_user("alice", channel="invalid_ch"), False)
+        _assert_v3_envelope(plug.api_push_single_user("nobody"), False)
+
+        # Clear cache & background trigger APIs also return strict v3 3-key envelope
+        from unittest.mock import patch
+
+        _assert_v3_envelope(plug.api_clear_cache(), True)
+        with patch.object(plug, "_start_background_generation", return_value={"code": 0, "msg": "已启动后台生成"}):
+            _assert_v3_envelope(plug.api_generate(), True)
+            _assert_v3_envelope(plug.api_rerender(), True)
 
         # Multi-instance preference & fail-closed when no enabled notification instance exists
         _notif_confs.append(SimpleNamespace(id="wx-uuid-2", name="企微备用", type="wechat", enabled=True))
@@ -845,7 +859,7 @@ def test_mp_user_closure_identity_graph_pt_growth_and_self_service(tmp_path: Pat
         assert plug._resolve_notification_source("wechat", {"wechat_source": "企微备用"}) == "企微备用"
         saved_confs = list(_notif_confs)
         _notif_confs.clear()
-        assert plug.api_push_single_user("alice", channel="wechat")["code"] == 1
+        _assert_v3_envelope(plug.api_push_single_user("alice", channel="wechat"), False)
         _notif_confs.extend(saved_confs)
 
         # Explicitly mapped inbound WeChat sender populates push contact; unmapped & ClawBot excluded!
@@ -1280,8 +1294,8 @@ def test_v140_visual_first_contrast_cards_rings_and_history_strip(tmp_path: Path
     # 5f. Version parity
     pkg_json = json.loads((_PLUGIN_DIR.parents[1] / "package.v3.json").read_text(encoding="utf-8"))
     init_src = (_PLUGIN_DIR / "__init__.py").read_text(encoding="utf-8")
-    assert pkg_json["AnnualReport"]["version"] == "1.4.0"
-    assert 'plugin_version = "1.4.0"' in init_src
+    assert pkg_json["AnnualReport"]["version"] == "1.4.1"
+    assert 'plugin_version = "1.4.1"' in init_src
     assert composer.STAGE2_PROMPT_VERSION == "mp_stage2_v2"
 
 

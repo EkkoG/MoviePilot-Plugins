@@ -219,7 +219,7 @@ class AnnualReport(_PluginBase):
         "复用宿主 AI 编排生成管理员全局年度报告与成员独立 HTML 年鉴，支持成员自助查阅与定向推送。"
     )
     plugin_icon = "statistic.png"
-    plugin_version = "1.4.0"
+    plugin_version = "1.4.1"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG"
     plugin_config_prefix = "annualreport_"
@@ -836,16 +836,27 @@ class AnnualReport(_PluginBase):
     # API 回调方法
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _api_response(success: bool, message: str = "", data: Any = None) -> Dict[str, Any]:
+        """返回符合 MoviePilot v3 前端拦截器校验（严格 3 键 success/message/data）的标准响应信封。"""
+        return {
+            "success": bool(success),
+            "message": str(message or ""),
+            "data": data,
+        }
+
     def api_generate(self, refresh_llm: bool = False) -> Dict[str, Any]:
-        return self._start_background_generation(refresh_data=True, refresh_llm=bool(refresh_llm))
+        res = self._start_background_generation(refresh_data=True, refresh_llm=bool(refresh_llm))
+        return self._api_response(res.get("code") == 0, str(res.get("msg") or ""), data=res)
 
     def api_rerender(self) -> Dict[str, Any]:
-        return self._start_background_generation(refresh_data=False, refresh_llm=False)
+        res = self._start_background_generation(refresh_data=False, refresh_llm=False)
+        return self._api_response(res.get("code") == 0, str(res.get("msg") or ""), data=res)
 
     def api_clear_cache(self) -> Dict[str, Any]:
         with self._run_lock:
             if self._running:
-                return {"code": 1, "msg": "当前正在生成中，请完成后再清理缓存"}
+                return self._api_response(False, "当前正在生成中，请完成后再清理缓存")
         croot = self._cache_root()
         removed = 0
         if croot.exists():
@@ -858,7 +869,11 @@ class AnnualReport(_PluginBase):
                     removed += 1
                 except Exception:
                     pass
-        return {"code": 0, "msg": f"已清理 {removed} 项临时缓存（已生成的报告文件与记录均已保留）"}
+        return self._api_response(
+            True,
+            f"已清理 {removed} 项临时缓存（已生成的报告文件与记录均已保留）",
+            data={"removed": removed},
+        )
 
     def api_my_report(self, payload: Any = Depends(_require_authenticated_mp_user)) -> HTMLResponse:
         """已登录 MoviePilot 用户自助查阅自己的个人年度报告（严格隔离其他成员与全局报告）。"""
@@ -1069,7 +1084,7 @@ class AnnualReport(_PluginBase):
         if not manifest.get("year") or not users_list:
             msg = "尚未生成年度报告，无法推送"
             self._set_progress("推送失败", msg, running=False, level="warning")
-            return {"code": 1, "msg": msg}
+            return self._api_response(False, msg)
 
         target_cf = (username or "").strip().casefold()
         matched = next(
@@ -1079,7 +1094,7 @@ class AnnualReport(_PluginBase):
         if matched is None:
             msg = f"未找到成员「{username}」的年度报告"
             self._set_progress("推送失败", msg, running=False, level="warning")
-            return {"code": 1, "msg": msg}
+            return self._api_response(False, msg)
 
         ok, info = self._push_single_user_report(
             manifest, contacts, matched, preferred_channel=channel
@@ -1087,10 +1102,10 @@ class AnnualReport(_PluginBase):
         if not ok:
             msg = f"推送失败：{info}"
             self._set_progress("推送失败", msg, running=False, level="warning")
-            return {"code": 1, "msg": msg}
+            return self._api_response(False, msg)
         msg = f"已向 {matched['username']} 发送离线年度报告：{info}"
         self._set_progress("推送完成", msg, running=False, level="success")
-        return {"code": 0, "msg": msg}
+        return self._api_response(True, msg, data={"username": matched["username"], "detail": info})
 
     def api_push_users(self) -> Dict[str, Any]:
         """管理员手动触发：批量向所有已绑定微信/TG 的成员发送各自的离线 HTML 年度报告附件。"""
@@ -1100,7 +1115,7 @@ class AnnualReport(_PluginBase):
         if not manifest.get("year") or not users_list:
             msg = "尚未生成年度报告，无法推送"
             self._set_progress("推送失败", msg, running=False, level="warning")
-            return {"code": 1, "msg": msg}
+            return self._api_response(False, msg)
 
         sent: List[str] = []
         failed: List[str] = []
@@ -1120,15 +1135,15 @@ class AnnualReport(_PluginBase):
         if not sent and not failed:
             msg = "未检测到绑定了微信或 Telegram 的对应成员，请在插件设置「Emby 与 MP 身份映射」中完成绑定后重试"
             self._set_progress("推送失败", msg, running=False, level="warning")
-            return {"code": 1, "msg": msg}
+            return self._api_response(False, msg, data={"sent": [], "failed": [], "skipped": skipped})
         if not sent:
             msg = f"批量推送失败（{'、'.join(failed)}），请检查消息通道配置"
             self._set_progress("推送失败", msg, running=False, level="error")
-            return {"code": 1, "msg": msg}
+            return self._api_response(False, msg, data={"sent": [], "failed": failed, "skipped": skipped})
         tail = f"，失败 {len(failed)} 人" if failed else ""
         msg = f"已向 {len(sent)} 位成员发送离线 HTML 报告（{'、'.join(sent)}），跳过未绑定 {skipped} 人{tail}"
         self._set_progress("推送完成", msg, running=False, level="warning" if failed else "success")
-        return {"code": 0, "msg": msg}
+        return self._api_response(True, msg, data={"sent": sent, "failed": failed, "skipped": skipped})
 
     def api_view_report(self, server_slug: str, year: int, filepath: str) -> HTMLResponse:
         target = self._resolve_safe_report_file(server_slug, year, filepath)

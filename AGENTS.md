@@ -13,7 +13,10 @@
 - **Notifications & Cron**: Pass `timezone=settings.TZ` to `CronTrigger`; for private/direct delivery (e.g. Telegram `private_delivery`), always pass the explicit notification channel instance `source` alongside the target user ID.
 
 ## FastAPI Endpoints, Security & Emby 4.8–4.11 Gotchas
-- **PageRender.vue POST Payloads & Auth**: FastAPI routes invoked by Vuetify `PageRender.vue` POST buttons send JSON bodies—declare body parameters with `Body(default=None)` instead of query-only params. Protect state-mutating/admin endpoints with `super_user` admin auth dependencies, and use `plugin_id = self.__class__.__name__` for clone safety.
+- **PageRender.vue POST Payloads, Strict 3-Key Envelope & Auth**:
+  - FastAPI routes invoked by Vuetify `PageRender.vue` POST buttons send JSON bodies—declare body parameters with `Body(default=None)` instead of query-only params.
+  - **Strict 3-Key JSON Envelope**: MoviePilot v3's frontend axios `"data"` interceptor strictly validates every JSON response from `PageRender.vue` buttons: top-level keys MUST be **exact 3 keys** `{"success": bool, "message": str, "data": Any}` (`Object.keys(t).length === 3`, `typeof t.success === "boolean"`, `typeof t.message === "string"`, `"data" in t`). Missing `"data"`, adding extra top-level keys, passing `None` as `"message"`, or returning legacy `{"code": 0, "msg": "..."}` triggers `错误：服务器返回了无效响应` and suppresses page auto-refresh! Put all extra payload fields inside `"data"`.
+  - Protect state-mutating/admin endpoints with `super_user` admin auth dependencies, and use `plugin_id = self.__class__.__name__` for clone safety.
 - **Emby REST Gotchas**:
   - Always use `Filters=IsPlayed`, `Filters=IsFavorite`, `Filters=IsResumable` (never bare `IsResumable=true`).
   - Request `Fields=...,UserData,UserDataLastPlayedDate,UserDataPlayCount` so `LastPlayedDate`/`PlayCount` are not omitted/zeroed; roll up `Episode` `PlaybackPositionTicks` via `SeriesId`.

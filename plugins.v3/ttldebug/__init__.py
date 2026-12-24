@@ -37,7 +37,7 @@ class TtlDebug(_PluginBase):
     plugin_name = "TTL调试"
     plugin_desc = "一次性诊断:打印内存缓存各 region 及每个 key 的 TTL(排查 per-key ttl)"
     plugin_icon = "bug.png"
-    plugin_version = "0.4.0"
+    plugin_version = "0.4.1"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "ttldebug_"
@@ -86,10 +86,10 @@ class TtlDebug(_PluginBase):
         """
         try:
             self._dump()
-            return {"code": 0, "msg": "已打印,请到日志搜索 ttl-debug"}
+            return {"success": True, "message": "已打印,请到日志搜索 ttl-debug", "data": None}
         except Exception as error:  # noqa: BLE001
             logger.exception(f"[ttl-debug] 刷新失败: {error}")
-            return {"code": 1, "msg": f"打印失败: {error}"}
+            return {"success": False, "message": f"打印失败: {error}", "data": None}
 
     def _dump(self):
         """在宿主缓存锁内打印区域默认 TTL 与单键剩余时间。"""

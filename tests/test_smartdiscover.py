@@ -820,21 +820,25 @@ def test_smartdiscover_e2e_dry_run_subscribe_backfill_stale_cleanup_and_clone_ui
         patch.object(plugin_mod, "TmdbChain", return_value=tmdb_inst),
         patch.object(plugin_mod, "SubscribeChain", return_value=sub_chain_inst),
     ):
+        def _assert_v3_envelope(resp: dict, expected_success: bool) -> dict:
+            assert set(resp.keys()) == {"success", "message", "data"}
+            assert isinstance(resp["success"], bool) and resp["success"] is expected_success
+            assert isinstance(resp["message"], str)
+            return resp
+
         # 2. 先试跑预览：不下单、不删僵尸订阅、不触发未看剧集的 tmdb_seasons
-        dry_res = plugin.api_dry_run()
-        assert dry_res["code"] == 0
-        assert dry_res["dry_run"] is True
-        assert len(dry_res["items"]) == 3
+        dry_res = _assert_v3_envelope(plugin.api_dry_run(), True)
+        assert dry_res["data"]["dry_run"] is True
+        assert len(dry_res["data"]["items"]) == 3
         assert sub_chain_inst.add.call_count == 0
         assert delete_cmd.execute.call_count == 0
         assert tmdb_inst.tmdb_seasons.call_count == 0  # 未看收藏剧被正确跳过！
 
         # 3. 正式运行：清理 1 条僵尸订阅 + 第 1 部已存在不占额度，顺位补齐其余 2 部 + 带海报发通知
         tmdb_inst.movie_recommend.side_effect = [rec_movies[:2], rec_movies[2:]]
-        live_res = plugin.api_run_now()
-        assert live_res["code"] == 0
-        assert live_res["added"] == 2
-        assert live_res["cleaned_stale"] == 1
+        live_res = _assert_v3_envelope(plugin.api_run_now(), True)
+        assert live_res["data"]["added"] == 2
+        assert live_res["data"]["cleaned_stale"] == 1
         assert delete_cmd.execute.call_count == 1
         assert "movie:888" in (plugin.get_data("ignored_keys") or [])
         assert len(plugin.posted_messages) == 1
@@ -844,9 +848,8 @@ def test_smartdiscover_e2e_dry_run_subscribe_backfill_stale_cleanup_and_clone_ui
         }
 
         # 4. 同日再次运行应命中每日上限，写入 last_status 提示
-        second_res = plugin.api_run_now()
-        assert second_res["code"] == 0
-        assert second_res["added"] == 0
+        second_res = _assert_v3_envelope(plugin.api_run_now(), True)
+        assert second_res["data"]["added"] == 0
         assert "达到每日上限" in (plugin.get_data("last_status") or {}).get("message", "")
 
     # 5. 验证 get_page() 展示顶部统计卡片、动态 plugin_id 按钮与无嵌套白底影视卡片网格（异常时显示 VAlert）
@@ -878,13 +881,23 @@ def test_smartdiscover_e2e_dry_run_subscribe_backfill_stale_cleanup_and_clone_ui
     assert poster_img["props"]["src"].startswith("https://image.tmdb.org/t/p/w500/")
     assert len(grids[1]["content"]) >= 2
 
-    # 6. 验证 api_clear_history 只清预览、绝不清空订阅记录
+    # 6. 验证 api_clear_history / api_reset_ignored / api_sync_tags 均返回严格 3 键信封，且只清预览、绝不清空订阅记录
     before_hist_len = len(plugin.get_data("history") or [])
     assert before_hist_len >= 2
     clear_res = plugin.api_clear_history()
-    assert clear_res["code"] == 0
+    assert set(clear_res.keys()) == {"success", "message", "data"}
+    assert clear_res["success"] is True and isinstance(clear_res["message"], str)
     assert (plugin.get_data("last_preview") or {}) == {}
     assert len(plugin.get_data("history") or []) == before_hist_len
+
+    reset_res = plugin.api_reset_ignored()
+    assert set(reset_res.keys()) == {"success", "message", "data"}
+    assert reset_res["success"] is True and isinstance(reset_res["message"], str)
+
+    with patch.object(plugin, "sync_pending_tags", return_value={"code": 0, "msg": "暂无需要同步或清理的推广标签", "tagged": 0, "untagged": 0}):
+        sync_res = plugin.api_sync_tags()
+    assert set(sync_res.keys()) == {"success", "message", "data"}
+    assert sync_res["success"] is True and isinstance(sync_res["message"], str)
 
 
 def test_tag_sync_transfer_complete_emby_tagging_and_ttl_expiry():
@@ -2974,12 +2987,13 @@ def test_genre_digestion_rate_excluded_order_and_movie_runtime_balance():
     )
     assert disc.validate_release_and_quality(unreleased_wish, cfg, today=date(2026, 12, 23)) is False
 
-    # 4. api_import_douban_users returns code=0 cleanly when DoubanSync is absent,
+    # 4. api_import_douban_users returns strict v3 envelope cleanly when DoubanSync is absent,
     #    and imports users via MoviePilot v3 app.db.uow.run_sync_transaction + PluginInstance
     plugin_mod, _disc_mod, _stubs = _load_smartdiscover_plugin_module()
     plugin = plugin_mod.SmartDiscover()
     imp_res = plugin.api_import_douban_users()
-    assert imp_res["code"] == 0
+    assert set(imp_res.keys()) == {"success", "message", "data"}
+    assert imp_res["success"] is True and isinstance(imp_res["message"], str)
 
     class _FakeCol:
         def __eq__(self, _other):
@@ -3023,8 +3037,9 @@ def test_genre_digestion_rate_excluded_order_and_movie_runtime_balance():
         },
     ):
         v3_res = plugin.api_import_douban_users()
-    assert v3_res["code"] == 0
-    assert "已导入 2 位豆瓣用户" in v3_res["msg"]
+    assert set(v3_res.keys()) == {"success", "message", "data"}
+    assert v3_res["success"] is True
+    assert "已导入 2 位豆瓣用户" in v3_res["message"]
     assert "alice_db" in saved_cfg.get("douban_users", "")
     assert "10000001" in saved_cfg.get("douban_users", "")
 

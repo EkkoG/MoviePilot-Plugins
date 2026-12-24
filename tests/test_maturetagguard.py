@@ -469,6 +469,12 @@ def test_fastapi_admin_auth_and_json_body_binding():
         assert r_kid.status_code == 403
         fake_client.remove_tags.assert_not_called()
 
+        def _assert_v3_envelope(resp_body: dict, expected_success: bool) -> dict:
+            assert set(resp_body.keys()) == {"success", "message", "data"}
+            assert isinstance(resp_body["success"], bool) and resp_body["success"] is expected_success
+            assert isinstance(resp_body["message"], str)
+            return resp_body
+
         # 3) 管理员通过 PageRender.vue 风格的 POST JSON Body 调用 -> 200 成功撤标
         r_admin = tc.post(
             "/mark_item",
@@ -476,17 +482,22 @@ def test_fastapi_admin_auth_and_json_body_binding():
             json={"key": "tv:1399", "action": "whitelist"},
         )
         assert r_admin.status_code == 200
-        assert r_admin.json()["success"] is True
+        _assert_v3_envelope(r_admin.json(), True)
         fake_client.remove_tags.assert_called_once()
         assert "tv:1399" in p.get_data("whitelist")
 
         # 4) 管理员通过 Query 参数调用 unwhitelist（不访问 Emby）-> 200 成功
         r_unwl = tc.post("/mark_item?key=tv:1399&action=unwhitelist", headers={"X-API-KEY": "admin-key"})
         assert r_unwl.status_code == 200
-        assert r_unwl.json()["success"] is True
+        _assert_v3_envelope(r_unwl.json(), True)
         assert "tv:1399" not in p.get_data("whitelist")
 
-        # 5) 管理员通过 import_ledger 导入（包含非法记录）-> 校验并过滤非法记录
+        # 4b) 参数无效返回严格 3 键失败信封
+        r_bad = tc.post("/mark_item", headers={"X-API-KEY": "admin-key"}, json={"key": "", "action": "bad"})
+        assert r_bad.status_code == 200
+        _assert_v3_envelope(r_bad.json(), False)
+
+        # 5) 管理员通过 import_ledger 导入（包含非法记录）-> 校验并过滤非法记录，返回严格 3 键信封
         r_imp = tc.post(
             "/import_ledger",
             headers={"X-API-KEY": "admin-key"},
@@ -499,10 +510,18 @@ def test_fastapi_admin_auth_and_json_body_binding():
             },
         )
         assert r_imp.status_code == 200
-        body = r_imp.json()
-        assert body["success"] is True
-        assert body["added_ledger"] == 1
-        assert body["skipped_invalid"] == 1
+        body = _assert_v3_envelope(r_imp.json(), True)
+        assert body["data"]["added_ledger"] == 1
+        assert body["data"]["skipped_invalid"] == 1
+
+        # 6) 试跑与正式巡检接口同样返回严格 3 键信封
+        fake_client.list_library_items.return_value = []
+        r_dry = tc.post("/dry_run", headers={"X-API-KEY": "admin-key"})
+        assert r_dry.status_code == 200
+        _assert_v3_envelope(r_dry.json(), True)
+        r_scan = tc.post("/scan_now", headers={"X-API-KEY": "admin-key"})
+        assert r_scan.status_code == 200
+        _assert_v3_envelope(r_scan.json(), True)
 
 
 def test_mark_item_handles_unindexed_key_and_stale_404():
@@ -519,13 +538,15 @@ def test_mark_item_handles_unindexed_key_and_stale_404():
 
     with patch.object(p, "_create_emby_client", return_value=(fake_client, "Emby主库")):
         res = p.api_mark_item(payload={"key": "movie:41741", "action": "whitelist"})
-    assert res["success"] is True
+    assert set(res.keys()) == {"success", "message", "data"}
+    assert res["success"] is True and isinstance(res["message"], str)
     assert "movie:41741" in p.get_data("whitelist")
 
     # unwhitelist 根本不连 Emby
     with patch.object(p, "_create_emby_client", side_effect=AssertionError("unwhitelist 不应连接 Emby")):
         res2 = p.api_mark_item(payload={"key": "movie:41741", "action": "unwhitelist"})
-    assert res2["success"] is True
+    assert set(res2.keys()) == {"success", "message", "data"}
+    assert res2["success"] is True and isinstance(res2["message"], str)
 
 
 def test_transfer_complete_enqueue_and_dedup():

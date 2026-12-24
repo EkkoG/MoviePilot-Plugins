@@ -182,7 +182,7 @@ class MatureTagGuard(_PluginBase):
         "情色/血腥限制级标签，仅锁 Tags 单字段并支持白名单防重标。"
     )
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.0.1"
+    plugin_version = "1.0.2"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "maturetagguard_"
@@ -914,11 +914,22 @@ class MatureTagGuard(_PluginBase):
             },
         ]
 
+    @staticmethod
+    def _api_response(success: bool, message: str = "", data: Any = None) -> Dict[str, Any]:
+        """返回符合 MoviePilot v3 前端拦截器校验（严格 3 键 success/message/data）的标准响应信封。"""
+        return {
+            "success": bool(success),
+            "message": str(message or ""),
+            "data": data,
+        }
+
     def api_dry_run(self) -> Dict[str, Any]:
-        return self.execute_scan(dry_run=True, trigger="manual_preview")
+        res = self.execute_scan(dry_run=True, trigger="manual_preview")
+        return self._api_response(bool(res.get("success")), str(res.get("message") or ""), data=res)
 
     def api_scan_now(self) -> Dict[str, Any]:
-        return self.execute_scan(dry_run=False, trigger="manual")
+        res = self.execute_scan(dry_run=False, trigger="manual")
+        return self._api_response(bool(res.get("success")), str(res.get("message") or ""), data=res)
 
     def api_mark_item(
         self,
@@ -934,7 +945,7 @@ class MatureTagGuard(_PluginBase):
         item_key = str(body.get("key") or key or "").strip()
         act = str(body.get("action") or action or "").strip().lower()
         if not item_key or act not in ("whitelist", "unwhitelist", "tag_erotic", "tag_gore", "tag_both"):
-            return {"success": False, "message": "参数无效"}
+            return self._api_response(False, "参数无效")
 
         with self._data_lock:
             ledger = self._load_ledger()
@@ -948,7 +959,11 @@ class MatureTagGuard(_PluginBase):
                 cur_ledger.pop(item_key, None)
                 self.save_data("whitelist", cur_wl)
                 self.save_data("ledger", cur_ledger)
-            return {"success": True, "message": f"已将 {rec.get('title') or item_key} 移出白名单"}
+            return self._api_response(
+                True,
+                f"已将 {rec.get('title') or item_key} 移出白名单",
+                data={"key": item_key, "action": act},
+            )
 
         cfg = self._snapshot_config()
         managed_tags = {cfg.erotic_tag, cfg.gore_tag}
@@ -1007,7 +1022,11 @@ class MatureTagGuard(_PluginBase):
                     self.save_data("whitelist", cur_wl)
                     self.save_data("blacklist", cur_bl)
                     self.save_data("ledger", cur_ledger)
-                return {"success": True, "message": f"已将 {rec.get('title') or item_key} 加入白名单并撤除限制级标签"}
+                return self._api_response(
+                    True,
+                    f"已将 {rec.get('title') or item_key} 加入白名单并撤除限制级标签",
+                    data={"key": item_key, "action": act},
+                )
 
             if act == "tag_erotic":
                 tags_to_add = [cfg.erotic_tag]
@@ -1017,7 +1036,7 @@ class MatureTagGuard(_PluginBase):
                 tags_to_add = [cfg.erotic_tag, cfg.gore_tag]
 
             if not emby_ids:
-                return {"success": False, "message": "未在 Emby 中定位到该条目"}
+                return self._api_response(False, "未在 Emby 中定位到该条目")
 
             applied_any = False
             for eid in emby_ids:
@@ -1033,7 +1052,7 @@ class MatureTagGuard(_PluginBase):
                 except EmbyItemNotFoundError:
                     continue
             if not applied_any:
-                return {"success": False, "message": "目标条目在 Emby 中已不存在"}
+                return self._api_response(False, "目标条目在 Emby 中已不存在")
 
             with self._data_lock:
                 cur_wl = [x for x in self._load_whitelist() if x != item_key]
@@ -1064,11 +1083,15 @@ class MatureTagGuard(_PluginBase):
                 self.save_data("whitelist", cur_wl)
                 self.save_data("blacklist", cur_bl)
                 self.save_data("ledger", cur_ledger)
-            return {"success": True, "message": f"已为 {rec.get('title') or item_key} 写入标签 {' / '.join(tags_to_add)}"}
+            return self._api_response(
+                True,
+                f"已为 {rec.get('title') or item_key} 写入标签 {' / '.join(tags_to_add)}",
+                data={"key": item_key, "action": act, "tags": tags_to_add},
+            )
         except Exception as exc:  # noqa: BLE001
             safe_err = sanitize_secret_text(str(exc), [])
             logger.error(f"[MatureTagGuard] 手动调整条目失败 ({item_key}, {act}): {safe_err}")
-            return {"success": False, "message": safe_err}
+            return self._api_response(False, safe_err)
         finally:
             if client is not None:
                 client.close()
@@ -1076,19 +1099,19 @@ class MatureTagGuard(_PluginBase):
     def api_import_ledger(self, payload: Optional[Dict[str, Any]] = Body(default=None)) -> Dict[str, Any]:
         """幂等导入存量台账与白名单：严格校验结构，不覆盖已有人工条目。"""
         if not isinstance(payload, dict):
-            return {"success": False, "message": "请求体必须为 JSON 对象"}
+            return self._api_response(False, "请求体必须为 JSON 对象")
         incoming_ledger = payload.get("ledger")
         incoming_wl = payload.get("whitelist")
         overwrite = bool(payload.get("overwrite", False))
 
         if incoming_ledger is not None and not isinstance(incoming_ledger, dict):
-            return {"success": False, "message": "ledger 必须为对象"}
+            return self._api_response(False, "ledger 必须为对象")
         if incoming_wl is not None and not isinstance(incoming_wl, list):
-            return {"success": False, "message": "whitelist 必须为数组"}
+            return self._api_response(False, "whitelist 必须为数组")
         if isinstance(incoming_ledger, dict) and len(incoming_ledger) > _MAX_IMPORT_RECORDS:
-            return {"success": False, "message": f"单次导入台账不能超过 {_MAX_IMPORT_RECORDS} 条"}
+            return self._api_response(False, f"单次导入台账不能超过 {_MAX_IMPORT_RECORDS} 条")
         if isinstance(incoming_wl, list) and len(incoming_wl) > _MAX_IMPORT_RECORDS:
-            return {"success": False, "message": f"单次导入白名单不能超过 {_MAX_IMPORT_RECORDS} 条"}
+            return self._api_response(False, f"单次导入白名单不能超过 {_MAX_IMPORT_RECORDS} 条")
 
         added_ledger = 0
         skipped_invalid = 0
@@ -1133,14 +1156,16 @@ class MatureTagGuard(_PluginBase):
             + "。"
         )
         self._set_last_status("info", msg)
-        return {
-            "success": True,
-            "added_ledger": added_ledger,
-            "skipped_invalid": skipped_invalid,
-            "added_whitelist": added_wl,
-            "total_ledger": len(cur_ledger),
-            "message": msg,
-        }
+        return self._api_response(
+            True,
+            msg,
+            data={
+                "added_ledger": added_ledger,
+                "skipped_invalid": skipped_invalid,
+                "added_whitelist": added_wl,
+                "total_ledger": len(cur_ledger),
+            },
+        )
 
     # ------------------------------------------------------------------
     # Vuetify 配置表单与详情页（平实中文、零重复密钥、无清空台账按钮）
