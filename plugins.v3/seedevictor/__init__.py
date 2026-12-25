@@ -21,6 +21,7 @@ from .engine import (
     ContentGroup,
     EvictionConfig,
     EvictionPlan,
+    SiteRule,
     normalize_posix_path,
     parse_site_rules,
     plan_eviction,
@@ -119,6 +120,27 @@ def _require_admin_api_access(request: Request, response: Response) -> Any:
     return payload
 
 
+def _load_host_sites() -> List[Dict[str, str]]:
+    """通过 MoviePilot 宿主 SiteOper API 读取已配置站点列表（按优先级排序）。"""
+    sites_out: List[Dict[str, str]] = []
+    seen: Set[str] = set()
+    try:
+        from app.db.site_oper import SiteOper
+
+        oper = SiteOper()
+        rows = oper.list_order_by_pri() if callable(getattr(oper, "list_order_by_pri", None)) else oper.list()
+        for s in rows or []:
+            name = str(getattr(s, "name", "") or "").strip()
+            domain = str(getattr(s, "domain", "") or "").strip().lower()
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            sites_out.append({"name": name, "domain": domain})
+    except Exception:
+        pass
+    return sites_out
+
+
 class SeedEvictor(_PluginBase):
     plugin_name = "智能保种淘汰"
     plugin_desc = (
@@ -126,7 +148,7 @@ class SeedEvictor(_PluginBase):
         "在严守已整理、最小做种天数、闲置期与可选单站规则的前提下，按单位空间收益与双水位线自动释放空间。"
     )
     plugin_icon = "qbittorrent.png"
-    plugin_version = "1.0.0"
+    plugin_version = "1.1.0"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "seedevictor_"
@@ -157,6 +179,10 @@ class SeedEvictor(_PluginBase):
         self._size_exponent: float = 0.85
         self._evict_dead_trackers: bool = True
         self._ignore_missing_data_torrents: bool = True
+        self._protected_sites: List[str] = []
+        self._priority_sites: List[str] = []
+        self._priority_site_min_days: float = 60.0
+        self._priority_site_weight: float = 2.0
         self._site_rules_text: str = ""
         self._notify: bool = True
 
@@ -189,12 +215,41 @@ class SeedEvictor(_PluginBase):
             self._size_exponent = _safe_float(config.get("size_exponent"), 0.85, 0.3, 1.5)
             self._evict_dead_trackers = bool(config.get("evict_dead_trackers", True))
             self._ignore_missing_data_torrents = bool(config.get("ignore_missing_data_torrents", True))
+            self._protected_sites = list(_split_csv(config.get("protected_sites")))
+            self._priority_sites = list(_split_csv(config.get("priority_sites")))
+            self._priority_site_min_days = _safe_float(config.get("priority_site_min_days"), 60.0, 0.0, 3650.0)
+            self._priority_site_weight = _safe_float(config.get("priority_site_weight"), 2.0, 0.1, 20.0)
             self._site_rules_text = str(config.get("site_rules_text") or "").strip()
             self._notify = bool(config.get("notify", True))
 
     def _snapshot_config(self) -> Tuple[EvictionConfig, List[str]]:
+        host_domain_by_name = {s["name"].lower(): s["domain"] for s in _load_host_sites() if s.get("domain")}
         with self._config_lock:
-            rules, warnings = parse_site_rules(self._site_rules_text)
+            text_rules, warnings = parse_site_rules(self._site_rules_text)
+            merged_rules: Dict[str, SiteRule] = {r.site_key.lower(): r for r in text_rules}
+
+            # 下拉选中的重点站点（最小做种天数与加权倍数）
+            for sname in self._priority_sites:
+                key = sname.strip()
+                if not key:
+                    continue
+                eff_days = max(self._min_seed_days, self._priority_site_min_days)
+                rule = SiteRule(site_key=key, min_seed_days=eff_days, weight=self._priority_site_weight, protected=False)
+                merged_rules[key.lower()] = rule
+                dom = host_domain_by_name.get(key.lower())
+                if dom and dom not in merged_rules:
+                    merged_rules[dom] = SiteRule(site_key=dom, min_seed_days=eff_days, weight=self._priority_site_weight, protected=False)
+
+            # 下拉选中的永久保种站点（优先级最高，绝不淘汰）
+            for sname in self._protected_sites:
+                key = sname.strip()
+                if not key:
+                    continue
+                merged_rules[key.lower()] = SiteRule(site_key=key, min_seed_days=None, weight=1.0, protected=True)
+                dom = host_domain_by_name.get(key.lower())
+                if dom:
+                    merged_rules[dom] = SiteRule(site_key=dom, min_seed_days=None, weight=1.0, protected=True)
+
             cfg = EvictionConfig(
                 enabled=self._enabled,
                 dry_run_only=self._dry_run_only,
@@ -212,7 +267,7 @@ class SeedEvictor(_PluginBase):
                 size_exponent=self._size_exponent,
                 evict_dead_trackers=self._evict_dead_trackers,
                 ignore_missing_data_torrents=self._ignore_missing_data_torrents,
-                site_rules=rules,
+                site_rules=tuple(merged_rules.values()),
                 notify=self._notify,
             )
             return cfg, warnings
@@ -690,6 +745,14 @@ class SeedEvictor(_PluginBase):
         except Exception:  # noqa: BLE001
             pass
 
+        site_items: List[Dict[str, str]] = [
+            {
+                "title": f"{s['name']} ({s['domain']})" if s.get("domain") else s["name"],
+                "value": s["name"],
+            }
+            for s in _load_host_sites()
+        ]
+
         form = [
             {
                 "component": "VForm",
@@ -860,19 +923,72 @@ class SeedEvictor(_PluginBase):
                         "content": [
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12},
+                                "props": {"cols": 12, "md": 6},
                                 "content": [
                                     {
-                                        "component": "VTextarea",
+                                        "component": "VSelect",
                                         "props": {
-                                            "model": "site_rules_text",
-                                            "label": "单站点可选规则（留空则全站一致）",
-                                            "rows": 3,
-                                            "placeholder": "每行一条，例如：\n某站点名: protect\n另一站点名: min_days=45, weight=1.5",
+                                            "model": "protected_sites",
+                                            "label": "永久保种站点（选填，不参与淘汰）",
+                                            "items": site_items,
+                                            "multiple": True,
+                                            "chips": True,
+                                            "clearable": True,
                                         },
                                     }
                                 ],
-                            }
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VSelect",
+                                        "props": {
+                                            "model": "priority_sites",
+                                            "label": "重点加权站点（选填，留空则全站一致）",
+                                            "items": site_items,
+                                            "multiple": True,
+                                            "chips": True,
+                                            "clearable": True,
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "priority_site_min_days",
+                                            "label": "重点站点最小做种天数（仅对重点站点生效）",
+                                            "type": "number",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "priority_site_weight",
+                                            "label": "重点站点保留权重倍数（0.1-20）",
+                                            "type": "number",
+                                            "step": "0.1",
+                                        },
+                                    }
+                                ],
+                            },
                         ],
                     },
                 ],
@@ -897,7 +1013,10 @@ class SeedEvictor(_PluginBase):
             "size_exponent": 0.85,
             "evict_dead_trackers": True,
             "ignore_missing_data_torrents": True,
-            "site_rules_text": "",
+            "protected_sites": [],
+            "priority_sites": [],
+            "priority_site_min_days": 60,
+            "priority_site_weight": 2.0,
             "notify": True,
         }
         return form, defaults

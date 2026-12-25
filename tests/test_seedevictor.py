@@ -976,3 +976,53 @@ def test_fastapi_allow_anonymous_bearer_jwt_and_rule_warnings_fail_closed():
     page_text = str(plugin.get_page())
     assert "单站点规则存在语法提示" in page_text
 
+
+def test_host_site_vselect_protected_and_priority_sites():
+    mod, plugin_cls, dl_helper_cls = _load_plugin_class()
+    mod._load_host_sites = lambda: [
+        {"name": "观众", "domain": "audiences.me"},
+        {"name": "猫站", "domain": "pterclub.net"},
+    ]
+    client, plugin, qb_inst = _build_test_client(mod, plugin_cls, dl_helper_cls, dry_run_only=False)
+
+    # 1. get_form 应自动从宿主站点填充多选下拉，且不再出现手填文本框
+    form, defaults = plugin.get_form()
+    form_text = str(form)
+    assert "audiences.me" in form_text and "pterclub.net" in form_text
+    assert "protected_sites" in defaults and "priority_sites" in defaults
+    assert "site_rules_text" not in defaults
+
+    # 2. 下拉选择「观众」为永久保种站点 -> 观众种子不得被淘汰
+    plugin.init_plugin(
+        {
+            "enabled": True,
+            "dry_run_only": False,
+            "trigger_free_gb": 1500,
+            "target_free_gb": 3000,
+            "protected_sites": ["观众"],
+        }
+    )
+    r_exec = client.post("/execute", headers={"X-API-KEY": "ADMIN_KEY"})
+    assert r_exec.status_code == 200
+    assert r_exec.json()["data"]["executed"] is False
+    qb_inst.delete_torrents.assert_not_called()
+
+    # 3. 改为重点加权站点（最小做种 120 天） -> 做种 90 天的观众种子被天数门槛保护
+    plugin.init_plugin(
+        {
+            "enabled": True,
+            "dry_run_only": False,
+            "trigger_free_gb": 1500,
+            "target_free_gb": 3000,
+            "min_seed_days": 30,
+            "protected_sites": [],
+            "priority_sites": ["观众"],
+            "priority_site_min_days": 120,
+            "priority_site_weight": 2.5,
+        }
+    )
+    r_exec2 = client.post("/execute", headers={"X-API-KEY": "ADMIN_KEY"})
+    assert r_exec2.status_code == 200
+    assert r_exec2.json()["data"]["executed"] is False
+    qb_inst.delete_torrents.assert_not_called()
+
