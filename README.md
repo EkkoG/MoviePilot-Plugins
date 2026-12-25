@@ -9,6 +9,7 @@
 | 插件 ID | 说明 |
 |---------|------|
 | [SmartDiscover v3](plugins.v3/smartdiscover/README.md) | 智能淘片：读取媒体库多人观影记录与豆瓣想看信号，结合全量历史去重自动发现并订阅库外高分好片（内置 Emby 适配器，预留其他媒体服务器扩展接口） |
+| [SeedEvictor v3](plugins.v3/seedevictor/README.md) | 智能保种淘汰：联合扫描 qBittorrent / Transmission，按物理文件组原子归并跨端辅种并按单位空间收益与双水位线安全释放磁盘空间 |
 | [SubscribeQualityLock v3](plugins.v3/subscribequalitylock/README.md) | 电视剧订阅画质锁：使用 v3 规范媒体身份与事务接口写入 4K/HDR/DV 订阅规则 |
 | [SubscribeQualityLock v2](plugins.v2/subscribequalitylock/README.md) | 电视剧订阅画质锁：4K 分辨率 + HDR/DV 特效写入订阅规则 |
 | TtlDebug v3 | TTL 调试：打印 v3 内存缓存 region 的默认 TTL 与单键剩余时间 |
