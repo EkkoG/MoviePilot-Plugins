@@ -142,13 +142,13 @@ def _load_host_sites() -> List[Dict[str, str]]:
 
 
 class SeedEvictor(_PluginBase):
-    plugin_name = "智能保种淘汰"
+    plugin_name = "保种空间清理"
     plugin_desc = (
-        "联合扫描 qBittorrent 与 Transmission，按物理文件组原子归并跨端辅种，"
-        "在严守已整理、最小做种天数、闲置期与可选单站规则的前提下，按单位空间收益与双水位线自动释放空间。"
+        "磁盘剩余空间不足时，自动清理 qBittorrent / Transmission 里已整理、长期无人下载的老种子；"
+        "自动识别跨下载器辅种，防止误删。"
     )
     plugin_icon = "qbittorrent.png"
-    plugin_version = "1.1.0"
+    plugin_version = "1.1.1"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "seedevictor_"
@@ -297,7 +297,7 @@ class SeedEvictor(_PluginBase):
         return [
             {
                 "id": f"{self.__class__.__name__}_schedule",
-                "name": "智能保种淘汰定时巡检",
+                "name": "保种空间定时清理",
                 "trigger": trigger,
                 "func": self.run_scheduled,
                 "kwargs": {},
@@ -429,37 +429,37 @@ class SeedEvictor(_PluginBase):
 
     def _run_cycle(self, *, trigger: str, execute: bool) -> Dict[str, Any]:
         if not self._run_lock.acquire(blocking=False):
-            return self._api_response(False, "已有保种淘汰任务正在运行，请稍后再试", data=None)
+            return self._api_response(False, "已有清理任务正在运行，请稍后再试", data=None)
         try:
             cfg, rule_warnings = self._snapshot_config()
             if execute and cfg.dry_run_only:
-                # 安全锁：dry_run_only=True 时绝不真实删除，刷新预演并提示用户
+                # 安全锁：dry_run_only=True 时绝不真实删除，刷新清单并提示用户
                 _, _, plan, snap = self._scan_and_plan(cfg, rule_warnings)
                 msg = (
-                    f"当前处于「仅试算不真删」安全模式，已刷新预演（剩余 {_fmt_size_gb(plan.current_free_gb)}，"
-                    f"预计可清理 {len(plan.selected_groups)} 组 / {_fmt_size_gb(plan.planned_free_gb)}）；"
-                    "如需真实删除，请先在插件配置中关闭该开关。"
+                    f"目前开着「试运行」开关，已为你刷新清理清单（当前剩余 {_fmt_size_gb(plan.current_free_gb)}，"
+                    f"预计可清理 {len(plan.selected_groups)} 项 / {_fmt_size_gb(plan.planned_free_gb)}）。"
+                    "确认无误后，在设置里关掉「试运行」即可真实清理。"
                 )
                 self._set_last_status("warning", msg)
                 return self._api_response(True, msg, data={"executed": False, "preview": snap})
 
             if execute and rule_warnings:
                 _, _, _, snap = self._scan_and_plan(cfg, rule_warnings)
-                msg = f"单站点规则存在语法错误（{rule_warnings[0]}），已安全中止真实清理，请先修正配置。"
+                msg = f"单站点规则存在语法错误（{rule_warnings[0]}），已暂停清理，请先检查配置。"
                 self._set_last_status("warning", msg)
                 return self._api_response(False, msg, data={"executed": False, "rule_warnings": rule_warnings, "preview": snap})
 
             adapter, selected_services, plan, snap = self._scan_and_plan(cfg, rule_warnings)
             if not execute:
                 msg = (
-                    f"预演完成：剩余 {_fmt_size_gb(plan.current_free_gb)}，可安全回收 {len(plan.eligible_groups)} 组"
+                    f"已刷新清单：剩余 {_fmt_size_gb(plan.current_free_gb)}，可清理 {len(plan.eligible_groups)} 项"
                     f"（{_fmt_size_gb(snap['eligible_gb'])}），{plan.reason}"
                 )
                 self._set_last_status("info", msg)
                 return self._api_response(True, msg, data={"executed": False, "preview": snap})
 
             if not plan.triggered or not plan.selected_groups:
-                msg = f"巡检完成：{plan.reason}"
+                msg = f"检查完成：{plan.reason}"
                 self._set_last_status("info", msg)
                 return self._api_response(
                     True,
@@ -516,27 +516,27 @@ class SeedEvictor(_PluginBase):
                 logger.warning(f"SeedEvictor 淘汰后刷新预览失败：{sanitize_text(exc)}")
 
             summary = (
-                f"淘汰完成：成功移除 {len(evicted_entries)} 组，释放约 {_fmt_size_gb(freed_gb)}"
-                + (f"，跳过/失败 {len(failed_entries)} 组" if failed_entries else "")
+                f"清理完成：已移除 {len(evicted_entries)} 项，释放约 {_fmt_size_gb(freed_gb)}"
+                + (f"，跳过 {len(failed_entries)} 项" if failed_entries else "")
             )
             self._set_last_status("warning" if failed_entries else "info", summary)
 
             if cfg.notify and (evicted_entries or failed_entries):
                 lines = [
-                    f"触发方式：{'定时巡检' if trigger == 'schedule' else '手动执行'}",
-                    f"成功淘汰：{len(evicted_entries)} 组（约 {_fmt_size_gb(freed_gb)}）",
+                    f"触发方式：{'定时检查' if trigger == 'schedule' else '手动清理'}",
+                    f"本次清理：{len(evicted_entries)} 项（释放约 {_fmt_size_gb(freed_gb)}）",
                 ]
                 if failed_entries:
-                    lines.append(f"跳过/失败：{len(failed_entries)} 组")
+                    lines.append(f"跳过/失败：{len(failed_entries)} 项")
                 if evicted_entries:
-                    lines.append("已清理明细（前 10 组）：")
+                    lines.append("清理明细（前 10 项）：")
                     for item in evicted_entries[:10]:
                         lines.append(
                             f"- {item['name']}（{item['phys_gb']} GiB，{'/'.join(item['sites'])}，做种 {item['min_seed_days']} 天）"
                         )
                 self.post_message(
                     mtype=MessageType.Plugin,
-                    title="智能保种淘汰完成",
+                    title="保种空间清理完成",
                     text="\n".join(lines),
                 )
 
@@ -632,18 +632,18 @@ class SeedEvictor(_PluginBase):
         try:
             cfg, rule_warnings = self._snapshot_config()
             if cfg.dry_run_only:
-                msg = "当前处于「仅试算不真删」安全模式，请先关闭该开关后再执行单组淘汰"
+                msg = "目前开着「试运行」开关，请先在设置里关掉它再执行删除"
                 self._set_last_status("warning", msg)
                 return self._api_response(False, msg, data={"dry_run_only": True})
             if rule_warnings:
-                msg = f"单站点规则存在语法错误（{rule_warnings[0]}），已安全中止单组淘汰"
+                msg = f"单站点规则存在语法错误（{rule_warnings[0]}），已暂停删除"
                 self._set_last_status("warning", msg)
                 return self._api_response(False, msg, data={"rule_warnings": rule_warnings})
 
             adapter, selected_services, plan, _ = self._scan_and_plan(cfg, rule_warnings)
             target: Optional[ContentGroup] = next((g for g in plan.eligible_groups if g.group_key == group_key), None)
             if target is None:
-                msg = "该文件组当前已不满足安全淘汰门槛或已不存在，已取消操作"
+                msg = "该资源当前已不满足清理条件或已不存在，已取消"
                 return self._api_response(False, msg, data=None)
 
             ok, detail = adapter.evict_group(target, selected_services, cfg)
@@ -674,7 +674,7 @@ class SeedEvictor(_PluginBase):
             except Exception:  # noqa: BLE001
                 snap = None
 
-            msg = f"已淘汰 {target.display_name}（约 {_fmt_size_gb(target.phys_gb)}）"
+            msg = f"已清理 {target.display_name}（约 {_fmt_size_gb(target.phys_gb)}）"
             self._set_last_status("info", msg)
             return self._api_response(True, msg, data={"freed_gb": round(target.phys_gb, 2), "preview": snap})
         except DownloaderAdapterError as exc:
@@ -707,11 +707,11 @@ class SeedEvictor(_PluginBase):
                     "name": name or group_key.rsplit("/", 1)[-1],
                     "added_at": _now_str(),
                 }
-                msg = f"已加入永久保护白名单：{protected[group_key]['name']}"
+                msg = f"已设为保留，后续不会自动清理：{protected[group_key]['name']}"
             else:
                 removed = protected.pop(group_key, None)
                 label = (removed or {}).get("name") or name or group_key
-                msg = f"已移出永久保护白名单：{label}"
+                msg = f"已取消保留：{label}"
             self.save_data("protected_groups", protected)
 
             # 同步更新本地预览缓存列表（避免刷新前仍显示已保护项）
@@ -763,17 +763,17 @@ class SeedEvictor(_PluginBase):
                             {
                                 "component": "VCol",
                                 "props": {"cols": 12, "md": 3},
-                                "content": [{"component": "VSwitch", "props": {"model": "enabled", "label": "启用定时巡检"}}],
+                                "content": [{"component": "VSwitch", "props": {"model": "enabled", "label": "启用定时清理"}}],
                             },
                             {
                                 "component": "VCol",
                                 "props": {"cols": 12, "md": 3},
-                                "content": [{"component": "VSwitch", "props": {"model": "dry_run_only", "label": "仅试算不真删（安全开关）"}}],
+                                "content": [{"component": "VSwitch", "props": {"model": "dry_run_only", "label": "试运行（只预览不删文件）"}}],
                             },
                             {
                                 "component": "VCol",
                                 "props": {"cols": 12, "md": 3},
-                                "content": [{"component": "VSwitch", "props": {"model": "require_organized_tag", "label": "必须带已整理标签"}}],
+                                "content": [{"component": "VSwitch", "props": {"model": "require_organized_tag", "label": "只清理已整理的种子"}}],
                             },
                             {
                                 "component": "VCol",
@@ -793,7 +793,7 @@ class SeedEvictor(_PluginBase):
                                         "component": "VSelect",
                                         "props": {
                                             "model": "downloaders",
-                                            "label": "联合监控下载器（留空=全部）",
+                                            "label": "监控下载器（留空为全部）",
                                             "items": dl_items,
                                             "multiple": True,
                                             "chips": True,
@@ -808,7 +808,7 @@ class SeedEvictor(_PluginBase):
                                 "content": [
                                     {
                                         "component": "VTextField",
-                                        "props": {"model": "cron", "label": "定时巡检时间（Cron）", "placeholder": "30 4 * * *"},
+                                        "props": {"model": "cron", "label": "定时检查时间（Cron）", "placeholder": "30 4 * * *"},
                                     }
                                 ],
                             },
@@ -820,8 +820,8 @@ class SeedEvictor(_PluginBase):
                                         "component": "VTextField",
                                         "props": {
                                             "model": "monitor_path",
-                                            "label": "空间检测路径（可留空自动读取）",
-                                            "placeholder": "留空自动从下载器读取剩余空间",
+                                            "label": "检测剩余空间的路径（留空自动获取）",
+                                            "placeholder": "一般留空即可，自动从下载器读取",
                                         },
                                     }
                                 ],
@@ -835,28 +835,28 @@ class SeedEvictor(_PluginBase):
                                 "component": "VCol",
                                 "props": {"cols": 12, "md": 3},
                                 "content": [
-                                    {"component": "VTextField", "props": {"model": "trigger_free_gb", "label": "触发水位（剩余小于 GiB）", "type": "number"}}
+                                    {"component": "VTextField", "props": {"model": "trigger_free_gb", "label": "剩余低于多少开始清理（GiB）", "type": "number"}}
                                 ],
                             },
                             {
                                 "component": "VCol",
                                 "props": {"cols": 12, "md": 3},
                                 "content": [
-                                    {"component": "VTextField", "props": {"model": "target_free_gb", "label": "目标水位（恢复至 GiB）", "type": "number"}}
+                                    {"component": "VTextField", "props": {"model": "target_free_gb", "label": "清理到剩余多少停止（GiB）", "type": "number"}}
                                 ],
                             },
                             {
                                 "component": "VCol",
                                 "props": {"cols": 12, "md": 3},
                                 "content": [
-                                    {"component": "VTextField", "props": {"model": "max_evict_gb_per_run", "label": "单次最大释放熔断（GiB）", "type": "number"}}
+                                    {"component": "VTextField", "props": {"model": "max_evict_gb_per_run", "label": "单次最多释放空间（GiB）", "type": "number"}}
                                 ],
                             },
                             {
                                 "component": "VCol",
                                 "props": {"cols": 12, "md": 3},
                                 "content": [
-                                    {"component": "VTextField", "props": {"model": "max_evict_groups_per_run", "label": "单次最多淘汰组数", "type": "number"}}
+                                    {"component": "VTextField", "props": {"model": "max_evict_groups_per_run", "label": "单次最多清理数量", "type": "number"}}
                                 ],
                             },
                         ],
@@ -868,27 +868,27 @@ class SeedEvictor(_PluginBase):
                                 "component": "VCol",
                                 "props": {"cols": 12, "md": 3},
                                 "content": [
-                                    {"component": "VTextField", "props": {"model": "min_seed_days", "label": "全局最小做种天数", "type": "number"}}
+                                    {"component": "VTextField", "props": {"model": "min_seed_days", "label": "至少做种满几天", "type": "number"}}
                                 ],
                             },
                             {
                                 "component": "VCol",
                                 "props": {"cols": 12, "md": 3},
                                 "content": [
-                                    {"component": "VTextField", "props": {"model": "min_idle_days", "label": "最小无上传闲置天数", "type": "number"}}
+                                    {"component": "VTextField", "props": {"model": "min_idle_days", "label": "至少几天无上传", "type": "number"}}
                                 ],
                             },
                             {
                                 "component": "VCol",
                                 "props": {"cols": 12, "md": 3},
                                 "content": [
-                                    {"component": "VTextField", "props": {"model": "size_exponent", "label": "大体积权重指数（0.3-1.5）", "type": "number", "step": "0.05"}}
+                                    {"component": "VTextField", "props": {"model": "size_exponent", "label": "大文件优先度（默认 0.85）", "type": "number", "step": "0.05"}}
                                 ],
                             },
                             {
                                 "component": "VCol",
                                 "props": {"cols": 12, "md": 3},
-                                "content": [{"component": "VSwitch", "props": {"model": "notify", "label": "清理完成发送通知"}}],
+                                "content": [{"component": "VSwitch", "props": {"model": "notify", "label": "清理完成发通知"}}],
                             },
                         ],
                     },
@@ -913,7 +913,7 @@ class SeedEvictor(_PluginBase):
                                 "component": "VCol",
                                 "props": {"cols": 12, "md": 4},
                                 "content": [
-                                    {"component": "VSwitch", "props": {"model": "ignore_missing_data_torrents", "label": "忽略文件缺失的旧盘失效种"}}
+                                    {"component": "VSwitch", "props": {"model": "ignore_missing_data_torrents", "label": "忽略找不到文件的失效种子"}}
                                 ],
                             },
                         ],
@@ -929,7 +929,7 @@ class SeedEvictor(_PluginBase):
                                         "component": "VSelect",
                                         "props": {
                                             "model": "protected_sites",
-                                            "label": "永久保种站点（选填，不参与淘汰）",
+                                            "label": "不清理的站点（选填）",
                                             "items": site_items,
                                             "multiple": True,
                                             "chips": True,
@@ -946,7 +946,7 @@ class SeedEvictor(_PluginBase):
                                         "component": "VSelect",
                                         "props": {
                                             "model": "priority_sites",
-                                            "label": "重点加权站点（选填，留空则全站一致）",
+                                            "label": "尽量保留的站点（选填）",
                                             "items": site_items,
                                             "multiple": True,
                                             "chips": True,
@@ -968,7 +968,7 @@ class SeedEvictor(_PluginBase):
                                         "component": "VTextField",
                                         "props": {
                                             "model": "priority_site_min_days",
-                                            "label": "重点站点最小做种天数（仅对重点站点生效）",
+                                            "label": "尽量保留站点至少做种（天）",
                                             "type": "number",
                                         },
                                     }
@@ -982,7 +982,7 @@ class SeedEvictor(_PluginBase):
                                         "component": "VTextField",
                                         "props": {
                                             "model": "priority_site_weight",
-                                            "label": "重点站点保留权重倍数（0.1-20）",
+                                            "label": "尽量保留站点优先系数（越大越留）",
                                             "type": "number",
                                             "step": "0.1",
                                         },
@@ -1062,14 +1062,14 @@ class SeedEvictor(_PluginBase):
         plan_cnt = int(preview.get("planned_count") or 0)
         triggered = bool(preview.get("triggered"))
 
-        free_sub = f"触发 {_fmt_size_gb(cfg.trigger_free_gb)} / 目标 {_fmt_size_gb(cfg.target_free_gb)}"
-        pool_val = f"{_fmt_size_gb(elig_gb)}" if preview.get("time") else "待预演"
-        pool_sub = f"{elig_cnt} 组符合安全门槛" if preview.get("time") else "点击右上角刷新预演"
-        plan_val = f"{_fmt_size_gb(plan_gb)}" if (preview.get("time") and triggered) else ("无需清理" if preview.get("time") else "-")
+        free_sub = f"低于 {_fmt_size_gb(cfg.trigger_free_gb)} 清理 · 目标 {_fmt_size_gb(cfg.target_free_gb)}"
+        pool_val = f"{_fmt_size_gb(elig_gb)}" if preview.get("time") else "未检查"
+        pool_sub = f"{elig_cnt} 项符合清理条件" if preview.get("time") else "点右上角刷新清单"
+        plan_val = f"{_fmt_size_gb(plan_gb)}" if (preview.get("time") and triggered) else ("空间充足" if preview.get("time") else "-")
         plan_sub = (
-            f"拟淘汰 {plan_cnt} 组（{'试算模式' if cfg.dry_run_only else '真实清理'}）"
+            f"预计清理 {plan_cnt} 项（{'试运行' if cfg.dry_run_only else '真实清理'}）"
             if preview.get("time")
-            else ("仅试算不真删" if cfg.dry_run_only else "已开启真实清理")
+            else ("当前为试运行模式" if cfg.dry_run_only else "已开启真实清理")
         )
 
         pages: List[dict] = [
@@ -1078,9 +1078,9 @@ class SeedEvictor(_PluginBase):
                 "props": {"class": "mb-3"},
                 "content": [
                     self._build_stat_card("当前剩余空间", _fmt_size_gb(cur_free), free_sub, "deep-orange" if triggered else "teal"),
-                    self._build_stat_card("安全可回收池", pool_val, pool_sub, "indigo"),
-                    self._build_stat_card("水位规划释放", plan_val, plan_sub, "amber" if triggered else "blue-grey"),
-                    self._build_stat_card("累计已释放", _fmt_size_gb(total_freed_gb), f"共 {len(history)} 组 · 保护 {len(protected)} 组", "green"),
+                    self._build_stat_card("可清理空间", pool_val, pool_sub, "indigo"),
+                    self._build_stat_card("本次预计释放", plan_val, plan_sub, "amber" if triggered else "blue-grey"),
+                    self._build_stat_card("累计已释放", _fmt_size_gb(total_freed_gb), f"已删 {len(history)} 项 · 保留 {len(protected)} 项", "green"),
                 ],
             }
         ]
@@ -1118,13 +1118,13 @@ class SeedEvictor(_PluginBase):
             {
                 "component": "VBtn",
                 "props": {"variant": "outlined", "size": "small", "rounded": "lg"},
-                "text": "刷新预演",
+                "text": "刷新清单",
                 "events": {"click": {"api": f"plugin/{plugin_id}/preview", "method": "post"}},
             },
             {
                 "component": "VBtn",
                 "props": {"variant": "flat", "color": "primary", "size": "small", "rounded": "lg"},
-                "text": "按水位执行",
+                "text": "立即清理",
                 "events": {"click": {"api": f"plugin/{plugin_id}/execute", "method": "post"}},
             },
         ]
@@ -1138,7 +1138,7 @@ class SeedEvictor(_PluginBase):
                     {
                         "component": "div",
                         "props": {"class": "text-subtitle-1 font-weight-bold"},
-                        "text": f"拟淘汰排序（按单位空间收益从低到高，展示前 {min(len(candidates), 25)} 组）",
+                        "text": f"建议清理清单（优先清理大体积、单站、长期无上传，展示前 {min(len(candidates), 25)} 项）",
                     },
                     {"component": "div", "props": {"class": "d-flex ga-2"}, "content": action_btns},
                 ],
@@ -1146,10 +1146,11 @@ class SeedEvictor(_PluginBase):
         )
 
         if preview.get("time"):
+            ign_cnt = int(preview.get("ignored_missing_count") or 0)
+            ign_txt = f"（已忽略 {ign_cnt} 个文件缺失的失效种子）" if ign_cnt else ""
             meta_text = (
-                f"预演时间：{preview.get('time')} · 空间来源：{preview.get('disk_source') or '未知'} · "
-                f"共 {preview.get('total_groups', 0)} 个文件组（忽略缺失旧种 {preview.get('ignored_missing_count', 0)} 个） · "
-                f"{preview.get('reason') or ''}"
+                f"上次检查：{preview.get('time')} · 空间读取：{preview.get('disk_source') or '未知'} · "
+                f"共 {preview.get('total_groups', 0)} 份资源{ign_txt} · {preview.get('reason') or ''}"
             )
             pages.append(
                 {
@@ -1166,12 +1167,12 @@ class SeedEvictor(_PluginBase):
                 gname = str(item.get("name") or gkey)
                 sites_txt = " / ".join(item.get("sites") or [])
                 clients_txt = "+".join(item.get("clients") or [])
-                badge = "死种" if item.get("all_dead_tracker") else ("本轮拟删" if item.get("planned") else "候选")
+                badge = "失效死种" if item.get("all_dead_tracker") else ("待清理" if item.get("planned") else "备选")
                 ops = [
                     {
                         "component": "VBtn",
                         "props": {"variant": "text", "size": "x-small", "color": "primary"},
-                        "text": "永久保护",
+                        "text": "保留不删",
                         "events": {
                             "click": {
                                 "api": f"plugin/{plugin_id}/toggle_protect",
@@ -1186,7 +1187,7 @@ class SeedEvictor(_PluginBase):
                         {
                             "component": "VBtn",
                             "props": {"variant": "text", "size": "x-small", "color": "deep-orange"},
-                            "text": "单组淘汰",
+                            "text": "立即删掉",
                             "events": {
                                 "click": {
                                     "api": f"plugin/{plugin_id}/evict_one",
@@ -1196,15 +1197,17 @@ class SeedEvictor(_PluginBase):
                             },
                         }
                     )
+                t_cnt = int(item.get("torrent_count") or 1)
+                site_cell = f"{sites_txt}（{clients_txt} · {t_cnt}个种子）" if t_cnt > 1 else f"{sites_txt}（{clients_txt}）"
                 c_rows.append(
                     {
                         "component": "tr",
                         "content": [
                             {"component": "td", "text": badge},
                             {"component": "td", "text": gname[:48]},
-                            {"component": "td", "text": f"{sites_txt}（{clients_txt}·{item.get('torrent_count', 1)}种）"},
+                            {"component": "td", "text": site_cell},
                             {"component": "td", "text": f"{item.get('phys_gb', 0)} GiB"},
-                            {"component": "td", "text": f"{item.get('min_seed_days', 0)}天 / 闲{item.get('min_idle_days', 0)}天"},
+                            {"component": "td", "text": f"做种 {item.get('min_seed_days', 0)} 天 / 闲置 {item.get('min_idle_days', 0)} 天"},
                             {"component": "td", "text": f"{item.get('uploaded_gb', 0)} GiB"},
                             {"component": "td", "content": ops},
                         ],
@@ -1222,11 +1225,11 @@ class SeedEvictor(_PluginBase):
                                     "component": "tr",
                                     "content": [
                                         {"component": "th", "text": "状态"},
-                                        {"component": "th", "text": "物理文件组"},
-                                        {"component": "th", "text": "站点与客户端"},
-                                        {"component": "th", "text": "体积"},
+                                        {"component": "th", "text": "资源名称"},
+                                        {"component": "th", "text": "来源站点"},
+                                        {"component": "th", "text": "大小"},
                                         {"component": "th", "text": "做种 / 闲置"},
-                                        {"component": "th", "text": "历史上传"},
+                                        {"component": "th", "text": "累计上传"},
                                         {"component": "th", "text": "操作"},
                                     ],
                                 }
@@ -1241,18 +1244,18 @@ class SeedEvictor(_PluginBase):
                 {
                     "component": "div",
                     "props": {"class": "text-body-2 text-medium-emphasis mb-4"},
-                    "text": "暂无预演结果，点击右上角「刷新预演」可只读扫描当前下载器并查看淘汰排序。",
+                    "text": "还没有检查记录，点右上角「刷新清单」就能查看哪些老种子可以清理。",
                 }
             )
 
-        # 区块 2：各站点可回收分布
+        # 区块 2：各站点可清理空间
         site_stats = preview.get("site_reclaim_stats") or []
         if site_stats:
             pages.append(
                 {
                     "component": "div",
                     "props": {"class": "text-subtitle-1 font-weight-bold mb-2"},
-                    "text": "各站点安全可回收分布",
+                    "text": "各站点可清理空间",
                 }
             )
             s_rows = [
@@ -1260,7 +1263,7 @@ class SeedEvictor(_PluginBase):
                     "component": "tr",
                     "content": [
                         {"component": "td", "text": str(s.get("site") or "-")},
-                        {"component": "td", "text": f"{s.get('groups', 0)} 组"},
+                        {"component": "td", "text": f"{s.get('groups', 0)} 项"},
                         {"component": "td", "text": _fmt_size_gb(float(s.get("size_gb") or 0.0))},
                         {"component": "td", "text": str(s.get("rule") or "默认")},
                     ],
@@ -1279,9 +1282,9 @@ class SeedEvictor(_PluginBase):
                                     "component": "tr",
                                     "content": [
                                         {"component": "th", "text": "站点"},
-                                        {"component": "th", "text": "可回收组数"},
-                                        {"component": "th", "text": "占用体积"},
-                                        {"component": "th", "text": "当前规则"},
+                                        {"component": "th", "text": "数量"},
+                                        {"component": "th", "text": "占用空间"},
+                                        {"component": "th", "text": "策略"},
                                     ],
                                 }
                             ],
@@ -1291,13 +1294,13 @@ class SeedEvictor(_PluginBase):
                 }
             )
 
-        # 区块 3：白名单永久保护
+        # 区块 3：已设为保留的资源
         if protected:
             pages.append(
                 {
                     "component": "div",
                     "props": {"class": "text-subtitle-1 font-weight-bold mb-2"},
-                    "text": f"永久保护白名单（共 {len(protected)} 组）",
+                    "text": f"已设为保留的资源（共 {len(protected)} 项）",
                 }
             )
             p_rows = []
@@ -1314,7 +1317,7 @@ class SeedEvictor(_PluginBase):
                                     {
                                         "component": "VBtn",
                                         "props": {"variant": "text", "size": "x-small", "color": "medium-emphasis"},
-                                        "text": "取消保护",
+                                        "text": "取消保留",
                                         "events": {
                                             "click": {
                                                 "api": f"plugin/{plugin_id}/toggle_protect",
@@ -1339,7 +1342,7 @@ class SeedEvictor(_PluginBase):
                                 {
                                     "component": "tr",
                                     "content": [
-                                        {"component": "th", "text": "文件组名称"},
+                                        {"component": "th", "text": "资源名称"},
                                         {"component": "th", "text": "加入时间"},
                                         {"component": "th", "text": "操作"},
                                     ],
@@ -1351,13 +1354,13 @@ class SeedEvictor(_PluginBase):
                 }
             )
 
-        # 区块 4：淘汰历史台账
+        # 区块 4：清理记录
         if history:
             pages.append(
                 {
                     "component": "div",
                     "props": {"class": "text-subtitle-1 font-weight-bold mb-2"},
-                    "text": f"最近淘汰记录（累计 {len(history)} 组，展示最近 20 条）",
+                    "text": f"最近清理记录（累计 {len(history)} 项，展示最近 20 条）",
                 }
             )
             h_rows = [
@@ -1368,7 +1371,7 @@ class SeedEvictor(_PluginBase):
                         {"component": "td", "text": str(h.get("name") or "-")[:48]},
                         {"component": "td", "text": " / ".join(h.get("sites") or [])},
                         {"component": "td", "text": f"{h.get('phys_gb', 0)} GiB"},
-                        {"component": "td", "text": f"{h.get('min_seed_days', 0)}天 / 闲{h.get('min_idle_days', 0)}天"},
+                        {"component": "td", "text": f"做种 {h.get('min_seed_days', 0)} 天 / 闲置 {h.get('min_idle_days', 0)} 天"},
                     ],
                 }
                 for h in history[:20]
@@ -1385,9 +1388,9 @@ class SeedEvictor(_PluginBase):
                                     "component": "tr",
                                     "content": [
                                         {"component": "th", "text": "时间"},
-                                        {"component": "th", "text": "文件组"},
-                                        {"component": "th", "text": "站点"},
-                                        {"component": "th", "text": "释放体积"},
+                                        {"component": "th", "text": "资源名称"},
+                                        {"component": "th", "text": "来源站点"},
+                                        {"component": "th", "text": "释放空间"},
                                         {"component": "th", "text": "做种 / 闲置"},
                                     ],
                                 }

@@ -813,11 +813,11 @@ def plan_eviction(
             planned_gb += g.phys_gb
 
     if not triggered:
-        reason = f"当前剩余空间 {current_free_gb:.1f} GiB 高于触发线 {trigger_gb:.0f} GiB，无需清理"
+        reason = f"当前剩余空间 {current_free_gb:.1f} GiB，高于 {trigger_gb:.0f} GiB，暂无需清理"
     elif not selected:
-        reason = "已低于触发水位，但当前没有满足安全门槛和单次熔断上限的可淘汰组"
+        reason = "剩余空间已低于阈值，但暂时没有符合条件的可清理资源"
     else:
-        reason = f"低于触发线 {trigger_gb:.0f} GiB，规划淘汰 {len(selected)} 组以释放约 {planned_gb:.1f} GiB"
+        reason = f"剩余空间低于 {trigger_gb:.0f} GiB，建议清理 {len(selected)} 项（约 {planned_gb:.1f} GiB）"
 
     return EvictionPlan(
         current_free_gb=round(current_free_gb, 2),
