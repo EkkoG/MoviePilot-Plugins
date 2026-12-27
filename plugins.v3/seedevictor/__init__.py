@@ -22,6 +22,8 @@ from .engine import (
     EvictionConfig,
     EvictionPlan,
     SiteRule,
+    VolumeScope,
+    group_torrents,
     normalize_posix_path,
     parse_site_rules,
     plan_eviction,
@@ -83,6 +85,16 @@ def _fmt_size_gb(gb: Optional[float]) -> str:
     if gb >= 1024.0:
         return f"{gb / 1024.0:.2f} TiB"
     return f"{gb:.1f} GiB"
+
+
+def _fmt_delta_gb(delta: Optional[float]) -> str:
+    if delta is None:
+        return "暂无"
+    sign = "+" if delta > 0 else ("-" if delta < 0 else "")
+    abs_val = abs(delta)
+    if abs_val >= 1024.0:
+        return f"{sign}{abs_val / 1024.0:.2f} TiB"
+    return f"{sign}{abs_val:.1f} GiB"
 
 
 def _import_host_security():
@@ -148,7 +160,7 @@ class SeedEvictor(_PluginBase):
         "自动识别跨下载器辅种，防止误删。"
     )
     plugin_icon = "qbittorrent.png"
-    plugin_version = "1.1.1"
+    plugin_version = "1.2.0"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "seedevictor_"
@@ -179,6 +191,7 @@ class SeedEvictor(_PluginBase):
         self._size_exponent: float = 0.85
         self._evict_dead_trackers: bool = True
         self._ignore_missing_data_torrents: bool = True
+        self._skip_hardlinked_groups: bool = True
         self._protected_sites: List[str] = []
         self._priority_sites: List[str] = []
         self._priority_site_min_days: float = 60.0
@@ -215,6 +228,7 @@ class SeedEvictor(_PluginBase):
             self._size_exponent = _safe_float(config.get("size_exponent"), 0.85, 0.3, 1.5)
             self._evict_dead_trackers = bool(config.get("evict_dead_trackers", True))
             self._ignore_missing_data_torrents = bool(config.get("ignore_missing_data_torrents", True))
+            self._skip_hardlinked_groups = bool(config.get("skip_hardlinked_groups", True))
             self._protected_sites = list(_split_csv(config.get("protected_sites")))
             self._priority_sites = list(_split_csv(config.get("priority_sites")))
             self._priority_site_min_days = _safe_float(config.get("priority_site_min_days"), 60.0, 0.0, 3650.0)
@@ -267,6 +281,7 @@ class SeedEvictor(_PluginBase):
                 size_exponent=self._size_exponent,
                 evict_dead_trackers=self._evict_dead_trackers,
                 ignore_missing_data_torrents=self._ignore_missing_data_torrents,
+                skip_hardlinked_groups=self._skip_hardlinked_groups,
                 site_rules=tuple(merged_rules.values()),
                 notify=self._notify,
             )
@@ -335,9 +350,16 @@ class SeedEvictor(_PluginBase):
                 {"time": _now_str(), "level": level, "message": sanitize_text(message).strip()},
             )
 
-    def _save_preview_snapshot(self, plan: EvictionPlan, cfg: EvictionConfig, rule_warnings: List[str]) -> Dict[str, Any]:
+    def _save_preview_snapshot(
+        self,
+        plan: EvictionPlan,
+        cfg: EvictionConfig,
+        rule_warnings: List[str],
+        volume_scope: Optional[VolumeScope] = None,
+    ) -> Dict[str, Any]:
         selected_keys = {g.group_key for g in plan.selected_groups}
-        eligible_gb = sum(g.phys_gb for g in plan.eligible_groups)
+        eligible_gb = sum(g.reclaim_gb for g in plan.eligible_groups)
+        eligible_removed_gb = sum(g.phys_gb for g in plan.eligible_groups)
         candidates = []
         for g in plan.eligible_groups[:_MAX_PREVIEW_CANDIDATES]:
             row = g.to_summary_dict()
@@ -350,6 +372,12 @@ class SeedEvictor(_PluginBase):
             "current_free_gb": plan.current_free_gb,
             "disk_total_gb": plan.disk_total_gb,
             "disk_source": plan.disk_source,
+            "volume_scope": {
+                "root_path": volume_scope.root_path if volume_scope else "",
+                "device_verified": bool(volume_scope and volume_scope.device_id is not None),
+                "explicit": bool(volume_scope and volume_scope.explicit_monitor_path),
+                "enforced": bool(volume_scope and volume_scope.enforced),
+            },
             "trigger_free_gb": cfg.trigger_free_gb,
             "target_free_gb": cfg.target_free_gb,
             "triggered": plan.triggered,
@@ -359,8 +387,10 @@ class SeedEvictor(_PluginBase):
             "total_groups": plan.total_groups,
             "eligible_count": len(plan.eligible_groups),
             "eligible_gb": round(eligible_gb, 2),
+            "eligible_removed_gb": round(eligible_removed_gb, 2),
             "planned_count": len(plan.selected_groups),
             "planned_free_gb": plan.planned_free_gb,
+            "planned_removed_gb": plan.planned_removed_gb,
             "blocked_counts": plan.blocked_counts,
             "site_reclaim_stats": plan.site_reclaim_stats[:20],
             "candidates": candidates,
@@ -370,6 +400,17 @@ class SeedEvictor(_PluginBase):
         with self._data_lock:
             self.save_data("last_preview", snap)
         return snap
+
+    @staticmethod
+    def _same_volume_scope(a: VolumeScope, b: VolumeScope, src_a: str, src_b: str) -> bool:
+        """判断清理前后两次测得的剩余空间是否属于同一磁盘作用域，避免跨盘差值失真。"""
+        if a.device_id is not None and b.device_id is not None:
+            return a.device_id == b.device_id
+        if (a.device_id is None) != (b.device_id is None):
+            return False
+        if a.root_path and b.root_path:
+            return a.root_path == b.root_path
+        return bool(src_a and src_a == src_b)
 
     @staticmethod
     def _api_response(success: bool, message: str, data: Any = None) -> Dict[str, Any]:
@@ -392,7 +433,7 @@ class SeedEvictor(_PluginBase):
         self,
         cfg: EvictionConfig,
         rule_warnings: List[str],
-    ) -> Tuple[UnifiedDownloaderAdapter, List[Tuple[str, str, Any]], EvictionPlan, Dict[str, Any]]:
+    ) -> Tuple[UnifiedDownloaderAdapter, List[Tuple[str, str, Any]], EvictionPlan, Dict[str, Any], VolumeScope]:
         adapter = self._create_adapter()
         torrents, all_services = adapter.fetch_all_torrents(cfg.downloaders)
         if cfg.downloaders:
@@ -402,13 +443,20 @@ class SeedEvictor(_PluginBase):
         else:
             disk_services = all_services
             disk_torrents = torrents
-        free_gb, total_gb, disk_source = adapter.detect_disk_space(
+        free_gb, total_gb, disk_source, volume_scope = adapter.detect_disk_space_with_scope(
             selected_services=disk_services,
             torrents=disk_torrents,
             monitor_path=cfg.monitor_path,
         )
         with self._data_lock:
             protected_keys = set(self._load_protected_groups().keys())
+        # 先按全量种子归组，再对每个完整组核查磁盘卷归属与本地硬链接占用（防止跨盘组被拆删或硬链接组虚计释放量）
+        prelim_groups, _ = group_torrents(
+            torrents,
+            cfg,
+            protected_group_keys=protected_keys,
+        )
+        storage_checks = adapter.inspect_groups_storage(prelim_groups, volume_scope)
         plan = plan_eviction(
             torrents,
             cfg,
@@ -416,9 +464,11 @@ class SeedEvictor(_PluginBase):
             disk_total_gb=total_gb,
             disk_source=disk_source,
             protected_group_keys=protected_keys,
+            volume_scope=volume_scope,
+            storage_checks=storage_checks,
         )
-        snap = self._save_preview_snapshot(plan, cfg, rule_warnings)
-        return adapter, all_services, plan, snap
+        snap = self._save_preview_snapshot(plan, cfg, rule_warnings, volume_scope=volume_scope)
+        return adapter, all_services, plan, snap, volume_scope
 
     def run_scheduled(self) -> None:
         """定时任务入口：根据 dry_run_only 开关决定仅预演或按水位线执行真实淘汰。"""
@@ -434,7 +484,7 @@ class SeedEvictor(_PluginBase):
             cfg, rule_warnings = self._snapshot_config()
             if execute and cfg.dry_run_only:
                 # 安全锁：dry_run_only=True 时绝不真实删除，刷新清单并提示用户
-                _, _, plan, snap = self._scan_and_plan(cfg, rule_warnings)
+                _, _, plan, snap, _ = self._scan_and_plan(cfg, rule_warnings)
                 msg = (
                     f"目前开着「试运行」开关，已为你刷新清理清单（当前剩余 {_fmt_size_gb(plan.current_free_gb)}，"
                     f"预计可清理 {len(plan.selected_groups)} 项 / {_fmt_size_gb(plan.planned_free_gb)}）。"
@@ -444,16 +494,16 @@ class SeedEvictor(_PluginBase):
                 return self._api_response(True, msg, data={"executed": False, "preview": snap})
 
             if execute and rule_warnings:
-                _, _, _, snap = self._scan_and_plan(cfg, rule_warnings)
+                _, _, _, snap, _ = self._scan_and_plan(cfg, rule_warnings)
                 msg = f"单站点规则存在语法错误（{rule_warnings[0]}），已暂停清理，请先检查配置。"
                 self._set_last_status("warning", msg)
                 return self._api_response(False, msg, data={"executed": False, "rule_warnings": rule_warnings, "preview": snap})
 
-            adapter, selected_services, plan, snap = self._scan_and_plan(cfg, rule_warnings)
+            adapter, selected_services, plan, snap, volume_scope = self._scan_and_plan(cfg, rule_warnings)
             if not execute:
                 msg = (
                     f"已刷新清单：剩余 {_fmt_size_gb(plan.current_free_gb)}，可清理 {len(plan.eligible_groups)} 项"
-                    f"（{_fmt_size_gb(snap['eligible_gb'])}），{plan.reason}"
+                    f"（预计腾出 {_fmt_size_gb(snap['eligible_gb'])}），{plan.reason}"
                 )
                 self._set_last_status("info", msg)
                 return self._api_response(True, msg, data={"executed": False, "preview": snap})
@@ -464,12 +514,24 @@ class SeedEvictor(_PluginBase):
                 return self._api_response(
                     True,
                     msg,
-                    data={"executed": False, "evicted_count": 0, "freed_gb": 0.0, "preview": snap},
+                    data={
+                        "executed": False,
+                        "evicted_count": 0,
+                        "freed_gb": 0.0,
+                        "estimated_reclaim_gb": 0.0,
+                        "removed_task_gb": 0.0,
+                        "free_before_gb": plan.current_free_gb,
+                        "free_after_gb": plan.current_free_gb,
+                        "measured_free_delta_gb": 0.0 if plan.current_free_gb is not None else None,
+                        "preview": snap,
+                    },
                 )
 
+            free_before_gb = plan.current_free_gb
             evicted_entries: List[Dict[str, Any]] = []
             failed_entries: List[Dict[str, Any]] = []
-            freed_gb = 0.0
+            estimated_reclaim_gb = 0.0
+            removed_task_gb = 0.0
 
             for g in plan.selected_groups:
                 if self._stop_event.is_set():
@@ -477,17 +539,18 @@ class SeedEvictor(_PluginBase):
                 # 每组执行前二次复核 dry_run_only 开关与永久保护白名单（防运行期间并发变更竞态）
                 live_cfg, _ = self._snapshot_config()
                 if live_cfg.dry_run_only:
-                    failed_entries.append({"name": g.display_name, "reason": "运行期间重新开启了安全试算模式，已中止剩余清理"})
+                    failed_entries.append({"name": g.display_name, "reason": "运行期间重新开启了试运行开关，已中止剩余清理"})
                     break
                 with self._data_lock:
                     live_protected = self._load_protected_groups()
                 if g.group_key in live_protected or g.display_name in live_protected:
-                    failed_entries.append({"name": g.display_name, "reason": "运行期间已加入永久保护白名单，已跳过"})
+                    failed_entries.append({"name": g.display_name, "reason": "运行期间已设为保留不删，已跳过"})
                     continue
 
-                ok, detail = adapter.evict_group(g, selected_services, live_cfg)
+                ok, detail = adapter.evict_group(g, selected_services, live_cfg, volume_scope=volume_scope)
                 if ok:
-                    freed_gb += g.phys_gb
+                    estimated_reclaim_gb += g.reclaim_gb
+                    removed_task_gb += g.phys_gb
                     evicted_entries.append(
                         {
                             "time": _now_str(),
@@ -495,6 +558,9 @@ class SeedEvictor(_PluginBase):
                             "group_key": g.group_key,
                             "name": g.display_name,
                             "phys_gb": round(g.phys_gb, 2),
+                            "estimated_reclaim_gb": round(g.reclaim_gb, 2),
+                            "hardlinked_gb": round(g.hardlinked_gb, 2),
+                            "hardlink_checked": g.hardlink_checked,
                             "sites": list(g.sites),
                             "clients": list(g.clients),
                             "torrent_count": len(g.torrents),
@@ -509,14 +575,29 @@ class SeedEvictor(_PluginBase):
 
             self._append_eviction_history(evicted_entries)
 
-            # 淘汰后刷新一次预演快照，让详情页数据立即可见最新剩余空间
+            # 清理后复查一次空间与清单，严格核对同一磁盘作用域后再计算实测剩余空间变化
+            free_after_gb: Optional[float] = None
             try:
-                _, _, _, snap = self._scan_and_plan(cfg, rule_warnings)
+                _, services_after, plan_after, snap, scope_after = self._scan_and_plan(cfg, rule_warnings)
+                if self._same_volume_scope(volume_scope, scope_after, plan.disk_source, plan_after.disk_source):
+                    free_after_gb = plan_after.current_free_gb
+                else:
+                    disk_svcs = (
+                        [s for s in services_after if s[0] in set(cfg.downloaders)]
+                        if cfg.downloaders
+                        else services_after
+                    )
+                    free_after_gb = adapter.measure_scope_free_gb(disk_svcs, volume_scope)
             except Exception as exc:  # noqa: BLE001
-                logger.warning(f"SeedEvictor 淘汰后刷新预览失败：{sanitize_text(exc)}")
+                logger.warning(f"SeedEvictor 清理后刷新预览失败：{sanitize_text(exc)}")
+
+            measured_delta_gb: Optional[float] = None
+            if free_before_gb is not None and free_after_gb is not None:
+                measured_delta_gb = round(free_after_gb - free_before_gb, 2)
 
             summary = (
-                f"清理完成：已移除 {len(evicted_entries)} 项，释放约 {_fmt_size_gb(freed_gb)}"
+                f"清理完成：已移除 {len(evicted_entries)} 项（任务体积 {_fmt_size_gb(removed_task_gb)}，"
+                f"预计可腾出 {_fmt_size_gb(estimated_reclaim_gb)}，实测剩余空间变化 {_fmt_delta_gb(measured_delta_gb)}）"
                 + (f"，跳过 {len(failed_entries)} 项" if failed_entries else "")
             )
             self._set_last_status("warning" if failed_entries else "info", summary)
@@ -524,15 +605,19 @@ class SeedEvictor(_PluginBase):
             if cfg.notify and (evicted_entries or failed_entries):
                 lines = [
                     f"触发方式：{'定时检查' if trigger == 'schedule' else '手动清理'}",
-                    f"本次清理：{len(evicted_entries)} 项（释放约 {_fmt_size_gb(freed_gb)}）",
+                    f"本次移除：{len(evicted_entries)} 项（任务体积 {_fmt_size_gb(removed_task_gb)}，预计可腾出 {_fmt_size_gb(estimated_reclaim_gb)}）",
+                    f"实测空间变化：{_fmt_size_gb(free_before_gb)} -> {_fmt_size_gb(free_after_gb)}（{_fmt_delta_gb(measured_delta_gb)}）",
                 ]
+                if measured_delta_gb is not None and estimated_reclaim_gb > 0 and measured_delta_gb + 1.0 < estimated_reclaim_gb:
+                    lines.append("提示：下载器删文件为异步执行，若存在硬链接或正在后台删盘，实测增量会滞后或偏小。")
                 if failed_entries:
                     lines.append(f"跳过/失败：{len(failed_entries)} 项")
                 if evicted_entries:
                     lines.append("清理明细（前 10 项）：")
                     for item in evicted_entries[:10]:
+                        est_gb = item.get("estimated_reclaim_gb", item.get("phys_gb", 0))
                         lines.append(
-                            f"- {item['name']}（{item['phys_gb']} GiB，{'/'.join(item['sites'])}，做种 {item['min_seed_days']} 天）"
+                            f"- {item['name']}（预计 {est_gb} GiB / 任务 {item['phys_gb']} GiB，{'/'.join(item['sites'])}，做种 {item['min_seed_days']} 天）"
                         )
                 self.post_message(
                     mtype=MessageType.Plugin,
@@ -547,7 +632,12 @@ class SeedEvictor(_PluginBase):
                     "executed": True,
                     "evicted_count": len(evicted_entries),
                     "failed_count": len(failed_entries),
-                    "freed_gb": round(freed_gb, 2),
+                    "freed_gb": round(estimated_reclaim_gb, 2),
+                    "estimated_reclaim_gb": round(estimated_reclaim_gb, 2),
+                    "removed_task_gb": round(removed_task_gb, 2),
+                    "free_before_gb": round(free_before_gb, 2) if free_before_gb is not None else None,
+                    "free_after_gb": round(free_after_gb, 2) if free_after_gb is not None else None,
+                    "measured_free_delta_gb": measured_delta_gb,
                     "preview": snap,
                 },
             )
@@ -577,7 +667,7 @@ class SeedEvictor(_PluginBase):
                 "methods": ["POST"],
                 "allow_anonymous": True,
                 "dependencies": deps,
-                "summary": "只读预演保种淘汰规划",
+                "summary": "只读刷新可清理清单",
             },
             {
                 "path": "/execute",
@@ -585,7 +675,7 @@ class SeedEvictor(_PluginBase):
                 "methods": ["POST"],
                 "allow_anonymous": True,
                 "dependencies": deps,
-                "summary": "按水位线执行保种淘汰",
+                "summary": "按空间阈值执行保种清理",
             },
             {
                 "path": "/evict_one",
@@ -593,7 +683,7 @@ class SeedEvictor(_PluginBase):
                 "methods": ["POST"],
                 "allow_anonymous": True,
                 "dependencies": deps,
-                "summary": "手动安全淘汰单个候选组",
+                "summary": "手动安全清理单个候选资源",
             },
             {
                 "path": "/toggle_protect",
@@ -601,7 +691,7 @@ class SeedEvictor(_PluginBase):
                 "methods": ["POST"],
                 "allow_anonymous": True,
                 "dependencies": deps,
-                "summary": "加入或移出永久保护白名单",
+                "summary": "加入或移出永久保留名单",
             },
             {
                 "path": "/clear_preview",
@@ -609,7 +699,7 @@ class SeedEvictor(_PluginBase):
                 "methods": ["POST"],
                 "allow_anonymous": True,
                 "dependencies": deps,
-                "summary": "清空临时预演缓存（保留淘汰台账与保护名单）",
+                "summary": "清空临时预览缓存（保留清理记录与永久保留名单）",
             },
         ]
 
@@ -625,7 +715,7 @@ class SeedEvictor(_PluginBase):
         body = payload if isinstance(payload, dict) else {}
         group_key = normalize_posix_path(body.get("group_key")) or str(body.get("group_key") or "").strip()
         if not group_key:
-            return self._api_response(False, "缺少待淘汰文件组标识", data=None)
+            return self._api_response(False, "缺少待清理资源标识", data=None)
 
         if not self._run_lock.acquire(blocking=False):
             return self._api_response(False, "已有保种淘汰任务正在运行，请稍后再试", data=None)
@@ -640,13 +730,14 @@ class SeedEvictor(_PluginBase):
                 self._set_last_status("warning", msg)
                 return self._api_response(False, msg, data={"rule_warnings": rule_warnings})
 
-            adapter, selected_services, plan, _ = self._scan_and_plan(cfg, rule_warnings)
+            adapter, selected_services, plan, _, volume_scope = self._scan_and_plan(cfg, rule_warnings)
+            free_before_gb = plan.current_free_gb
             target: Optional[ContentGroup] = next((g for g in plan.eligible_groups if g.group_key == group_key), None)
             if target is None:
                 msg = "该资源当前已不满足清理条件或已不存在，已取消"
                 return self._api_response(False, msg, data=None)
 
-            ok, detail = adapter.evict_group(target, selected_services, cfg)
+            ok, detail = adapter.evict_group(target, selected_services, cfg, volume_scope=volume_scope)
             if not ok:
                 self._set_last_status("warning", detail)
                 return self._api_response(False, detail, data=None)
@@ -659,6 +750,9 @@ class SeedEvictor(_PluginBase):
                         "group_key": target.group_key,
                         "name": target.display_name,
                         "phys_gb": round(target.phys_gb, 2),
+                        "estimated_reclaim_gb": round(target.reclaim_gb, 2),
+                        "hardlinked_gb": round(target.hardlinked_gb, 2),
+                        "hardlink_checked": target.hardlink_checked,
                         "sites": list(target.sites),
                         "clients": list(target.clients),
                         "torrent_count": len(target.torrents),
@@ -669,14 +763,45 @@ class SeedEvictor(_PluginBase):
                     }
                 ]
             )
+            free_after_gb: Optional[float] = None
             try:
-                _, _, _, snap = self._scan_and_plan(cfg, rule_warnings)
+                _, services_after, plan_after, snap, scope_after = self._scan_and_plan(cfg, rule_warnings)
+                if self._same_volume_scope(volume_scope, scope_after, plan.disk_source, plan_after.disk_source):
+                    free_after_gb = plan_after.current_free_gb
+                else:
+                    disk_svcs = (
+                        [s for s in services_after if s[0] in set(cfg.downloaders)]
+                        if cfg.downloaders
+                        else services_after
+                    )
+                    free_after_gb = adapter.measure_scope_free_gb(disk_svcs, volume_scope)
             except Exception:  # noqa: BLE001
                 snap = None
 
-            msg = f"已清理 {target.display_name}（约 {_fmt_size_gb(target.phys_gb)}）"
+            measured_delta_gb = (
+                round(free_after_gb - free_before_gb, 2)
+                if (free_before_gb is not None and free_after_gb is not None)
+                else None
+            )
+
+            msg = (
+                f"已移除 {target.display_name}（任务体积 {_fmt_size_gb(target.phys_gb)}，"
+                f"预计可腾出 {_fmt_size_gb(target.reclaim_gb)}，实测剩余空间变化 {_fmt_delta_gb(measured_delta_gb)}）"
+            )
             self._set_last_status("info", msg)
-            return self._api_response(True, msg, data={"freed_gb": round(target.phys_gb, 2), "preview": snap})
+            return self._api_response(
+                True,
+                msg,
+                data={
+                    "freed_gb": round(target.reclaim_gb, 2),
+                    "estimated_reclaim_gb": round(target.reclaim_gb, 2),
+                    "removed_task_gb": round(target.phys_gb, 2),
+                    "free_before_gb": round(free_before_gb, 2) if free_before_gb is not None else None,
+                    "free_after_gb": round(free_after_gb, 2) if free_after_gb is not None else None,
+                    "measured_free_delta_gb": measured_delta_gb,
+                    "preview": snap,
+                },
+            )
         except DownloaderAdapterError as exc:
             msg = str(exc)
             self._set_last_status("error", msg)
@@ -695,7 +820,7 @@ class SeedEvictor(_PluginBase):
         action = str(body.get("action") or "protect").strip().lower()
         name = str(body.get("name") or "").strip()
         if not group_key:
-            return self._api_response(False, "缺少文件组标识", data=None)
+            return self._api_response(False, "缺少资源标识", data=None)
         if action not in ("protect", "unprotect"):
             return self._api_response(False, f"不支持的操作类型：{action}", data=None)
 
@@ -724,11 +849,11 @@ class SeedEvictor(_PluginBase):
         return self._api_response(True, msg, data={"protected_count": len(protected)})
 
     def _api_clear_preview(self, payload: Optional[Dict[str, Any]] = Body(default=None)) -> Dict[str, Any]:
-        """仅清理临时预演缓存，绝不清空历史淘汰台账与白名单保护记录。"""
+        """仅清理临时预览缓存，绝不清空历史记录与永久保留名单。"""
         _ = payload
         with self._data_lock:
             self.save_data("last_preview", {})
-        return self._api_response(True, "已清空临时预演缓存（历史台账与永久保护白名单未受影响）", data={"cleared": True})
+        return self._api_response(True, "已清空临时预览缓存（历史记录与永久保留名单未受影响）", data={"cleared": True})
 
     # ------------------------------------------------------------------
     # Vuetify 配置表单与详情页（平实中文、视觉优先、无嵌套外框）
@@ -820,8 +945,8 @@ class SeedEvictor(_PluginBase):
                                         "component": "VTextField",
                                         "props": {
                                             "model": "monitor_path",
-                                            "label": "检测剩余空间的路径（留空自动获取）",
-                                            "placeholder": "一般留空即可，自动从下载器读取",
+                                            "label": "监控与清理目录（多盘必填，留空按下载器默认盘）",
+                                            "placeholder": "例如 /vol1/downloads；只清理该盘上的种子",
                                         },
                                     }
                                 ],
@@ -897,23 +1022,30 @@ class SeedEvictor(_PluginBase):
                         "content": [
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
+                                "props": {"cols": 12, "md": 3},
                                 "content": [
                                     {"component": "VTextField", "props": {"model": "organized_tags", "label": "已整理标签（逗号分隔）"}}
                                 ],
                             },
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
+                                "props": {"cols": 12, "md": 3},
                                 "content": [
                                     {"component": "VTextField", "props": {"model": "protect_tags", "label": "免删保护标签（逗号分隔）"}}
                                 ],
                             },
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
+                                "props": {"cols": 12, "md": 3},
                                 "content": [
                                     {"component": "VSwitch", "props": {"model": "ignore_missing_data_torrents", "label": "忽略找不到文件的失效种子"}}
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {"component": "VSwitch", "props": {"model": "skip_hardlinked_groups", "label": "跳过本地硬链接文件（删后不腾空间）"}}
                                 ],
                             },
                         ],
@@ -1013,6 +1145,7 @@ class SeedEvictor(_PluginBase):
             "size_exponent": 0.85,
             "evict_dead_trackers": True,
             "ignore_missing_data_torrents": True,
+            "skip_hardlinked_groups": True,
             "protected_sites": [],
             "priority_sites": [],
             "priority_site_min_days": 60,
@@ -1054,7 +1187,10 @@ class SeedEvictor(_PluginBase):
             protected = self._load_protected_groups()
             last_status = dict(self.get_data("last_status") or {})
 
-        total_freed_gb = sum(float(x.get("phys_gb") or 0.0) for x in history)
+        total_freed_gb = sum(
+            float(x.get("estimated_reclaim_gb") if x.get("estimated_reclaim_gb") is not None else (x.get("phys_gb") or 0.0))
+            for x in history
+        )
         cur_free = preview.get("current_free_gb")
         elig_gb = preview.get("eligible_gb")
         elig_cnt = int(preview.get("eligible_count") or 0)
@@ -1078,9 +1214,9 @@ class SeedEvictor(_PluginBase):
                 "props": {"class": "mb-3"},
                 "content": [
                     self._build_stat_card("当前剩余空间", _fmt_size_gb(cur_free), free_sub, "deep-orange" if triggered else "teal"),
-                    self._build_stat_card("可清理空间", pool_val, pool_sub, "indigo"),
-                    self._build_stat_card("本次预计释放", plan_val, plan_sub, "amber" if triggered else "blue-grey"),
-                    self._build_stat_card("累计已释放", _fmt_size_gb(total_freed_gb), f"已删 {len(history)} 项 · 保留 {len(protected)} 项", "green"),
+                    self._build_stat_card("预计可清理", pool_val, pool_sub, "indigo"),
+                    self._build_stat_card("本次预计腾出", plan_val, plan_sub, "amber" if triggered else "blue-grey"),
+                    self._build_stat_card("累计预计腾出", _fmt_size_gb(total_freed_gb), f"已删 {len(history)} 项 · 保留 {len(protected)} 项", "green"),
                 ],
             }
         ]
@@ -1148,9 +1284,21 @@ class SeedEvictor(_PluginBase):
         if preview.get("time"):
             ign_cnt = int(preview.get("ignored_missing_count") or 0)
             ign_txt = f"（已忽略 {ign_cnt} 个文件缺失的失效种子）" if ign_cnt else ""
+            blocked = preview.get("blocked_counts") or {}
+            extra_notes: List[str] = []
+            other_vol = int(blocked.get("不在监控磁盘内") or 0)
+            unk_vol = int(blocked.get("无法确认所在磁盘") or 0)
+            hl_skip = int(blocked.get("本地硬链接占用，删后不释放空间") or 0)
+            if other_vol:
+                extra_notes.append(f"排除其他磁盘 {other_vol} 项")
+            if unk_vol:
+                extra_notes.append(f"未确认磁盘 {unk_vol} 项已跳过")
+            if hl_skip:
+                extra_notes.append(f"硬链接占用 {hl_skip} 项已跳过")
+            extra_txt = f" · {' / '.join(extra_notes)}" if extra_notes else ""
             meta_text = (
                 f"上次检查：{preview.get('time')} · 空间读取：{preview.get('disk_source') or '未知'} · "
-                f"共 {preview.get('total_groups', 0)} 份资源{ign_txt} · {preview.get('reason') or ''}"
+                f"共 {preview.get('total_groups', 0)} 份资源{ign_txt}{extra_txt} · {preview.get('reason') or ''}"
             )
             pages.append(
                 {
@@ -1199,6 +1347,14 @@ class SeedEvictor(_PluginBase):
                     )
                 t_cnt = int(item.get("torrent_count") or 1)
                 site_cell = f"{sites_txt}（{clients_txt} · {t_cnt}个种子）" if t_cnt > 1 else f"{sites_txt}（{clients_txt}）"
+                phys_gb = item.get("phys_gb", 0)
+                rec_gb = item.get("reclaim_gb", phys_gb)
+                hl_gb = float(item.get("hardlinked_gb") or 0.0)
+                size_cell = (
+                    f"约 {rec_gb} / {phys_gb} GiB（含硬链接）"
+                    if item.get("hardlink_checked") and hl_gb > 0
+                    else f"{phys_gb} GiB"
+                )
                 c_rows.append(
                     {
                         "component": "tr",
@@ -1206,7 +1362,7 @@ class SeedEvictor(_PluginBase):
                             {"component": "td", "text": badge},
                             {"component": "td", "text": gname[:48]},
                             {"component": "td", "text": site_cell},
-                            {"component": "td", "text": f"{item.get('phys_gb', 0)} GiB"},
+                            {"component": "td", "text": size_cell},
                             {"component": "td", "text": f"做种 {item.get('min_seed_days', 0)} 天 / 闲置 {item.get('min_idle_days', 0)} 天"},
                             {"component": "td", "text": f"{item.get('uploaded_gb', 0)} GiB"},
                             {"component": "td", "content": ops},
@@ -1240,11 +1396,16 @@ class SeedEvictor(_PluginBase):
                 }
             )
         else:
+            empty_msg = (
+                "当前没有符合清理条件的资源。"
+                if preview.get("time")
+                else "还没有检查记录，点右上角「刷新清单」就能查看哪些老种子可以清理。"
+            )
             pages.append(
                 {
                     "component": "div",
                     "props": {"class": "text-body-2 text-medium-emphasis mb-4"},
-                    "text": "还没有检查记录，点右上角「刷新清单」就能查看哪些老种子可以清理。",
+                    "text": empty_msg,
                 }
             )
 
@@ -1363,19 +1524,26 @@ class SeedEvictor(_PluginBase):
                     "text": f"最近清理记录（累计 {len(history)} 项，展示最近 20 条）",
                 }
             )
-            h_rows = [
-                {
-                    "component": "tr",
-                    "content": [
-                        {"component": "td", "text": str(h.get("time") or "-")},
-                        {"component": "td", "text": str(h.get("name") or "-")[:48]},
-                        {"component": "td", "text": " / ".join(h.get("sites") or [])},
-                        {"component": "td", "text": f"{h.get('phys_gb', 0)} GiB"},
-                        {"component": "td", "text": f"做种 {h.get('min_seed_days', 0)} 天 / 闲置 {h.get('min_idle_days', 0)} 天"},
-                    ],
-                }
-                for h in history[:20]
-            ]
+            h_rows = []
+            for h in history[:20]:
+                h_phys_val = float(h.get("phys_gb") or 0.0)
+                h_est = h.get("estimated_reclaim_gb")
+                if h_est is not None and abs(float(h_est) - h_phys_val) >= 0.05:
+                    h_size_txt = f"预计 {h_est} / 任务 {h_phys_val} GiB"
+                else:
+                    h_size_txt = f"{h_phys_val} GiB"
+                h_rows.append(
+                    {
+                        "component": "tr",
+                        "content": [
+                            {"component": "td", "text": str(h.get("time") or "-")},
+                            {"component": "td", "text": str(h.get("name") or "-")[:48]},
+                            {"component": "td", "text": " / ".join(h.get("sites") or [])},
+                            {"component": "td", "text": h_size_txt},
+                            {"component": "td", "text": f"做种 {h.get('min_seed_days', 0)} 天 / 闲置 {h.get('min_idle_days', 0)} 天"},
+                        ],
+                    }
+                )
             pages.append(
                 {
                     "component": "VTable",

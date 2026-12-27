@@ -201,8 +201,33 @@ class EvictionConfig:
     size_exponent: float = 0.85
     evict_dead_trackers: bool = True
     ignore_missing_data_torrents: bool = True
+    skip_hardlinked_groups: bool = True
     site_rules: Tuple[SiteRule, ...] = ()
     notify: bool = True
+
+
+@dataclass(frozen=True)
+class VolumeScope:
+    """目标监控磁盘/卷作用域，用于防止多盘场景下误删非目标盘的保种文件。"""
+
+    root_path: str = ""
+    real_root_path: str = ""
+    device_id: Optional[int] = None
+    explicit_monitor_path: bool = False
+    enforced: bool = False
+
+
+@dataclass(frozen=True)
+class StorageCheckResult:
+    """单组本地卷归属与硬链接核查结果。"""
+
+    volume_status: str = "ok"  # "ok" | "other_volume" | "unknown_volume"
+    hardlink_checked: bool = False
+    reclaimable_bytes: Optional[int] = None
+    hardlinked_bytes: int = 0
+    hardlinked_files: int = 0
+    total_files_checked: int = 0
+    detail: str = ""
 
 
 @dataclass(frozen=True)
@@ -257,6 +282,10 @@ class ContentGroup:
     total_uploaded_bytes: int
     max_ratio: float
     min_seeders: int
+    reclaimable_bytes: int = 0
+    hardlinked_bytes: int = 0
+    hardlink_checked: bool = False
+    volume_status: str = "ok"
     eligible: bool = False
     block_reason: str = ""
     score: float = float("inf")
@@ -264,6 +293,14 @@ class ContentGroup:
     @property
     def phys_gb(self) -> float:
         return self.phys_bytes / GIB
+
+    @property
+    def reclaim_gb(self) -> float:
+        return self.reclaimable_bytes / GIB
+
+    @property
+    def hardlinked_gb(self) -> float:
+        return self.hardlinked_bytes / GIB
 
     @property
     def total_uploaded_gb(self) -> float:
@@ -274,6 +311,10 @@ class ContentGroup:
             "group_key": self.group_key,
             "name": self.display_name,
             "phys_gb": round(self.phys_gb, 2),
+            "reclaim_gb": round(self.reclaim_gb, 2),
+            "hardlinked_gb": round(self.hardlinked_gb, 2),
+            "hardlink_checked": self.hardlink_checked,
+            "volume_status": self.volume_status,
             "torrent_count": len(self.torrents),
             "site_count": len(self.sites),
             "sites": list(self.sites),
@@ -307,6 +348,7 @@ class EvictionPlan:
     blocked_counts: Dict[str, int]
     site_reclaim_stats: List[Dict[str, Any]]
     planned_free_gb: float
+    planned_removed_gb: float = 0.0
     reason: str = ""
 
 
@@ -457,10 +499,43 @@ def _expand_torrent_file_paths(t: TorrentRecord) -> List[str]:
     return out
 
 
+def is_path_within(path: str, root: str) -> bool:
+    """判断规范化 POSIX 路径 path 是否严格位于 root 目录内（或等于 root）。"""
+    p = normalize_posix_path(path)
+    r = normalize_posix_path(root)
+    if not p or not r:
+        return False
+    if r == "/":
+        return p.startswith("/")
+    return p == r or p.startswith(r + "/")
+
+
+def is_effectively_hardlinked(
+    reclaimable_bytes: int,
+    hardlinked_bytes: int,
+    hardlink_checked: bool,
+    min_reclaim_ratio: float = 0.05,
+) -> bool:
+    """
+    判断文件组是否实质上被外部硬链接占用（删后基本不腾空间）。
+    除了严格 0 字节可释放外，若 95% 以上体积均被外部硬链接占用（如仅剩 .nfo/.srt/sample 等边角文件），
+    同样视为不可通过删种释放空间，防止边角小文件绕过硬链接保护。
+    """
+    if not hardlink_checked or hardlinked_bytes <= 0:
+        return False
+    if reclaimable_bytes <= 0:
+        return True
+    total = hardlinked_bytes + reclaimable_bytes
+    return total > 0 and (reclaimable_bytes / total) < min_reclaim_ratio
+
+
 def group_torrents(
     torrents: Sequence[TorrentRecord],
     config: EvictionConfig,
     protected_group_keys: Optional[Set[str]] = None,
+    *,
+    volume_scope: Optional[VolumeScope] = None,
+    storage_checks: Optional[Dict[str, StorageCheckResult]] = None,
 ) -> Tuple[List[ContentGroup], int]:
     """
     将跨客户端种子按统一物理路径集合归组并计算硬门槛与价值评分。
@@ -600,6 +675,7 @@ def group_torrents(
             display_name=display_name,
             torrents=members,
             phys_bytes=phys_bytes,
+            reclaimable_bytes=phys_bytes,
             sites=sites,
             clients=clients,
             all_done=all_done,
@@ -616,10 +692,59 @@ def group_torrents(
             max_ratio=max_ratio,
             min_seeders=min_seeders,
         )
+        _apply_storage_check(grp, config, volume_scope=volume_scope, storage_checks=storage_checks)
         _evaluate_single_group(grp, config)
         groups.append(grp)
 
     return groups, ignored_missing
+
+
+def _apply_storage_check(
+    grp: ContentGroup,
+    config: EvictionConfig,
+    *,
+    volume_scope: Optional[VolumeScope],
+    storage_checks: Optional[Dict[str, StorageCheckResult]],
+) -> None:
+    """将磁盘卷归属与硬链接核查结果绑定到文件组（若未传入本地 stat 结果则按路径前缀做保守校验）。"""
+    chk = (storage_checks or {}).get(grp.group_key)
+    if chk is not None:
+        grp.volume_status = chk.volume_status
+        grp.hardlink_checked = chk.hardlink_checked
+        grp.hardlinked_bytes = max(0, int(chk.hardlinked_bytes))
+        if chk.reclaimable_bytes is not None:
+            grp.reclaimable_bytes = max(0, min(grp.phys_bytes, int(chk.reclaimable_bytes)))
+        return
+
+    # 无本地 stat 核查结果时的纯路径回退校验：
+    # 只要显式配置了 monitor_path 或启用了 VolumeScope.enforced，必须确认全组成员路径均在目标根目录下。
+    eff_root = ""
+    enforced = False
+    if volume_scope is not None and volume_scope.enforced:
+        eff_root = normalize_posix_path(volume_scope.root_path)
+        enforced = True
+    elif normalize_posix_path(config.monitor_path):
+        eff_root = normalize_posix_path(config.monitor_path)
+        enforced = True
+
+    if not enforced:
+        grp.volume_status = "ok"
+        return
+
+    if not eff_root:
+        grp.volume_status = "unknown_volume"
+        return
+
+    for m in grp.torrents:
+        ckey, is_valid = _effective_content_key(m)
+        target_p = ckey if is_valid else normalize_posix_path(m.save_path)
+        if not target_p:
+            grp.volume_status = "unknown_volume"
+            return
+        if not is_path_within(target_p, eff_root):
+            grp.volume_status = "other_volume"
+            return
+    grp.volume_status = "ok"
 
 
 def _has_protective_site_rules(config: EvictionConfig) -> bool:
@@ -642,6 +767,14 @@ def _evaluate_single_group(grp: ContentGroup, config: EvictionConfig) -> None:
     if grp.has_unmonitored_client:
         grp.eligible = False
         grp.block_reason = "含未监控下载器的辅种"
+        return
+    if grp.volume_status == "other_volume":
+        grp.eligible = False
+        grp.block_reason = "不在监控磁盘内"
+        return
+    if grp.volume_status == "unknown_volume":
+        grp.eligible = False
+        grp.block_reason = "无法确认所在磁盘"
         return
     if grp.has_protect_tag:
         grp.eligible = False
@@ -670,7 +803,15 @@ def _evaluate_single_group(grp: ContentGroup, config: EvictionConfig) -> None:
         grp.block_reason = "站点未识别，已保守跳过"
         return
 
-    # Tier 0：全组死种（Tracker 明确已删除/注销）且已通过入库、上传与人工保护检查
+    # 硬链接保护：本地存在外部硬链接且删后预计几乎不腾空间时，跳过不删以免白删保种却不腾空间
+    if config.skip_hardlinked_groups and is_effectively_hardlinked(
+        grp.reclaimable_bytes, grp.hardlinked_bytes, grp.hardlink_checked
+    ):
+        grp.eligible = False
+        grp.block_reason = "本地硬链接占用，删后不释放空间"
+        return
+
+    # Tier 0：全组死种（Tracker 明确已删除/注销）且已通过入库、上传、卷归属与人工保护检查
     if grp.all_dead_tracker and config.evict_dead_trackers:
         grp.eligible = True
         grp.block_reason = ""
@@ -705,13 +846,15 @@ def _evaluate_single_group(grp: ContentGroup, config: EvictionConfig) -> None:
         rule = match_site_rule(sname, shost, config.site_rules)
         site_weight_sum += rule.weight if rule is not None else 1.0
 
+    # 用预计可释放空间（剔除外部硬链接占用）计算性价比分母，避免优先删除删完不腾空间的硬链接组
+    effective_gb = max(grp.reclaim_gb if grp.hardlink_checked else grp.phys_gb, 0.5)
     phys_gb = max(grp.phys_gb, 0.5)
     activity_bonus = 2.0 / (1.0 + (max(0.0, grp.min_idle_days) / 5.0))
     upload_bonus = min(1.5, (grp.total_uploaded_gb / max(phys_gb, 1.0)) * 0.5)
     scarce_bonus = 0.8 if (0 < grp.min_seeders <= 3) else (0.3 if (3 < grp.min_seeders <= 6) else 0.0)
 
     exp = max(0.3, min(1.5, float(config.size_exponent)))
-    grp.score = (site_weight_sum + activity_bonus + upload_bonus + scarce_bonus) / (phys_gb ** exp)
+    grp.score = (site_weight_sum + activity_bonus + upload_bonus + scarce_bonus) / (effective_gb ** exp)
 
 
 def plan_eviction(
@@ -722,9 +865,17 @@ def plan_eviction(
     disk_total_gb: Optional[float] = None,
     disk_source: str = "",
     protected_group_keys: Optional[Set[str]] = None,
+    volume_scope: Optional[VolumeScope] = None,
+    storage_checks: Optional[Dict[str, StorageCheckResult]] = None,
 ) -> EvictionPlan:
     """生成完整的双水位线淘汰规划（纯函数，无副作用）。"""
-    groups, ignored_missing = group_torrents(torrents, config, protected_group_keys=protected_group_keys)
+    groups, ignored_missing = group_torrents(
+        torrents,
+        config,
+        protected_group_keys=protected_group_keys,
+        volume_scope=volume_scope,
+        storage_checks=storage_checks,
+    )
 
     eligible: List[ContentGroup] = []
     blocked_counts: Dict[str, int] = {}
@@ -742,12 +893,12 @@ def plan_eviction(
                 if not entry["host"] and member_hosts.get(s):
                     entry["host"] = member_hosts[s]
                 entry["groups"] += 1
-                entry["size_gb"] += g.phys_gb
+                entry["size_gb"] += g.reclaim_gb
         else:
             key = g.block_reason or "其他保护"
             blocked_counts[key] = blocked_counts.get(key, 0) + 1
 
-    eligible.sort(key=lambda g: (g.score, -g.phys_bytes, g.group_key))
+    eligible.sort(key=lambda g: (g.score, -g.reclaimable_bytes, -g.phys_bytes, g.group_key))
 
     site_reclaim_stats = []
     for entry in sorted(site_stats_map.values(), key=lambda x: -x["size_gb"]):
@@ -787,7 +938,7 @@ def plan_eviction(
             blocked_counts=blocked_counts,
             site_reclaim_stats=site_reclaim_stats,
             planned_free_gb=0.0,
-            reason=f"无法读取磁盘剩余空间（{disk_source or '未获取到有效挂载/API'}），已安全中止水位触发",
+            reason=f"无法读取磁盘剩余空间（{disk_source or '未获取到有效挂载/API'}），已暂停自动清理",
         )
 
     trigger_gb = max(0.0, float(config.trigger_free_gb))
@@ -797,6 +948,7 @@ def plan_eviction(
 
     selected: List[ContentGroup] = []
     planned_gb = 0.0
+    planned_removed_gb = 0.0
     # 熔断上限：<= 0 时视为 0 允许（绝不误当无限放开）
     max_gb = max(0.0, float(config.max_evict_gb_per_run))
     max_groups = max(0, int(config.max_evict_groups_per_run))
@@ -807,17 +959,26 @@ def plan_eviction(
                 break
             if len(selected) >= max_groups:
                 break
-            if (planned_gb + g.phys_gb) > max_gb:
+            g_reclaim = g.reclaim_gb
+            g_phys = g.phys_gb
+            # 空间触发的自动清理只选择确实能释放空间的资源，避免 0 释放或仅剩边角文件的硬链接项占用名额
+            if g.hardlink_checked and (
+                g.reclaimable_bytes <= 0
+                or is_effectively_hardlinked(g.reclaimable_bytes, g.hardlinked_bytes, g.hardlink_checked)
+            ):
+                continue
+            if (planned_removed_gb + g_phys) > max_gb:
                 continue
             selected.append(g)
-            planned_gb += g.phys_gb
+            planned_gb += g_reclaim
+            planned_removed_gb += g_phys
 
     if not triggered:
         reason = f"当前剩余空间 {current_free_gb:.1f} GiB，高于 {trigger_gb:.0f} GiB，暂无需清理"
     elif not selected:
         reason = "剩余空间已低于阈值，但暂时没有符合条件的可清理资源"
     else:
-        reason = f"剩余空间低于 {trigger_gb:.0f} GiB，建议清理 {len(selected)} 项（约 {planned_gb:.1f} GiB）"
+        reason = f"剩余空间低于 {trigger_gb:.0f} GiB，建议清理 {len(selected)} 项（预计腾出约 {planned_gb:.1f} GiB）"
 
     return EvictionPlan(
         current_free_gb=round(current_free_gb, 2),
@@ -833,5 +994,6 @@ def plan_eviction(
         blocked_counts=blocked_counts,
         site_reclaim_stats=site_reclaim_stats,
         planned_free_gb=round(planned_gb, 2),
+        planned_removed_gb=round(planned_removed_gb, 2),
         reason=reason,
     )

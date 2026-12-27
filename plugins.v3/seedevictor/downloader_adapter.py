@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 import os
 import shutil
+import stat
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -14,10 +15,16 @@ from .engine import (
     GIB,
     ContentGroup,
     EvictionConfig,
+    StorageCheckResult,
     TorrentRecord,
+    VolumeScope,
+    _effective_content_key,
+    _expand_torrent_file_paths,
     extract_tracker_host,
     is_dead_tracker_message,
+    is_effectively_hardlinked,
     is_missing_data_message,
+    is_path_within,
     normalize_posix_path,
     resolve_site_name,
     sanitize_text,
@@ -484,37 +491,141 @@ class UnifiedDownloaderAdapter:
             )
         return out
 
-    def detect_disk_space(
+    @staticmethod
+    def _top_non_nested_paths(paths: Sequence[str]) -> List[str]:
+        """去重并保留互不包含的顶层规范化路径，避免重复遍历同一目录树。"""
+        unique = sorted({normalize_posix_path(p) for p in paths if normalize_posix_path(p)}, key=len)
+        top: List[str] = []
+        for p in unique:
+            if not any(is_path_within(p, tp) for tp in top):
+                top.append(p)
+        return top
+
+    @staticmethod
+    def _verify_path_volume(path: str, save_path: str, volume_scope: VolumeScope) -> Tuple[str, str]:
+        """校验单条路径是否属于目标监控磁盘/目录（无法确认时 fail-closed）。"""
+        if not volume_scope.enforced:
+            return "ok", ""
+        p = normalize_posix_path(path)
+        sp = normalize_posix_path(save_path)
+        eff_p = p or sp
+        if not eff_p:
+            return "unknown_volume", "缺少任务路径"
+
+        if volume_scope.device_id is not None:
+            real_root = volume_scope.real_root_path or volume_scope.root_path
+            if os.path.exists(eff_p):
+                try:
+                    st = os.stat(eff_p)
+                except OSError:
+                    return "unknown_volume", "读取文件属性失败"
+                if st.st_dev != volume_scope.device_id:
+                    return "other_volume", "文件位于其他磁盘"
+                if volume_scope.explicit_monitor_path:
+                    if not real_root:
+                        return "unknown_volume", "监控根目录无效"
+                    real_p = normalize_posix_path(os.path.realpath(eff_p))
+                    if not is_path_within(real_p, real_root):
+                        return "other_volume", "文件不在指定监控目录内"
+                return "ok", ""
+
+            # 目标文件在本地不可见时，若其 save_path 在本地可见且明确属于其他磁盘/目录，则标记 other_volume；否则 fail-closed
+            if sp and os.path.exists(sp):
+                try:
+                    sp_st = os.stat(sp)
+                    if sp_st.st_dev != volume_scope.device_id:
+                        return "other_volume", "任务目录位于其他磁盘"
+                    if volume_scope.explicit_monitor_path and real_root:
+                        real_sp = normalize_posix_path(os.path.realpath(sp))
+                        if not is_path_within(real_sp, real_root):
+                            return "other_volume", "任务目录不在指定监控目录内"
+                except OSError:
+                    pass
+            return "unknown_volume", "本地无法访问该路径，无法确认所在磁盘"
+
+        if not volume_scope.root_path:
+            return "unknown_volume", "无法确定监控根目录"
+        if not is_path_within(eff_p, volume_scope.root_path):
+            return "other_volume", "路径不在监控目录内"
+        return "ok", ""
+
+    def detect_disk_space_with_scope(
         self,
         selected_services: Sequence[Tuple[str, str, Any]],
         torrents: Sequence[TorrentRecord],
         monitor_path: str = "",
-    ) -> Tuple[Optional[float], Optional[float], str]:
+    ) -> Tuple[Optional[float], Optional[float], str, VolumeScope]:
         """
-        检测目标下载盘剩余空间（GiB）与总容量（GiB）：
-        1. 若显式配置了 monitor_path，严格读取该路径（不可访问时 fail-closed，绝不静默切到其他磁盘）；
-        2. 否则优先通过 qBittorrent / Transmission 官方 API 查询（无需跨容器挂载）；
+        检测目标下载盘剩余空间（GiB）、总容量（GiB）以及对应的磁盘作用域 VolumeScope：
+        1. 若显式配置了 monitor_path，严格读取该路径并绑定其 st_dev + realpath（不可访问时 fail-closed）；
+        2. 否则优先通过 qBittorrent / Transmission 官方 API 查询，并尽量确定其对应默认盘根目录与本地 st_dev；
         3. 最后兜底检测占比最多的 save_path 本机挂载点。
         """
         mpath = normalize_posix_path(monitor_path)
         if mpath:
             if not os.path.exists(mpath):
-                return None, None, f"配置的监控路径不可访问：{mpath}"
+                return (
+                    None,
+                    None,
+                    f"配置的监控路径不可访问：{mpath}",
+                    VolumeScope(root_path=mpath, explicit_monitor_path=True, enforced=True),
+                )
             try:
                 du = shutil.disk_usage(mpath)
-                return du.free / GIB, du.total / GIB, f"本地路径 {mpath}"
+                st = os.stat(mpath)
+                real_root = normalize_posix_path(os.path.realpath(mpath))
+                scope = VolumeScope(
+                    root_path=mpath,
+                    real_root_path=real_root,
+                    device_id=st.st_dev,
+                    explicit_monitor_path=True,
+                    enforced=True,
+                )
+                return du.free / GIB, du.total / GIB, f"本地路径 {mpath}", scope
             except OSError as exc:
-                return None, None, f"读取监控路径 {mpath} 失败：{sanitize_text(exc)}"
+                return (
+                    None,
+                    None,
+                    f"读取监控路径 {mpath} 失败：{sanitize_text(exc)}",
+                    VolumeScope(root_path=mpath, explicit_monitor_path=True, enforced=True),
+                )
 
-        sp_counts = Counter(t.save_path for t in torrents if t.save_path and not t.is_missing_data)
+        sp_counts = Counter(
+            normalize_posix_path(t.save_path)
+            for t in torrents
+            if normalize_posix_path(t.save_path) and not t.is_missing_data
+        )
         primary_sp = sp_counts.most_common(1)[0][0] if sp_counts else ""
 
-        local_total_gb: Optional[float] = None
-        if primary_sp and os.path.exists(primary_sp):
-            try:
-                local_total_gb = shutil.disk_usage(primary_sp).total / GIB
-            except OSError:
-                local_total_gb = None
+        def _build_auto_scope(root_path: str) -> Tuple[VolumeScope, Optional[float]]:
+            rp = normalize_posix_path(root_path)
+            if rp and os.path.exists(rp):
+                try:
+                    st = os.stat(rp)
+                    du = shutil.disk_usage(rp)
+                    real_root = normalize_posix_path(os.path.realpath(rp))
+                    return (
+                        VolumeScope(
+                            root_path=rp,
+                            real_root_path=real_root,
+                            device_id=st.st_dev,
+                            explicit_monitor_path=False,
+                            enforced=True,
+                        ),
+                        du.total / GIB,
+                    )
+                except OSError:
+                    pass
+            return (
+                VolumeScope(
+                    root_path=rp,
+                    real_root_path="",
+                    device_id=None,
+                    explicit_monitor_path=False,
+                    enforced=True,
+                ),
+                None,
+            )
 
         for dl_name, stype, inst in selected_services:
             if stype == "qbittorrent":
@@ -524,40 +635,336 @@ class UnifiedDownloaderAdapter:
                         md = qbc.sync_maindata() or {}
                         free_bytes = _safe_int((md.get("server_state") or {}).get("free_space_on_disk"), -1)
                         if free_bytes >= 0:
-                            return free_bytes / GIB, local_total_gb, f"qBittorrent({dl_name})"
+                            qb_default_sp = ""
+                            if callable(getattr(qbc, "app_preferences", None)):
+                                try:
+                                    prefs = qbc.app_preferences()
+                                    if isinstance(prefs, dict) and isinstance(prefs.get("save_path"), str):
+                                        qb_default_sp = normalize_posix_path(prefs.get("save_path"))
+                                except Exception:
+                                    qb_default_sp = ""
+
+                            dl_sp_set = {
+                                normalize_posix_path(t.save_path)
+                                for t in torrents
+                                if t.downloader_name == dl_name
+                                and normalize_posix_path(t.save_path)
+                                and not t.is_missing_data
+                            }
+                            dl_top_roots = self._top_non_nested_paths(list(dl_sp_set))
+
+                            target_root = ""
+                            if qb_default_sp:
+                                target_root = qb_default_sp
+                            elif len(dl_top_roots) == 1 and os.path.exists(dl_top_roots[0]):
+                                # 无 qB 默认目录时，仅当本机可测且该目录剩余空间与 qB 上报值一致时才绑定，防跨盘误配
+                                try:
+                                    cand_du = shutil.disk_usage(dl_top_roots[0])
+                                    tol = max(50 * GIB, int(cand_du.total * 0.05))
+                                    if abs(cand_du.free - free_bytes) <= tol:
+                                        target_root = dl_top_roots[0]
+                                except OSError:
+                                    target_root = ""
+
+                            scope, total_gb = _build_auto_scope(target_root)
+                            src = f"qBittorrent({dl_name})" + (f" · {target_root}" if target_root else "")
+                            return free_bytes / GIB, total_gb, src, scope
                     except Exception:
                         pass
 
-        if primary_sp:
-            for dl_name, stype, inst in selected_services:
-                if stype == "transmission":
-                    trc = getattr(inst, "trc", None)
-                    if trc is not None and callable(getattr(trc, "free_space", None)):
-                        try:
-                            free_bytes = _safe_int(trc.free_space(primary_sp), -1)
-                            if free_bytes >= 0:
-                                return free_bytes / GIB, local_total_gb, f"Transmission({dl_name})"
-                        except Exception:
-                            pass
+        for dl_name, stype, inst in selected_services:
+            if stype == "transmission":
+                tr_sp_counts = Counter(
+                    normalize_posix_path(t.save_path)
+                    for t in torrents
+                    if t.downloader_name == dl_name
+                    and normalize_posix_path(t.save_path)
+                    and not t.is_missing_data
+                )
+                tr_target_sp = tr_sp_counts.most_common(1)[0][0] if tr_sp_counts else primary_sp
+                if not tr_target_sp:
+                    continue
+                trc = getattr(inst, "trc", None)
+                if trc is not None and callable(getattr(trc, "free_space", None)):
+                    try:
+                        free_bytes = _safe_int(trc.free_space(tr_target_sp), -1)
+                        if free_bytes >= 0:
+                            scope, total_gb = _build_auto_scope(tr_target_sp)
+                            return free_bytes / GIB, total_gb, f"Transmission({dl_name}) · {tr_target_sp}", scope
+                    except Exception:
+                        pass
 
         if primary_sp and os.path.exists(primary_sp):
             try:
                 du = shutil.disk_usage(primary_sp)
-                return du.free / GIB, du.total / GIB, f"本地路径 {primary_sp}"
+                scope, _ = _build_auto_scope(primary_sp)
+                return du.free / GIB, du.total / GIB, f"本地路径 {primary_sp}", scope
             except OSError:
                 pass
 
-        return None, None, ""
+        return None, None, "", VolumeScope(enforced=False)
+
+    def measure_scope_free_gb(
+        self,
+        selected_services: Sequence[Tuple[str, str, Any]],
+        volume_scope: VolumeScope,
+    ) -> Optional[float]:
+        """按指定的目标磁盘作用域精确复测剩余空间（GiB），避免清理后主目录切换导致跨盘差值失真。"""
+        rp = normalize_posix_path(volume_scope.root_path)
+        if rp and os.path.exists(rp):
+            try:
+                st = os.stat(rp)
+                if volume_scope.device_id is None or st.st_dev == volume_scope.device_id:
+                    return shutil.disk_usage(rp).free / GIB
+            except OSError:
+                pass
+
+        if rp:
+            for _dl_name, stype, inst in selected_services:
+                if stype == "qbittorrent":
+                    qbc = getattr(inst, "qbc", None)
+                    if qbc is not None and callable(getattr(qbc, "app_preferences", None)):
+                        try:
+                            prefs = qbc.app_preferences()
+                            if isinstance(prefs, dict) and normalize_posix_path(prefs.get("save_path")) == rp:
+                                md = qbc.sync_maindata() or {}
+                                free_bytes = _safe_int((md.get("server_state") or {}).get("free_space_on_disk"), -1)
+                                if free_bytes >= 0:
+                                    return free_bytes / GIB
+                        except Exception:
+                            pass
+                elif stype == "transmission":
+                    trc = getattr(inst, "trc", None)
+                    if trc is not None and callable(getattr(trc, "free_space", None)):
+                        try:
+                            free_bytes = _safe_int(trc.free_space(rp), -1)
+                            if free_bytes >= 0:
+                                return free_bytes / GIB
+                        except Exception:
+                            pass
+        return None
+
+    def detect_disk_space(
+        self,
+        selected_services: Sequence[Tuple[str, str, Any]],
+        torrents: Sequence[TorrentRecord],
+        monitor_path: str = "",
+    ) -> Tuple[Optional[float], Optional[float], str]:
+        """兼容入口：返回 (剩余空间 GiB, 总容量 GiB, 来源描述)。"""
+        free_gb, total_gb, src, _ = self.detect_disk_space_with_scope(
+            selected_services=selected_services,
+            torrents=torrents,
+            monitor_path=monitor_path,
+        )
+        return free_gb, total_gb, src
+
+    def inspect_groups_storage(
+        self,
+        groups: Sequence[ContentGroup],
+        volume_scope: VolumeScope,
+        *,
+        max_files_per_group: int = 10000,
+    ) -> Dict[str, StorageCheckResult]:
+        """
+        核查每个文件组的磁盘卷归属与本地硬链接占用：
+        - 卷校验采用 fail-closed：任一成员位于其他磁盘或无法确认所在磁盘，全组标记拦截；
+        - 当路径在本地可访问时，不跟随顶层或内部符号链接，统计组内去重 inode 的 st_nlink 与组内链接数，
+          剔除外部硬链接占用，并同步拦截目录内嵌套的其他磁盘挂载点；遍历出错或超限时在本地卷校验下 fail-closed。
+        """
+        results: Dict[str, StorageCheckResult] = {}
+        file_cap = max(1, int(max_files_per_group))
+
+        for grp in groups:
+            has_other = False
+            has_unknown = False
+            block_detail = ""
+            local_candidates: List[str] = []
+
+            for m in grp.torrents:
+                ckey, is_valid = _effective_content_key(m)
+                sp = normalize_posix_path(m.save_path)
+                check_targets: List[str] = []
+                if is_valid:
+                    check_targets.append(ckey)
+                else:
+                    exp_files = _expand_torrent_file_paths(m)
+                    if exp_files:
+                        check_targets.extend(exp_files)
+                    else:
+                        check_targets.append("")
+
+                for target_p in check_targets:
+                    v_status, v_detail = self._verify_path_volume(target_p, sp, volume_scope)
+                    if v_status == "other_volume":
+                        has_other = True
+                        block_detail = v_detail
+                        break
+                    if v_status == "unknown_volume":
+                        has_unknown = True
+                        if not block_detail:
+                            block_detail = v_detail
+                    elif target_p:
+                        local_candidates.append(target_p)
+                if has_other:
+                    break
+
+            if has_other:
+                results[grp.group_key] = StorageCheckResult(volume_status="other_volume", detail=block_detail)
+                continue
+            if has_unknown:
+                results[grp.group_key] = StorageCheckResult(volume_status="unknown_volume", detail=block_detail)
+                continue
+
+            top_paths = self._top_non_nested_paths(local_candidates)
+            if not top_paths or not all(os.path.lexists(tp) for tp in top_paths):
+                results[grp.group_key] = StorageCheckResult(volume_status="ok", hardlink_checked=False)
+                continue
+
+            inode_map: Dict[Tuple[int, int], List[int]] = {}  # (st_dev, st_ino) -> [st_nlink, st_size, internal_cnt]
+            files_seen = 0
+            truncated = False
+            submount_found = False
+            walk_ok = True
+
+            def _on_walk_error(_err: OSError) -> None:
+                nonlocal walk_ok
+                walk_ok = False
+
+            for tp in top_paths:
+                try:
+                    top_st = os.lstat(tp)
+                except OSError:
+                    walk_ok = False
+                    break
+                if volume_scope.enforced and volume_scope.device_id is not None and top_st.st_dev != volume_scope.device_id:
+                    submount_found = True
+                    break
+
+                if stat.S_ISLNK(top_st.st_mode):
+                    # 顶层路径本身是符号链接：删除仅移除链接本身，释放 0 字节数据，绝不把目标文件大小计为可释放空间
+                    files_seen += 1
+                    continue
+
+                if stat.S_ISREG(top_st.st_mode):
+                    files_seen += 1
+                    ik = (top_st.st_dev, top_st.st_ino)
+                    slot = inode_map.get(ik)
+                    if slot is None:
+                        inode_map[ik] = [top_st.st_nlink, top_st.st_size, 1]
+                    else:
+                        slot[2] += 1
+                elif stat.S_ISDIR(top_st.st_mode):
+                    for dirpath, dirnames, filenames in os.walk(tp, followlinks=False, onerror=_on_walk_error):
+                        if not walk_ok:
+                            dirnames[:] = []
+                            break
+                        try:
+                            dst = os.lstat(dirpath)
+                        except OSError:
+                            walk_ok = False
+                            dirnames[:] = []
+                            break
+                        if volume_scope.enforced and volume_scope.device_id is not None and dst.st_dev != volume_scope.device_id:
+                            submount_found = True
+                            dirnames[:] = []
+                            break
+                        for dn in list(dirnames):
+                            sub_d = os.path.join(dirpath, dn)
+                            try:
+                                d_lst = os.lstat(sub_d)
+                            except OSError:
+                                walk_ok = False
+                                break
+                            if volume_scope.enforced and volume_scope.device_id is not None and d_lst.st_dev != volume_scope.device_id:
+                                submount_found = True
+                                break
+                            if stat.S_ISLNK(d_lst.st_mode):
+                                # 符号链接目录不递归进入，且计为 0 字节释放
+                                files_seen += 1
+                                dirnames.remove(dn)
+                        if submount_found or not walk_ok:
+                            dirnames[:] = []
+                            break
+                        for fn in filenames:
+                            files_seen += 1
+                            if files_seen > file_cap:
+                                truncated = True
+                                break
+                            full_f = os.path.join(dirpath, fn)
+                            try:
+                                fst = os.lstat(full_f)
+                            except OSError:
+                                walk_ok = False
+                                break
+                            if volume_scope.enforced and volume_scope.device_id is not None and fst.st_dev != volume_scope.device_id:
+                                submount_found = True
+                                break
+                            if stat.S_ISREG(fst.st_mode):
+                                ik = (fst.st_dev, fst.st_ino)
+                                slot = inode_map.get(ik)
+                                if slot is None:
+                                    inode_map[ik] = [fst.st_nlink, fst.st_size, 1]
+                                else:
+                                    slot[2] += 1
+                        if submount_found or truncated or not walk_ok:
+                            dirnames[:] = []
+                            break
+                if submount_found or truncated or not walk_ok:
+                    break
+
+            if submount_found:
+                results[grp.group_key] = StorageCheckResult(
+                    volume_status="other_volume",
+                    detail="目录内包含其他磁盘的挂载点",
+                )
+                continue
+
+            if (not walk_ok or truncated) and volume_scope.enforced and volume_scope.device_id is not None:
+                results[grp.group_key] = StorageCheckResult(
+                    volume_status="unknown_volume",
+                    hardlink_checked=False,
+                    total_files_checked=files_seen,
+                    detail="目录遍历受限或文件过多，无法完整确认所在磁盘",
+                )
+                continue
+
+            if walk_ok and not truncated and files_seen > 0:
+                reclaim_bytes = 0
+                hardlink_bytes = 0
+                hardlink_files = 0
+                for nlink, fsize, internal_cnt in inode_map.values():
+                    if nlink > internal_cnt:
+                        hardlink_bytes += fsize
+                        hardlink_files += 1
+                    else:
+                        reclaim_bytes += fsize
+                results[grp.group_key] = StorageCheckResult(
+                    volume_status="ok",
+                    hardlink_checked=True,
+                    reclaimable_bytes=reclaim_bytes,
+                    hardlinked_bytes=hardlink_bytes,
+                    hardlinked_files=hardlink_files,
+                    total_files_checked=files_seen,
+                )
+            else:
+                results[grp.group_key] = StorageCheckResult(
+                    volume_status="ok",
+                    hardlink_checked=False,
+                    total_files_checked=files_seen,
+                )
+
+        return results
 
     def evict_group(
         self,
         group: ContentGroup,
         selected_services: Sequence[Tuple[str, str, Any]],
         config: EvictionConfig,
+        volume_scope: Optional[VolumeScope] = None,
     ) -> Tuple[bool, str]:
         """
         原子安全淘汰单个物理文件组：
-        1. 删除前逐条向下载器二次复核实时状态与标签（防 TOCTOU：新增保护标签、转为下载/上传即中止）；
+        1. 删除前逐条向下载器二次复核实时状态、标签、保存路径与目标磁盘范围（防 TOCTOU）；
         2. 针对每个非嵌套顶层路径，选择体积最大的种子作为最终 delete_file=True 执行者（防止子集辅种删不干净），
            其余任务先以 delete_file=False 移出；
         3. 若中途任一调用失败，立即中止并返回已移除任务数供审计。
@@ -565,7 +972,7 @@ class UnifiedDownloaderAdapter:
         svc_map: Dict[str, Tuple[str, Any]] = {name: (stype, inst) for name, stype, inst in selected_services}
         prot_tags_lower = {tg.strip().lower() for tg in config.protect_tags if tg.strip()}
 
-        # 1. TOCTOU 复核
+        # 1. TOCTOU 复核（状态、保护标签、路径漂移与目标磁盘范围）
         live_members: List[TorrentRecord] = []
         for m in group.torrents:
             pair = svc_map.get(m.downloader_name)
@@ -585,6 +992,8 @@ class UnifiedDownloaderAdapter:
                 cur_state = str(cur.get("state") or "").strip().lower()
                 cur_tags = [x.strip().lower() for x in str(cur.get("tags") or "").split(",") if x.strip()]
                 cur_prog = _safe_float(cur.get("progress"), 0.0)
+                cur_sp = normalize_posix_path(cur.get("save_path"))
+                cur_cp = normalize_posix_path(cur.get("content_path"))
             else:
                 raw_st = _extract_tr_field(cur, "status", "status", "")
                 cur_state = _normalize_tr_state(raw_st).lower()
@@ -593,6 +1002,8 @@ class UnifiedDownloaderAdapter:
                 raw_lbls = _extract_tr_field(cur, "labels", "labels", []) or []
                 cur_tags = [str(x).strip().lower() for x in raw_lbls if str(x).strip()]
                 cur_prog = _safe_float(_extract_tr_field(cur, "percent_done", "percentDone", 0.0), 0.0)
+                cur_sp = normalize_posix_path(_extract_tr_field(cur, "download_dir", "downloadDir", ""))
+                cur_cp = ""
 
             if any(tg in prot_tags_lower for tg in cur_tags):
                 return False, "删除前复核发现新增保护标签，已中止"
@@ -600,10 +1011,43 @@ class UnifiedDownloaderAdapter:
                 return False, f"删除前复核发现任务处于非完成状态({cur_state})，已中止"
             if cur_state in ACTIVE_UPLOAD_STATES:
                 return False, "删除前复核发现任务正在上传，已跳过"
+
+            orig_sp = normalize_posix_path(m.save_path)
+            orig_cp = normalize_posix_path(m.content_path)
+            if cur_sp and orig_sp and cur_sp != orig_sp:
+                return False, "删除前复核发现任务保存目录已变更，已中止"
+            if cur_cp and orig_cp and cur_cp != orig_cp:
+                return False, "删除前复核发现任务文件路径已变更，已中止"
+
+            if volume_scope is not None and volume_scope.enforced:
+                v_status, v_detail = self._verify_path_volume(
+                    cur_cp or orig_cp,
+                    cur_sp or orig_sp,
+                    volume_scope,
+                )
+                if v_status != "ok":
+                    return False, f"删除前复核未通过磁盘范围校验（{v_detail or v_status}），已中止"
+
             live_members.append(m)
 
         if not live_members:
             return True, "组内种子已全部移除"
+
+        # 1.5 删除前复核本地子挂载点与硬链接状态（防规划到删除窗口期内刚完成整理硬链接或新增子挂载）
+        live_scope = volume_scope if volume_scope is not None else VolumeScope(enforced=False)
+        fresh_checks = self.inspect_groups_storage([group], live_scope)
+        fresh_chk = fresh_checks.get(group.group_key)
+        if fresh_chk is not None:
+            if live_scope.enforced and fresh_chk.volume_status != "ok":
+                return False, f"删除前复核未通过磁盘范围校验（{fresh_chk.detail or fresh_chk.volume_status}），已中止"
+            group.hardlink_checked = fresh_chk.hardlink_checked
+            group.hardlinked_bytes = max(0, int(fresh_chk.hardlinked_bytes))
+            if fresh_chk.reclaimable_bytes is not None:
+                group.reclaimable_bytes = max(0, min(group.phys_bytes, int(fresh_chk.reclaimable_bytes)))
+            if config.skip_hardlinked_groups and is_effectively_hardlinked(
+                group.reclaimable_bytes, group.hardlinked_bytes, group.hardlink_checked
+            ):
+                return False, "删除前复核发现文件已被本地硬链接占用，已中止"
 
         # 2. 为每个非嵌套顶层路径挑选体积最大（覆盖文件最全）的成员执行 delete_file=True
         norm_paths = {id(m): normalize_posix_path(m.content_path) for m in live_members}
@@ -653,4 +1097,9 @@ class UnifiedDownloaderAdapter:
                 )
             removed_so_far += 1
 
-        return True, f"已从 {len(ordered)} 个任务同步移除并释放约 {group.phys_gb:.2f} GiB"
+        if group.hardlink_checked and group.hardlinked_bytes > 0:
+            return True, (
+                f"已从 {len(ordered)} 个任务同步移除（任务体积 {group.phys_gb:.2f} GiB，"
+                f"预计可腾出约 {group.reclaim_gb:.2f} GiB）"
+            )
+        return True, f"已从 {len(ordered)} 个任务同步移除（预计可腾出约 {group.reclaim_gb:.2f} GiB）"

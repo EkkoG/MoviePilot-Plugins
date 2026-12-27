@@ -468,6 +468,7 @@ def _build_test_client(mod, plugin_cls, dl_helper_cls, dry_run_only=True):
     )
     qb_inst.qbc = MagicMock()
     qb_inst.qbc.sync_maindata.return_value = {"server_state": {"free_space_on_disk": 1000 * engine.GIB}}
+    qb_inst.qbc.app_preferences.return_value = {"save_path": "/vol1/downloads"}
     qb_inst.delete_torrents.return_value = True
 
     dl_helper_cls._services = {"qb": SimpleNamespace(type="qbittorrent", instance=qb_inst)}
@@ -1025,4 +1026,499 @@ def test_host_site_vselect_protected_and_priority_sites():
     assert r_exec2.status_code == 200
     assert r_exec2.json()["data"]["executed"] is False
     qb_inst.delete_torrents.assert_not_called()
+
+
+# ------------------------------------------------------------------
+# 5. v1.2.0 多盘安全隔离、本地硬链接检测与预计/实测空间分离测试
+# ------------------------------------------------------------------
+
+
+def test_multidisk_explicit_monitor_path_blocks_other_disk_unknown_and_submount(tmp_path, monkeypatch):
+    disk_a = tmp_path / "disk_a"
+    disk_b = tmp_path / "disk_b"
+    submount = disk_a / "SubMountShow"
+    disk_a.mkdir()
+    disk_b.mkdir()
+    submount.mkdir()
+
+    file_a = disk_a / "MovieA.mkv"
+    file_b = disk_b / "MovieB.mkv"
+    file_sub = submount / "ep1.mkv"
+    file_a.write_bytes(b"a" * 4096)
+    file_b.write_bytes(b"b" * 8192)
+    file_sub.write_bytes(b"s" * 4096)
+
+    adapter = adapter_mod.UnifiedDownloaderAdapter(services={}, host_site_map={})
+    free_gb, total_gb, src, scope = adapter.detect_disk_space_with_scope(
+        selected_services=[],
+        torrents=[],
+        monitor_path=str(disk_a),
+    )
+    assert free_gb is not None and total_gb is not None
+    assert scope.enforced is True and scope.explicit_monitor_path is True and scope.device_id is not None
+
+    # 模拟 submount 目录位于不同 st_dev（挂载点嵌套在监控目录内）
+    import os as _os
+
+    real_lstat = _os.lstat
+    real_stat = _os.stat
+    fake_other_dev = scope.device_id + 999
+
+    def _patched_lstat(path, *args, **kwargs):
+        st = real_lstat(path, *args, **kwargs)
+        if str(path) == str(file_sub):
+            return SimpleNamespace(st_dev=fake_other_dev, st_ino=st.st_ino, st_nlink=st.st_nlink, st_size=st.st_size, st_mode=st.st_mode)
+        return st
+
+    monkeypatch.setattr(_os, "lstat", _patched_lstat)
+    monkeypatch.setattr(_os, "stat", real_stat)
+
+    t_a = _make_torrent(
+        torrent_id="ta", name="MovieA.mkv", save_path=str(disk_a), content_path=str(file_a), size_bytes=40 * engine.GIB,
+    )
+    t_b = _make_torrent(
+        torrent_id="tb", name="MovieB.mkv", save_path=str(disk_b), content_path=str(file_b), size_bytes=200 * engine.GIB,
+    )
+    t_unknown = _make_torrent(
+        torrent_id="tc",
+        name="Ghost.mkv",
+        save_path="/nonexistent_disk_c/downloads",
+        content_path="/nonexistent_disk_c/downloads/Ghost.mkv",
+        size_bytes=150 * engine.GIB,
+    )
+    t_sub = _make_torrent(
+        torrent_id="tsub", name="SubMountShow", save_path=str(disk_a), content_path=str(submount), size_bytes=80 * engine.GIB,
+    )
+
+    cfg = engine.EvictionConfig(monitor_path=str(disk_a), trigger_free_gb=1500.0, target_free_gb=3000.0)
+    prelim, _ = engine.group_torrents([t_a, t_b, t_unknown, t_sub], cfg)
+    checks = adapter.inspect_groups_storage(prelim, scope)
+    plan = engine.plan_eviction(
+        [t_a, t_b, t_unknown, t_sub],
+        cfg,
+        current_free_gb=500.0,
+        disk_source=src,
+        volume_scope=scope,
+        storage_checks=checks,
+    )
+
+    assert [g.display_name for g in plan.eligible_groups] == ["MovieA.mkv"]
+    assert [g.display_name for g in plan.selected_groups] == ["MovieA.mkv"]
+    assert plan.blocked_counts.get("不在监控磁盘内") == 2  # MovieB + SubMountShow
+    assert plan.blocked_counts.get("无法确认所在磁盘") == 1  # Ghost.mkv
+
+
+def test_single_downloader_multidisk_auto_scope_blocks_other_disk_and_ambiguous_roots():
+    qb_inst = MagicMock()
+    qb_inst.qbc = MagicMock()
+    qb_inst.qbc.sync_maindata.return_value = {"server_state": {"free_space_on_disk": 500 * engine.GIB}}
+    qb_inst.qbc.app_preferences.return_value = {"save_path": "/vol1/downloads"}
+
+    t_disk1 = _make_torrent(
+        torrent_id="d1", name="ShowA", save_path="/vol1/downloads", content_path="/vol1/downloads/ShowA", size_bytes=30 * engine.GIB,
+    )
+    t_disk2 = _make_torrent(
+        torrent_id="d2", name="BigShowB", save_path="/vol2/downloads", content_path="/vol2/downloads/BigShowB", size_bytes=200 * engine.GIB,
+    )
+
+    adapter = adapter_mod.UnifiedDownloaderAdapter(services={}, host_site_map={})
+    free_gb, _, src, scope = adapter.detect_disk_space_with_scope(
+        selected_services=[("qb", "qbittorrent", qb_inst)],
+        torrents=[t_disk1, t_disk2],
+        monitor_path="",
+    )
+    assert free_gb == pytest.approx(500.0)
+    assert scope.enforced is True and scope.root_path == "/vol1/downloads"
+
+    cfg = engine.EvictionConfig(trigger_free_gb=1500.0, target_free_gb=3000.0)
+    prelim, _ = engine.group_torrents([t_disk1, t_disk2], cfg)
+    checks = adapter.inspect_groups_storage(prelim, scope)
+    plan = engine.plan_eviction(
+        [t_disk1, t_disk2],
+        cfg,
+        current_free_gb=free_gb,
+        disk_source=src,
+        volume_scope=scope,
+        storage_checks=checks,
+    )
+    # 即使只有一个 qB，B 盘的大种子也绝不会被 A 盘清理选中或计入 A 盘目标
+    assert [g.display_name for g in plan.selected_groups] == ["ShowA"]
+    assert plan.planned_free_gb == pytest.approx(30.0)
+    assert plan.blocked_counts.get("不在监控磁盘内") == 1
+
+    # 若 qB app_preferences 读取失败且种子跨多个互不嵌套目录 -> fail-closed，全跳过
+    qb_inst.qbc.app_preferences.side_effect = RuntimeError("forbidden")
+    free_gb2, _, src2, scope2 = adapter.detect_disk_space_with_scope(
+        selected_services=[("qb", "qbittorrent", qb_inst)],
+        torrents=[t_disk1, t_disk2],
+        monitor_path="",
+    )
+    assert scope2.enforced is True and scope2.root_path == ""
+    checks2 = adapter.inspect_groups_storage(prelim, scope2)
+    plan2 = engine.plan_eviction(
+        [t_disk1, t_disk2],
+        cfg,
+        current_free_gb=free_gb2,
+        disk_source=src2,
+        volume_scope=scope2,
+        storage_checks=checks2,
+    )
+    assert len(plan2.eligible_groups) == 0
+    assert plan2.blocked_counts.get("无法确认所在磁盘") == 2
+
+
+def test_real_hardlink_detection_full_partial_and_internal_links(tmp_path):
+    import os as _os
+
+    dl_dir = tmp_path / "downloads"
+    media_dir = tmp_path / "media"
+    dl_dir.mkdir()
+    media_dir.mkdir()
+
+    # 1. 完全被媒体库外部硬链接的文件 -> reclaimable=0
+    full_hl = dl_dir / "FullHardlinked.mkv"
+    full_hl.write_bytes(b"x" * (1024 * 100))
+    _os.link(full_hl, media_dir / "FullHardlinked.mkv")
+
+    # 2. 部分硬链接目录（ep1 硬链接 60KB，ep2 无外部硬链接 40KB） -> reclaimable=40KB
+    partial_dir = dl_dir / "PartialShow"
+    partial_dir.mkdir()
+    p1 = partial_dir / "ep1.mkv"
+    p2 = partial_dir / "ep2.mkv"
+    p1.write_bytes(b"1" * (1024 * 60))
+    p2.write_bytes(b"2" * (1024 * 40))
+    _os.link(p1, media_dir / "ep1.mkv")
+
+    # 3. 组内自硬链接（a.mkv 与 b.mkv 互为硬链接但无外部链接） -> 删整组可全部释放 50KB
+    internal_dir = dl_dir / "InternalLinkDir"
+    internal_dir.mkdir()
+    i1 = internal_dir / "a.mkv"
+    i1.write_bytes(b"i" * (1024 * 50))
+    _os.link(i1, internal_dir / "b.mkv")
+
+    torrents = [
+        _make_torrent(torrent_id="hl_full", name="FullHardlinked.mkv", save_path=str(dl_dir), content_path=str(full_hl), size_bytes=1024 * 100),
+        _make_torrent(torrent_id="hl_part", name="PartialShow", save_path=str(dl_dir), content_path=str(partial_dir), size_bytes=1024 * 100),
+        _make_torrent(torrent_id="hl_int", name="InternalLinkDir", save_path=str(dl_dir), content_path=str(internal_dir), size_bytes=1024 * 50),
+    ]
+
+    adapter = adapter_mod.UnifiedDownloaderAdapter(services={}, host_site_map={})
+    _, _, src, scope = adapter.detect_disk_space_with_scope([], torrents, monitor_path=str(dl_dir))
+
+    cfg_skip = engine.EvictionConfig(monitor_path=str(dl_dir), skip_hardlinked_groups=True, trigger_free_gb=1500.0, target_free_gb=3000.0)
+    prelim, _ = engine.group_torrents(torrents, cfg_skip)
+    checks = adapter.inspect_groups_storage(prelim, scope)
+
+    assert checks[str(full_hl)].hardlink_checked is True
+    assert checks[str(full_hl)].reclaimable_bytes == 0
+    assert checks[str(full_hl)].hardlinked_bytes == 1024 * 100
+
+    assert checks[str(partial_dir)].hardlink_checked is True
+    assert checks[str(partial_dir)].reclaimable_bytes == 1024 * 40
+    assert checks[str(partial_dir)].hardlinked_bytes == 1024 * 60
+
+    assert checks[str(internal_dir)].hardlink_checked is True
+    assert checks[str(internal_dir)].reclaimable_bytes == 1024 * 50
+    assert checks[str(internal_dir)].hardlinked_bytes == 0
+
+    plan_skip = engine.plan_eviction(
+        torrents, cfg_skip, current_free_gb=500.0, disk_source=src, volume_scope=scope, storage_checks=checks,
+    )
+    assert {g.display_name for g in plan_skip.eligible_groups} == {"PartialShow", "InternalLinkDir"}
+    assert plan_skip.blocked_counts.get("本地硬链接占用，删后不释放空间") == 1
+
+    # 关闭 skip_hardlinked_groups 时：FullHardlinked 可出现在候选里供手动删，但空间触发的自动选中仍跳过 0 释放项
+    cfg_noskip = engine.EvictionConfig(monitor_path=str(dl_dir), skip_hardlinked_groups=False, trigger_free_gb=1500.0, target_free_gb=3000.0)
+    plan_noskip = engine.plan_eviction(
+        torrents, cfg_noskip, current_free_gb=500.0, disk_source=src, volume_scope=scope, storage_checks=checks,
+    )
+    assert {g.display_name for g in plan_noskip.eligible_groups} == {"FullHardlinked.mkv", "PartialShow", "InternalLinkDir"}
+    assert "FullHardlinked.mkv" not in {g.display_name for g in plan_noskip.selected_groups}
+
+
+def test_toctou_evict_group_aborts_on_mid_run_move_to_other_disk(tmp_path):
+    disk_a = tmp_path / "disk_a"
+    disk_b = tmp_path / "disk_b"
+    disk_a.mkdir()
+    disk_b.mkdir()
+    f_a = disk_a / "MoveMe.mkv"
+    f_b = disk_b / "MoveMe.mkv"
+    f_a.write_bytes(b"a" * 1024)
+    f_b.write_bytes(b"b" * 1024)
+
+    adapter = adapter_mod.UnifiedDownloaderAdapter(services={}, host_site_map={})
+    _, _, _, scope_a = adapter.detect_disk_space_with_scope([], [], monitor_path=str(disk_a))
+
+    # 1. 计划在 disk_a，删前复核时发现 qB 已被用户迁移到 disk_b -> 必须中止
+    qb_inst = MagicMock()
+    qb_inst.get_torrents.return_value = (
+        [{"hash": "h_move", "state": "stalledUP", "tags": "已整理", "progress": 1.0, "save_path": str(disk_b), "content_path": str(f_b)}],
+        False,
+    )
+    t = _make_torrent(torrent_id="h_move", save_path=str(disk_a), content_path=str(f_a))
+    cfg = engine.EvictionConfig(monitor_path=str(disk_a))
+    groups, _ = engine.group_torrents([t], cfg)
+    ok, msg = adapter.evict_group(groups[0], [("qb", "qbittorrent", qb_inst)], cfg, volume_scope=scope_a)
+    assert ok is False
+    assert "目录已变更" in msg or "路径已变更" in msg
+    qb_inst.delete_torrents.assert_not_called()
+
+    # 2. 即使未变更路径，若直接对 disk_b 的组传入 disk_a 的 scope_a -> 同样在删前卷校验中止
+    qb_inst2 = MagicMock()
+    qb_inst2.get_torrents.return_value = (
+        [{"hash": "h_b", "state": "stalledUP", "tags": "已整理", "progress": 1.0, "save_path": str(disk_b), "content_path": str(f_b)}],
+        False,
+    )
+    t_b = _make_torrent(torrent_id="h_b", save_path=str(disk_b), content_path=str(f_b))
+    groups_b, _ = engine.group_torrents([t_b], cfg)
+    ok2, msg2 = adapter.evict_group(groups_b[0], [("qb", "qbittorrent", qb_inst2)], cfg, volume_scope=scope_a)
+    assert ok2 is False
+    assert "磁盘范围校验" in msg2
+    qb_inst2.delete_torrents.assert_not_called()
+
+
+def test_fastapi_execute_and_evict_one_report_estimated_vs_measured_delta():
+    mod, plugin_cls, dl_helper_cls = _load_plugin_class()
+    client, plugin, qb_inst = _build_test_client(mod, plugin_cls, dl_helper_cls, dry_run_only=False)
+
+    # 模拟删前 1000 GiB，删后复查 1040 GiB（任务体积 120 GiB，因异步删除/硬链接实测仅涨 40 GiB）
+    qb_inst.qbc.app_preferences.return_value = {"save_path": "/vol1/downloads"}
+    qb_inst.qbc.sync_maindata.side_effect = [
+        {"server_state": {"free_space_on_disk": 1000 * engine.GIB}},
+        {"server_state": {"free_space_on_disk": 1040 * engine.GIB}},
+    ]
+
+    r_exec = client.post("/execute", headers={"X-API-KEY": "ADMIN_KEY"})
+    assert r_exec.status_code == 200
+    body = r_exec.json()
+    assert set(body.keys()) == {"success", "message", "data"}
+    assert body["success"] is True
+    data = body["data"]
+    assert data["removed_task_gb"] == pytest.approx(120.0)
+    assert data["estimated_reclaim_gb"] == pytest.approx(120.0)
+    assert data["free_before_gb"] == pytest.approx(1000.0)
+    assert data["free_after_gb"] == pytest.approx(1040.0)
+    assert data["measured_free_delta_gb"] == pytest.approx(40.0)
+    assert "实测剩余空间变化" in body["message"]
+    assert len(plugin.sent_messages) == 1
+    assert "实测空间变化" in plugin.sent_messages[0]["text"]
+    assert "异步执行" in plugin.sent_messages[0]["text"]
+
+    # 验证表单包含 skip_hardlinked_groups 默认 True，且页面可正常渲染
+    form, defaults = plugin.get_form()
+    assert defaults["skip_hardlinked_groups"] is True
+    assert "skip_hardlinked_groups" in str(form)
+    page = plugin.get_page()
+    assert isinstance(page, list) and len(page) >= 3
+
+
+def test_audit_regressions_sidecar_hardlink_qb_cross_disk_toctou_symlink_and_scope_delta(tmp_path, monkeypatch):
+    import os as _os
+    import shutil as _shutil
+
+    # --- P1-1: 主视频硬链接 + 未硬链接的小 .nfo 边角文件，仍必须被硬链接保护跳过 ---
+    dl_dir = tmp_path / "dl"
+    media_dir = tmp_path / "media"
+    dl_dir.mkdir()
+    media_dir.mkdir()
+    show_dir = dl_dir / "MovieWithNfo"
+    show_dir.mkdir()
+    mkv = show_dir / "Movie.mkv"
+    nfo = show_dir / "Movie.nfo"
+    mkv.write_bytes(b"v" * (1024 * 200))
+    nfo.write_bytes(b"n" * 1024)  # 约 0.5% 边角文件
+    _os.link(mkv, media_dir / "Movie.mkv")
+
+    adapter = adapter_mod.UnifiedDownloaderAdapter(services={}, host_site_map={})
+    _, _, src, scope = adapter.detect_disk_space_with_scope([], [], monitor_path=str(dl_dir))
+    t_nfo = _make_torrent(
+        torrent_id="t_nfo",
+        name="MovieWithNfo",
+        save_path=str(dl_dir),
+        content_path=str(show_dir),
+        size_bytes=1024 * 201,
+        is_dead_tracker=True,
+    )
+    cfg_skip = engine.EvictionConfig(monitor_path=str(dl_dir), skip_hardlinked_groups=True)
+    prelim, _ = engine.group_torrents([t_nfo], cfg_skip)
+    checks = adapter.inspect_groups_storage(prelim, scope)
+    plan_nfo = engine.plan_eviction(
+        [t_nfo], cfg_skip, current_free_gb=500.0, disk_source=src, volume_scope=scope, storage_checks=checks,
+    )
+    assert len(plan_nfo.eligible_groups) == 0
+    assert plan_nfo.blocked_counts.get("本地硬链接占用，删后不释放空间") == 1
+
+    # 即使关闭 skip_hardlinked_groups，空间触发自动选择仍跳过边角占比 < 5% 的硬链接组
+    cfg_noskip = engine.EvictionConfig(monitor_path=str(dl_dir), skip_hardlinked_groups=False)
+    plan_nfo2 = engine.plan_eviction(
+        [t_nfo], cfg_noskip, current_free_gb=500.0, disk_source=src, volume_scope=scope, storage_checks=checks,
+    )
+    assert len(plan_nfo2.eligible_groups) == 1
+    assert len(plan_nfo2.selected_groups) == 0
+
+    # --- P1-2: 多下载器（qb 无种子且 app_preferences 失败，tr 种子全在 /vol2）不得错配 Disk A 空间到 Disk B ---
+    qb_empty = MagicMock()
+    qb_empty.qbc = MagicMock()
+    qb_empty.qbc.sync_maindata.return_value = {"server_state": {"free_space_on_disk": 300 * engine.GIB}}
+    qb_empty.qbc.app_preferences.side_effect = RuntimeError("no prefs")
+    tr_only = _make_torrent(
+        downloader_name="tr",
+        client_type="transmission",
+        torrent_id="tr_b",
+        save_path="/vol2/dl",
+        content_path="/vol2/dl/BigB",
+    )
+    _, _, _, scope_cross = adapter.detect_disk_space_with_scope(
+        selected_services=[("qb", "qbittorrent", qb_empty)],
+        torrents=[tr_only],
+        monitor_path="",
+    )
+    assert scope_cross.enforced is True and scope_cross.root_path == ""
+
+    # 单 qB 场景：app_preferences 失败且本机目录剩余空间与 qB 上报值明显不符 -> fail-closed
+    qb_mismatch = MagicMock()
+    qb_mismatch.qbc = MagicMock()
+    qb_mismatch.qbc.sync_maindata.return_value = {"server_state": {"free_space_on_disk": 500 * engine.GIB}}
+    qb_mismatch.qbc.app_preferences.return_value = {}
+    t_local_b = _make_torrent(downloader_name="qb", torrent_id="qb_b", save_path=str(dl_dir), content_path=str(show_dir))
+    orig_du = _shutil.disk_usage
+    monkeypatch.setattr(_shutil, "disk_usage", lambda _p: SimpleNamespace(total=10000 * engine.GIB, used=2000 * engine.GIB, free=8000 * engine.GIB))
+    _, _, _, scope_mm = adapter.detect_disk_space_with_scope(
+        selected_services=[("qb", "qbittorrent", qb_mismatch)],
+        torrents=[t_local_b],
+        monitor_path="",
+    )
+    assert scope_mm.enforced is True and scope_mm.root_path == ""
+    monkeypatch.setattr(_shutil, "disk_usage", orig_du)
+
+    # --- P1-3: 规划时尚未硬链接，删除前瞬间被硬链接 -> evict_group TOCTOU 复核拦截 ---
+    fresh_file = dl_dir / "NewlyLinked.mkv"
+    fresh_file.write_bytes(b"f" * (1024 * 64))
+    t_fresh = _make_torrent(torrent_id="h_fresh", name="NewlyLinked.mkv", save_path=str(dl_dir), content_path=str(fresh_file), size_bytes=1024 * 64)
+    g_fresh, _ = engine.group_torrents([t_fresh], cfg_skip)
+    assert g_fresh[0].eligible is True
+    # 规划后、删除前突然完成整理硬链接
+    _os.link(fresh_file, media_dir / "NewlyLinked.mkv")
+    qb_live = MagicMock()
+    qb_live.get_torrents.return_value = (
+        [{"hash": "h_fresh", "state": "stalledUP", "tags": "已整理", "progress": 1.0, "save_path": str(dl_dir), "content_path": str(fresh_file)}],
+        False,
+    )
+    ok_hl, msg_hl = adapter.evict_group(g_fresh[0], [("qb", "qbittorrent", qb_live)], cfg_skip, volume_scope=scope)
+    assert ok_hl is False and "硬链接" in msg_hl
+    qb_live.delete_torrents.assert_not_called()
+
+    # --- P2-1: 顶层符号链接不得把目标文件计为可释放；os.walk 出错在本地卷校验下 fail-closed ---
+    real_target = dl_dir / "RealTarget.mkv"
+    real_target.write_bytes(b"r" * (1024 * 100))
+    sym_path = dl_dir / "SymlinkMovie.mkv"
+    _os.symlink(real_target, sym_path)
+    t_sym = _make_torrent(torrent_id="h_sym", name="SymlinkMovie.mkv", save_path=str(dl_dir), content_path=str(sym_path), size_bytes=1024 * 100)
+    g_sym, _ = engine.group_torrents([t_sym], cfg_skip)
+    sym_checks = adapter.inspect_groups_storage(g_sym, scope)
+    assert sym_checks[str(sym_path)].hardlink_checked is True
+    assert sym_checks[str(sym_path)].reclaimable_bytes == 0
+
+    unreadable_dir = dl_dir / "UnreadableShow"
+    unreadable_dir.mkdir()
+    (unreadable_dir / "a.mkv").write_bytes(b"x" * 1024)
+    t_err = _make_torrent(torrent_id="h_err", name="UnreadableShow", save_path=str(dl_dir), content_path=str(unreadable_dir), size_bytes=1024)
+    g_err, _ = engine.group_torrents([t_err], cfg_skip)
+
+    def _failing_walk(top, topdown=True, onerror=None, followlinks=False):
+        if onerror is not None:
+            onerror(PermissionError("denied"))
+        return iter([])
+
+    monkeypatch.setattr(_os, "walk", _failing_walk)
+    err_checks = adapter.inspect_groups_storage(g_err, scope)
+    assert err_checks[str(unreadable_dir)].volume_status == "unknown_volume"
+
+
+def test_post_eviction_delta_same_scope_guard_and_page_defensive_guards():
+    mod, plugin_cls, dl_helper_cls = _load_plugin_class()
+    # 验证 _same_volume_scope 不允许把两个不同盘的剩余空间相减
+    s_a = engine.VolumeScope(root_path="/vol1/dl", device_id=None, enforced=True)
+    s_b = engine.VolumeScope(root_path="/vol2/dl", device_id=None, enforced=True)
+    assert plugin_cls._same_volume_scope(s_a, s_b, "TR · /vol1/dl", "TR · /vol2/dl") is False
+    assert plugin_cls._same_volume_scope(s_a, s_a, "TR · /vol1/dl", "TR · /vol1/dl") is True
+
+    # 验证 Transmission 场景下清理后 primary_sp 从 /vol1/dl 切到 /vol2/dl 时，仍按原 /vol1/dl 复测实测差值
+    def _fake_verify_token(request=None, response=None, jwt_token=None, api_key=None, api_token=None):
+        return SimpleNamespace(super_user=True, username="admin")
+
+    mod._import_host_security = lambda: _fake_verify_token
+
+    tr_torrents_before = [
+        SimpleNamespace(
+            fields={
+                "id": 1, "hashString": "h1", "name": "A1", "downloadDir": "/vol1/dl",
+                "totalSize": 60 * engine.GIB, "percentDone": 1.0, "status": 6, "labels": ["已整理"],
+                "addedDate": 1700000000, "doneDate": 1700000000, "activityDate": 1700000000,
+                "secondsSeeding": 60 * 86400, "uploadRatio": 0.1, "uploadedEver": 0, "rateUpload": 0,
+                "trackers": [{"announce": "https://t.audiences.me/announce"}], "trackerStats": [],
+                "error": 0, "errorString": "", "files": [{"name": "A1.mkv"}],
+            }
+        ),
+        SimpleNamespace(
+            fields={
+                "id": 2, "hashString": "h2", "name": "A2", "downloadDir": "/vol1/dl",
+                "totalSize": 60 * engine.GIB, "percentDone": 1.0, "status": 6, "labels": ["已整理"],
+                "addedDate": 1700000000, "doneDate": 1700000000, "activityDate": 1700000000,
+                "secondsSeeding": 60 * 86400, "uploadRatio": 0.1, "uploadedEver": 0, "rateUpload": 0,
+                "trackers": [{"announce": "https://t.audiences.me/announce"}], "trackerStats": [],
+                "error": 0, "errorString": "", "files": [{"name": "A2.mkv"}],
+            }
+        ),
+        SimpleNamespace(
+            fields={
+                "id": 3, "hashString": "h3", "name": "B1", "downloadDir": "/vol2/dl",
+                "totalSize": 80 * engine.GIB, "percentDone": 1.0, "status": 6, "labels": ["已整理"],
+                "addedDate": 1700000000, "doneDate": 1700000000, "activityDate": 1700000000,
+                "secondsSeeding": 60 * 86400, "uploadRatio": 0.1, "uploadedEver": 0, "rateUpload": 0,
+                "trackers": [{"announce": "https://t.audiences.me/announce"}], "trackerStats": [],
+                "error": 0, "errorString": "", "files": [{"name": "B1.mkv"}],
+            }
+        ),
+    ]
+    tr_torrents_after = [tr_torrents_before[2]]  # 删完 A1/A2 后，primary_sp 会切到 /vol2/dl
+
+    trc = MagicMock()
+    trc.get_torrents.side_effect = [tr_torrents_before, tr_torrents_after]
+    free_calls = {"vol1": [500 * engine.GIB, 620 * engine.GIB]}
+
+    def _tr_free_space(path):
+        if path == "/vol1/dl":
+            return free_calls["vol1"].pop(0)
+        return 5000 * engine.GIB  # /vol2/dl 剩余 5000 GiB
+
+    trc.free_space.side_effect = _tr_free_space
+    tr_inst = MagicMock()
+    tr_inst.trc = trc
+    tr_inst.get_torrents.side_effect = lambda ids=None: ([x for x in tr_torrents_before if x.fields["hashString"] == ids], False)
+    tr_inst.delete_torrents.return_value = True
+    dl_helper_cls._services = {"tr": SimpleNamespace(type="transmission", instance=tr_inst)}
+
+    plugin = plugin_cls()
+    plugin.init_plugin({"enabled": True, "dry_run_only": False, "trigger_free_gb": 1500, "target_free_gb": 3000})
+    app = FastAPI()
+    for route in plugin.get_api():
+        app.add_api_route(route["path"], route["endpoint"], methods=route["methods"], dependencies=route.get("dependencies"))
+    client = TestClient(app)
+
+    r = client.post("/execute", headers={"X-API-KEY": "ADMIN_KEY"})
+    assert r.status_code == 200
+    data = r.json()["data"]
+    # 实测增量必须来自同一块盘 /vol1/dl (+120 GiB)，绝不能用 /vol2/dl 的 5000 GiB 算出 +4500 GiB
+    assert data["free_before_gb"] == pytest.approx(500.0)
+    assert data["free_after_gb"] == pytest.approx(620.0)
+    assert data["measured_free_delta_gb"] == pytest.approx(120.0)
+
+    # P3-2: get_page 防御 phys_gb=None 与已检查但无候选时的提示文案
+    plugin.save_data("eviction_history", [{"time": "2026-12-27", "name": "Old", "phys_gb": None, "estimated_reclaim_gb": 10.0}])
+    plugin.save_data("last_preview", {"time": "2026-12-27 10:00:00", "candidates": []})
+    page_text = str(plugin.get_page())
+    assert "当前没有符合清理条件的资源" in page_text
+
+
 
