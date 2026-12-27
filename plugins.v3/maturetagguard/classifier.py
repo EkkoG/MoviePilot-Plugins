@@ -152,6 +152,8 @@ class GuardConfig:
     max_items_per_run: int = 60
     excluded_libraries: Tuple[str, ...] = ()
     custom_benchmark_note: str = ""
+    llm_model: str = ""
+    llm_thinking_level: str = "auto"
 
 
 @dataclass

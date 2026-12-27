@@ -654,3 +654,144 @@ def test_dry_run_preview_renders_table_and_no_wipe_button():
     assert "泰坦尼克号" in page_json
     assert "清空台账" not in page_json
     assert "reset_ledger" not in page_json
+
+
+def test_v110_custom_llm_model_and_thinking_level():
+    import asyncio
+    mod, PluginCls, _FakeEvent, _ = _load_plugin_class()
+    p = PluginCls()
+
+    # 1. Config normalization: VCombobox dict + invalid thinking_level fallback to "auto"
+    p.init_plugin({
+        "enabled": True,
+        "llm_model": {"title": "gemini-2.5-flash", "value": "gemini-2.5-flash"},
+        "llm_thinking_level": "invalid_level",
+    })
+    cfg = p._snapshot_config()
+    assert cfg.llm_model == "gemini-2.5-flash"
+    assert cfg.llm_thinking_level == "auto"
+
+    p.init_plugin({"enabled": True, "llm_model": "gpt-5-mini", "llm_thinking_level": "low"})
+    cfg2 = p._snapshot_config()
+    assert cfg2.llm_model == "gpt-5-mini"
+    assert cfg2.llm_thinking_level == "low"
+
+    # 2. _invoke_host_llm forwards model & thinking_level to LLMHelper.get_llm (and omits model when blank)
+    recorded_kwargs = []
+
+    class _FakeLLM:
+        async def ainvoke(self, messages):
+            return SimpleNamespace(content="OK")
+
+    class _FakeLLMHelper:
+        @classmethod
+        async def get_llm(cls, **kwargs):
+            recorded_kwargs.append(kwargs)
+            return _FakeLLM()
+
+        @staticmethod
+        def extract_text_content(c):
+            return str(c or "")
+
+        @staticmethod
+        async def close_llm(_llm):
+            return True
+
+    fake_helper_mod = types.ModuleType("app.agent.llm.helper")
+    fake_helper_mod.LLMHelper = _FakeLLMHelper
+    saved = {k: sys.modules.get(k) for k in ("app.agent", "app.agent.llm", "app.agent.llm.helper")}
+    sys.modules["app.agent"] = types.ModuleType("app.agent")
+    sys.modules["app.agent.llm"] = types.ModuleType("app.agent.llm")
+    sys.modules["app.agent.llm.helper"] = fake_helper_mod
+    try:
+        asyncio.run(PluginCls._invoke_host_llm("sys", "user", model="gpt-5-mini", thinking_level="low"))
+        asyncio.run(PluginCls._invoke_host_llm("sys", "user", model="", thinking_level="auto"))
+    finally:
+        for k, prev in saved.items():
+            if prev is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = prev
+
+    assert recorded_kwargs[0] == {"streaming": False, "thinking_level": "low", "model": "gpt-5-mini"}
+    assert recorded_kwargs[1] == {"streaming": False, "thinking_level": "auto"}
+
+    # 3. get_form includes VCombobox llm_model & VSelect llm_thinking_level with discovered models
+    with patch.object(mod, "_discover_host_llm_models", return_value=(["gpt-5", "gpt-5-mini"], "gpt-5")):
+        form, defaults = p.get_form()
+    form_json = json.dumps(form, ensure_ascii=False)
+    assert '"model": "llm_model"' in form_json
+    assert '"model": "llm_thinking_level"' in form_json
+    assert "gpt-5-mini" in form_json
+    assert defaults["llm_model"] == ""
+    assert defaults["llm_thinking_level"] == "auto"
+
+    # 4. Direct test of _discover_host_llm_models(): runtime-setting miss falls back to settings,
+    #    non-list/bool items are ignored, and failures are negatively cached without retrying immediately
+    mod._HOST_LLM_MODELS_CACHE.clear()
+    calls = {"n": 0}
+    responses = [
+        [{"id": "gpt-5"}, {"id": True}, True, "claude-4", None],
+        "not-a-list-string",
+    ]
+
+    class _FakeModelDiscoveryHelper:
+        async def get_models(self, **kwargs):
+            calls["n"] += 1
+            resp = responses.pop(0) if responses else RuntimeError("offline")
+            if isinstance(resp, Exception):
+                raise resp
+            return resp
+
+    fake_rt_settings = types.ModuleType("app.runtime.settings")
+    # Simulate runtime override missing -> returns passed default sentinel!
+    fake_rt_settings.get_runtime_setting = lambda key, default=None: default
+    fake_helper_mod2 = types.ModuleType("app.agent.llm.helper")
+    fake_helper_mod2.LLMHelper = _FakeModelDiscoveryHelper
+    saved2 = {
+        k: sys.modules.get(k)
+        for k in ("app.runtime", "app.runtime.settings", "app.agent", "app.agent.llm", "app.agent.llm.helper")
+    }
+    sys.modules["app.runtime"] = types.ModuleType("app.runtime")
+    sys.modules["app.runtime.settings"] = fake_rt_settings
+    sys.modules["app.agent"] = types.ModuleType("app.agent")
+    sys.modules["app.agent.llm"] = types.ModuleType("app.agent.llm")
+    sys.modules["app.agent.llm.helper"] = fake_helper_mod2
+    try:
+        with patch.object(mod, "settings", SimpleNamespace(LLM_PROVIDER="openai", LLM_MODEL="default-m", LLM_BASE_URL="https://gw.example/v1")):
+            items1, def_m = mod._discover_host_llm_models(extra_model="custom-m")
+            assert def_m == "default-m"
+            assert items1 == ["default-m", "custom-m", "gpt-5", "claude-4"]
+            assert "True" not in items1
+            assert calls["n"] == 1
+            # Second call hits positive cache
+            items2, _ = mod._discover_host_llm_models()
+            assert items2 == ["default-m", "gpt-5", "claude-4"]
+            assert calls["n"] == 1
+
+            # Non-list response is safely ignored and negatively cached
+            mod._HOST_LLM_MODELS_CACHE.clear()
+            items3, _ = mod._discover_host_llm_models()
+            assert items3 == ["default-m"]
+            assert calls["n"] == 2
+            items4, _ = mod._discover_host_llm_models()
+            assert items4 == ["default-m"]
+            assert calls["n"] == 2  # negative cache hit!
+
+            # Exception response is also negatively cached
+            mod._HOST_LLM_MODELS_CACHE.clear()
+            items5, _ = mod._discover_host_llm_models()
+            assert items5 == ["default-m"]
+            assert calls["n"] == 3
+            items6, _ = mod._discover_host_llm_models()
+            assert items6 == ["default-m"]
+            assert calls["n"] == 3
+    finally:
+        mod._HOST_LLM_MODELS_CACHE.clear()
+        for k, prev in saved2.items():
+            if prev is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = prev
+
+

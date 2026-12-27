@@ -1294,8 +1294,158 @@ def test_v140_visual_first_contrast_cards_rings_and_history_strip(tmp_path: Path
     # 5f. Version parity
     pkg_json = json.loads((_PLUGIN_DIR.parents[1] / "package.v3.json").read_text(encoding="utf-8"))
     init_src = (_PLUGIN_DIR / "__init__.py").read_text(encoding="utf-8")
-    assert pkg_json["AnnualReport"]["version"] == "1.4.1"
-    assert 'plugin_version = "1.4.1"' in init_src
+    assert pkg_json["AnnualReport"]["version"] == "1.5.0"
+    assert 'plugin_version = "1.5.0"' in init_src
     assert composer.STAGE2_PROMPT_VERSION == "mp_stage2_v2"
+
+
+def test_v150_custom_llm_model_thinking_level_and_cache_invalidation(tmp_path: Path):
+    import asyncio
+    from unittest.mock import patch
+
+    # 1. HostLLMRunner forwards custom model & thinking_level to LLMHelper.get_llm
+    recorded_kwargs = []
+
+    class _FakeLLM:
+        model = "claude-opus-4-6"
+
+    class _FakeLLMHelper:
+        @classmethod
+        async def get_llm(cls, **kwargs):
+            recorded_kwargs.append(kwargs)
+            return _FakeLLM()
+
+        @staticmethod
+        def extract_text_content(c):
+            return str(c or "")
+
+        @staticmethod
+        async def close_llm(_llm):
+            return True
+
+    fake_helper_mod = types.ModuleType("app.agent.llm.helper")
+    fake_helper_mod.LLMHelper = _FakeLLMHelper
+    saved = {k: sys.modules.get(k) for k in ("app.agent", "app.agent.llm", "app.agent.llm.helper")}
+    sys.modules["app.agent"] = types.ModuleType("app.agent")
+    sys.modules["app.agent.llm"] = types.ModuleType("app.agent.llm")
+    sys.modules["app.agent.llm.helper"] = fake_helper_mod
+    try:
+        r_custom = composer.HostLLMRunner(llm_model={"title": "claude-opus-4-6", "value": "claude-opus-4-6"}, llm_thinking_level="high")
+        asyncio.run(r_custom._acquire_host_llm())
+        r_default = composer.HostLLMRunner(llm_model="", llm_thinking_level="bad_level")
+        asyncio.run(r_default._acquire_host_llm())
+    finally:
+        for k, prev in saved.items():
+            if prev is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = prev
+
+    assert recorded_kwargs[0] == {"streaming": False, "thinking_level": "high", "model": "claude-opus-4-6"}
+    assert recorded_kwargs[1] == {"streaming": False, "thinking_level": "auto"}
+
+    # 2. Switching llm_model invalidates stage1/stage2 cache automatically
+    snap = _sample_main_snapshot()
+    report = analyzer_main.analyze_snapshot(snap, year=2026, min_user_minutes=5.0)
+    all_s, _ = analyzer_main.extract_sessions(snap, analyzer_main.CatalogIndex(snap))
+    s_cur = [s for s in all_s if s["year"] == 2026]
+
+    calls = {"n": 0}
+
+    class _FakeSBLLM:
+        async def ainvoke(self, messages):
+            calls["n"] += 1
+            sys_txt = str(getattr(messages[0], "content", ""))
+            if "第一阶段" in sys_txt:
+                return SimpleNamespace(content=json.dumps({
+                    "theme_mood": "midnight_gold", "persona_title": "观影官", "editorial_angle": "主线",
+                    "discovered_stories": ["故事1"], "featured_dates": ["2026-05-17"],
+                    "featured_works": ["星际穿越"], "chapter_plan": [{"kicker": "一", "focus": "夜", "widgets": []}],
+                }, ensure_ascii=False), tool_calls=[])
+            return SimpleNamespace(content=json.dumps({
+                "theme_mood": "cinema_amber", "persona_title": f"影院策展人{calls['n']}",
+                "hero_headline": "年鉴", "hero_deck": "摘要",
+                "sections": [{"kicker": "一", "title": "高光", "lead": "引语", "blocks": []}],
+                "closing_kicker": "签", "closing_letter": "好",
+            }, ensure_ascii=False), tool_calls=[])
+
+    async def _factory():
+        async def _close(_m):
+            return None
+        return _FakeSBLLM(), (lambda c: str(c or "")), _close
+
+    cache_dir = tmp_path / "llm_cache"
+    cache_dir.mkdir()
+    st1 = composer.compose_report_with_host_llm(
+        report=report, sessions_cur=s_cur, sessions_prev=[], snapshot=snap, kind="main",
+        cache_dir=cache_dir, llm_runner=composer.HostLLMRunner(llm_factory=_factory),
+        llm_model="model-a", llm_thinking_level="auto",
+    )
+    assert st1["generated"] > 0 and st1["cache_hits"] == 0
+    # Same model hits cache
+    st2 = composer.compose_report_with_host_llm(
+        report=report, sessions_cur=s_cur, sessions_prev=[], snapshot=snap, kind="main",
+        cache_dir=cache_dir, llm_runner=composer.HostLLMRunner(llm_factory=_factory),
+        llm_model="model-a", llm_thinking_level="auto",
+    )
+    assert st2["cache_hits"] == st1["generated"] and st2["generated"] == 0
+    # Different model misses cache and regenerates
+    st3 = composer.compose_report_with_host_llm(
+        report=report, sessions_cur=s_cur, sessions_prev=[], snapshot=snap, kind="main",
+        cache_dir=cache_dir, llm_runner=composer.HostLLMRunner(llm_factory=_factory),
+        llm_model="model-b", llm_thinking_level="high",
+    )
+    assert st3["generated"] > 0 and st3["cache_hits"] == 0
+
+    # 3. AnnualReport.get_form() exposes VCombobox llm_model & VSelect llm_thinking_level with expected defaults
+    saved_modules: dict = {}
+
+    def _stub(name: str, attrs: dict):
+        saved_modules[name] = sys.modules.get(name)
+        m = types.ModuleType(name)
+        for k, v in attrs.items():
+            setattr(m, k, v)
+        sys.modules[name] = m
+
+    class _DummyPluginBase:
+        def __init__(self):
+            self._store = {}
+            self._data_path = tmp_path / "ar_form"
+            self._data_path.mkdir(parents=True, exist_ok=True)
+        def get_data_path(self):
+            return self._data_path
+        def get_data(self, key):
+            return self._store.get(key)
+        def save_data(self, key, value):
+            self._store[key] = value
+
+    try:
+        _stub("app.schemas", {})
+        _stub("app.schemas.types", {"MessageType": SimpleNamespace(Plugin="Plugin"), "NotificationChannel": SimpleNamespace(Telegram="Telegram", Wechat="Wechat")})
+        _stub("app.sdk.config", {"settings": SimpleNamespace(TZ="Asia/Shanghai", PROJECT_NAME="MoviePilot")})
+        _stub("app.sdk.logging", {"logger": SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None, error=lambda *a, **k: None)})
+        _stub("app.sdk.plugin", {"_PluginBase": _DummyPluginBase})
+        _stub("app.sdk.services", {"MediaServerHelper": lambda: SimpleNamespace(get_services=lambda: {})})
+        plugin_mod = _load_mod("annualreport_testpkg.__init__", _PLUGIN_DIR / "__init__.py")
+        ar = plugin_mod.AnnualReport()
+        ar.init_plugin({"enabled": True, "llm_model": {"title": "claude-opus-4-6", "value": "claude-opus-4-6"}, "llm_thinking_level": "high"})
+        assert ar._llm_model == "claude-opus-4-6" and ar._llm_thinking_level == "high"
+        with patch.object(plugin_mod, "_discover_host_llm_models", return_value=(["gpt-5", "claude-opus-4-6"], "gpt-5")):
+            form, defaults = ar.get_form()
+        form_json = json.dumps(form, ensure_ascii=False)
+        assert '"component": "VCombobox"' in form_json
+        assert '"model": "llm_model"' in form_json
+        assert '"model": "llm_thinking_level"' in form_json
+        assert "claude-opus-4-6" in form_json
+        assert defaults["llm_model"] == ""
+        assert defaults["llm_thinking_level"] == "auto"
+    finally:
+        for k, prev in saved_modules.items():
+            if prev is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = prev
+
+
 
 

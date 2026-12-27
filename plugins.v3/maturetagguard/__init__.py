@@ -6,6 +6,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import threading
+import time
 from typing import Any, Coroutine, Dict, List, Optional, Sequence, Set, Tuple, TypeVar
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -52,6 +53,131 @@ _TRIGGER_LABELS = {
 }
 
 _MAX_IMPORT_RECORDS = 10000
+_LLM_THINKING_LEVELS: Tuple[str, ...] = ("auto", "off", "minimal", "low", "medium", "high", "max", "xhigh")
+_LLM_THINKING_ITEMS: List[Dict[str, str]] = [
+    {"title": "自动（推荐）", "value": "auto"},
+    {"title": "关闭思考（off）", "value": "off"},
+    {"title": "极低（minimal）", "value": "minimal"},
+    {"title": "低（low）", "value": "low"},
+    {"title": "中（medium）", "value": "medium"},
+    {"title": "高（high）", "value": "high"},
+    {"title": "最高（max）", "value": "max"},
+    {"title": "超高（xhigh）", "value": "xhigh"},
+]
+_HOST_LLM_MODELS_CACHE_LOCK = threading.Lock()
+_HOST_LLM_MODELS_CACHE: Dict[Tuple[str, str, str, bool], Tuple[float, List[str]]] = {}
+_HOST_LLM_MODELS_TTL = 300.0
+_HOST_LLM_MODELS_NEG_TTL = 45.0
+_HOST_LLM_MODELS_MAX_ENTRIES = 32
+_SETTING_MISSING = object()
+
+
+def _normalize_llm_model(value: Any) -> str:
+    """兼容 VCombobox 字符串与 {title, value} 对象，提取干净的模型 ID。"""
+    if isinstance(value, dict):
+        raw = value.get("value") or value.get("title") or ""
+    elif value is None or isinstance(value, bool):
+        raw = ""
+    else:
+        raw = str(value)
+    return str(raw).strip()
+
+
+def _normalize_thinking_level(value: Any) -> str:
+    """规范化大模型思考档位，无效或留空时回退 auto（避免静默落为 off）。"""
+    norm = str(value or "").strip().lower()
+    return norm if norm in _LLM_THINKING_LEVELS else "auto"
+
+
+def _get_host_llm_setting(key: str, default: Any = None) -> Any:
+    try:
+        from app.runtime.settings import get_runtime_setting
+
+        val = get_runtime_setting(key, _SETTING_MISSING)
+        if val is not _SETTING_MISSING and val is not None:
+            return val
+    except Exception:  # noqa: BLE001
+        pass
+    val = getattr(settings, key, _SETTING_MISSING)
+    if val is not _SETTING_MISSING and val is not None:
+        return val
+    return default
+
+
+def _discover_host_llm_models(extra_model: str = "") -> Tuple[List[str], str]:
+    """尝试读取 MoviePilot 当前大模型服务商的可用模型列表（带缓存、失败负缓存与 3 秒超时兜底）。"""
+    provider = str(_get_host_llm_setting("LLM_PROVIDER", "") or "").strip().lower()
+    default_model = str(_get_host_llm_setting("LLM_MODEL", "") or "").strip()
+    base_url = str(_get_host_llm_setting("LLM_BASE_URL", "") or "").strip()
+    preset = str(_get_host_llm_setting("LLM_BASE_URL_PRESET", "") or "").strip()
+    api_key = _get_host_llm_setting("LLM_API_KEY", None)
+    user_agent = _get_host_llm_setting("LLM_USER_AGENT", None)
+    use_proxy = _get_host_llm_setting("LLM_USE_PROXY", None)
+
+    models: List[str] = []
+    if provider:
+        cache_key = (provider, base_url, preset, bool(api_key))
+        now = time.monotonic()
+        cached_models: Optional[List[str]] = None
+        with _HOST_LLM_MODELS_CACHE_LOCK:
+            hit = _HOST_LLM_MODELS_CACHE.get(cache_key)
+            if hit is not None and now < hit[0]:
+                cached_models = list(hit[1])
+
+        if cached_models is not None:
+            models = cached_models
+        else:
+            fetched: List[str] = []
+            try:
+                from app.agent.llm.helper import LLMHelper
+
+                async def _fetch() -> Any:
+                    return await asyncio.wait_for(
+                        LLMHelper().get_models(
+                            provider=provider,
+                            api_key=api_key,
+                            base_url=base_url or None,
+                            base_url_preset=preset or None,
+                            user_agent=user_agent,
+                            use_proxy=use_proxy,
+                        ),
+                        timeout=2.8,
+                    )
+
+                raw_list = _run_coro_sync(_fetch(), timeout=3.0)
+                if isinstance(raw_list, (list, tuple, set)):
+                    for item in raw_list:
+                        if isinstance(item, bool) or item is None:
+                            continue
+                        if isinstance(item, dict):
+                            raw_id = item.get("id")
+                            mid = "" if isinstance(raw_id, bool) or raw_id is None else str(raw_id).strip()
+                        else:
+                            mid = str(item).strip()
+                        if mid and mid not in fetched:
+                            fetched.append(mid)
+            except Exception:  # noqa: BLE001
+                fetched = []
+
+            models = fetched
+            ttl = _HOST_LLM_MODELS_TTL if fetched else _HOST_LLM_MODELS_NEG_TTL
+            expires_at = time.monotonic() + ttl
+            with _HOST_LLM_MODELS_CACHE_LOCK:
+                cur_now = time.monotonic()
+                expired_keys = [k for k, (exp, _v) in _HOST_LLM_MODELS_CACHE.items() if exp <= cur_now]
+                for k in expired_keys:
+                    _HOST_LLM_MODELS_CACHE.pop(k, None)
+                if len(_HOST_LLM_MODELS_CACHE) >= _HOST_LLM_MODELS_MAX_ENTRIES and cache_key not in _HOST_LLM_MODELS_CACHE:
+                    oldest_key = min(_HOST_LLM_MODELS_CACHE, key=lambda k: _HOST_LLM_MODELS_CACHE[k][0])
+                    _HOST_LLM_MODELS_CACHE.pop(oldest_key, None)
+                _HOST_LLM_MODELS_CACHE[cache_key] = (expires_at, list(fetched))
+
+    merged: List[str] = []
+    for cand in (default_model, _normalize_llm_model(extra_model), *models):
+        c = str(cand or "").strip()
+        if c and c not in merged:
+            merged.append(c)
+    return merged, default_model
 
 
 def _split_csv(text: Any) -> Tuple[str, ...]:
@@ -152,14 +278,16 @@ def _run_coro_sync(coro: Coroutine[Any, Any, _T], *, timeout: float = 90.0) -> _
             fut.cancel()
             raise
     if running_loop is None:
-        return asyncio.run(coro)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        fut = pool.submit(asyncio.run, coro)
-        try:
-            return fut.result(timeout=timeout)
-        except Exception:
-            fut.cancel()
-            raise
+        return asyncio.run(asyncio.wait_for(coro, timeout=timeout))
+    pool = ThreadPoolExecutor(max_workers=1)
+    fut = pool.submit(asyncio.run, asyncio.wait_for(coro, timeout=timeout))
+    try:
+        return fut.result(timeout=timeout + 0.5)
+    except Exception:
+        fut.cancel()
+        raise
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def _resolve_tmdb_proxies() -> Optional[Dict[str, str]]:
@@ -182,7 +310,7 @@ class MatureTagGuard(_PluginBase):
         "情色/血腥限制级标签，仅锁 Tags 单字段并支持白名单防重标。"
     )
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.0.2"
+    plugin_version = "1.1.0"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "maturetagguard_"
@@ -210,6 +338,8 @@ class MatureTagGuard(_PluginBase):
         self._max_items_per_run: int = 60
         self._excluded_libraries: str = ""
         self._custom_benchmark_note: str = ""
+        self._llm_model: str = ""
+        self._llm_thinking_level: str = "auto"
 
     def init_plugin(self, config: Optional[dict] = None) -> None:
         self._stop_event.clear()
@@ -230,6 +360,8 @@ class MatureTagGuard(_PluginBase):
             self._max_items_per_run = _safe_int(config.get("max_items_per_run"), 60, 10, 300)
             self._excluded_libraries = str(config.get("excluded_libraries") or "").strip()
             self._custom_benchmark_note = str(config.get("custom_benchmark_note") or "").strip()
+            self._llm_model = _normalize_llm_model(config.get("llm_model"))
+            self._llm_thinking_level = _normalize_thinking_level(config.get("llm_thinking_level"))
 
     def _snapshot_config(self) -> GuardConfig:
         with self._config_lock:
@@ -247,6 +379,8 @@ class MatureTagGuard(_PluginBase):
                 max_items_per_run=self._max_items_per_run,
                 excluded_libraries=_split_csv(self._excluded_libraries),
                 custom_benchmark_note=self._custom_benchmark_note,
+                llm_model=self._llm_model,
+                llm_thinking_level=self._llm_thinking_level,
             )
 
     def get_state(self) -> bool:
@@ -331,11 +465,25 @@ class MatureTagGuard(_PluginBase):
         return EmbyTagClient(host=host, apikey=apikey, timeout=20), selected_name
 
     @staticmethod
-    async def _invoke_host_llm(sys_prompt: str, user_prompt: str, timeout: float = 90.0) -> str:
+    async def _invoke_host_llm(
+        sys_prompt: str,
+        user_prompt: str,
+        timeout: float = 90.0,
+        *,
+        model: Optional[str] = None,
+        thinking_level: str = "auto",
+    ) -> str:
         from app.agent.llm.helper import LLMHelper
 
-        # 必须显式传 thinking_level="auto" 且不硬编码 temperature，兼容推理模型与代理网关
-        llm = await LLMHelper.get_llm(streaming=False, thinking_level="auto")
+        # 必须显式传 thinking_level（默认 auto）且不硬编码 temperature，兼容推理模型与代理网关
+        llm_kwargs: Dict[str, Any] = {
+            "streaming": False,
+            "thinking_level": _normalize_thinking_level(thinking_level),
+        }
+        clean_model = _normalize_llm_model(model)
+        if clean_model:
+            llm_kwargs["model"] = clean_model
+        llm = await LLMHelper.get_llm(**llm_kwargs)
         try:
             try:
                 from langchain_core.messages import HumanMessage, SystemMessage
@@ -397,7 +545,16 @@ class MatureTagGuard(_PluginBase):
             gore_tag=cfg.gore_tag,
             custom_note=cfg.custom_benchmark_note,
         )
-        raw_reply = _run_coro_sync(self._invoke_host_llm(sys_prompt, user_prompt, timeout=90.0), timeout=100.0)
+        raw_reply = _run_coro_sync(
+            self._invoke_host_llm(
+                sys_prompt,
+                user_prompt,
+                timeout=90.0,
+                model=cfg.llm_model or None,
+                thinking_level=cfg.llm_thinking_level,
+            ),
+            timeout=100.0,
+        )
         return parse_classification_response(
             raw_reply,
             valid_keys=valid_keys,
@@ -1181,6 +1338,15 @@ class MatureTagGuard(_PluginBase):
         except Exception:  # noqa: BLE001
             pass
 
+        with self._config_lock:
+            cur_llm_model = self._llm_model
+        model_items, host_default_model = _discover_host_llm_models(extra_model=cur_llm_model)
+        model_placeholder = (
+            f"留空使用主程序默认（当前：{host_default_model}）"
+            if host_default_model
+            else "留空跟随 MoviePilot 主程序模型，可下拉选择或手动输入"
+        )
+
         form = [
             {
                 "component": "VForm",
@@ -1330,6 +1496,41 @@ class MatureTagGuard(_PluginBase):
                         "content": [
                             {
                                 "component": "VCol",
+                                "props": {"cols": 12, "md": 8},
+                                "content": [
+                                    {
+                                        "component": "VCombobox",
+                                        "props": {
+                                            "model": "llm_model",
+                                            "label": "指定大模型（留空跟随主程序）",
+                                            "items": model_items,
+                                            "clearable": True,
+                                            "placeholder": model_placeholder,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VSelect",
+                                        "props": {
+                                            "model": "llm_thinking_level",
+                                            "label": "大模型思考档位",
+                                            "items": _LLM_THINKING_ITEMS,
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
                                 "props": {"cols": 12},
                                 "content": [
                                     {
@@ -1362,6 +1563,8 @@ class MatureTagGuard(_PluginBase):
             "batch_size": 20,
             "max_items_per_run": 60,
             "excluded_libraries": "",
+            "llm_model": "",
+            "llm_thinking_level": "auto",
             "custom_benchmark_note": "",
         }
         return form, defaults

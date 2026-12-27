@@ -8,6 +8,7 @@ from datetime import date, datetime, timezone
 import json
 import re
 import threading
+import time
 from typing import Any, Coroutine, Dict, List, Optional, Sequence, Set, Tuple, TypeVar
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -172,11 +173,150 @@ def _run_coro_sync(coro: Coroutine[Any, Any, _T], *, timeout: float = 60.0) -> _
         running_loop = None
 
     if main_loop is not None and running_loop is not main_loop:
-        return asyncio.run_coroutine_threadsafe(coro, main_loop).result(timeout=timeout)
+        fut = asyncio.run_coroutine_threadsafe(coro, main_loop)
+        try:
+            return fut.result(timeout=timeout)
+        except Exception:
+            fut.cancel()
+            raise
     if running_loop is None:
-        return asyncio.run(coro)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coro).result(timeout=timeout)
+        return asyncio.run(asyncio.wait_for(coro, timeout=timeout))
+    pool = ThreadPoolExecutor(max_workers=1)
+    fut = pool.submit(asyncio.run, asyncio.wait_for(coro, timeout=timeout))
+    try:
+        return fut.result(timeout=timeout + 0.5)
+    except Exception:
+        fut.cancel()
+        raise
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+_LLM_THINKING_LEVELS: Tuple[str, ...] = ("auto", "off", "minimal", "low", "medium", "high", "max", "xhigh")
+_LLM_THINKING_ITEMS: List[Dict[str, str]] = [
+    {"title": "自动（推荐）", "value": "auto"},
+    {"title": "关闭思考（off）", "value": "off"},
+    {"title": "极低（minimal）", "value": "minimal"},
+    {"title": "低（low）", "value": "low"},
+    {"title": "中（medium）", "value": "medium"},
+    {"title": "高（high）", "value": "high"},
+    {"title": "最高（max）", "value": "max"},
+    {"title": "超高（xhigh）", "value": "xhigh"},
+]
+_HOST_LLM_MODELS_CACHE_LOCK = threading.Lock()
+_HOST_LLM_MODELS_CACHE: Dict[Tuple[str, str, str, bool], Tuple[float, List[str]]] = {}
+_HOST_LLM_MODELS_TTL = 300.0
+_HOST_LLM_MODELS_NEG_TTL = 45.0
+_HOST_LLM_MODELS_MAX_ENTRIES = 32
+_SETTING_MISSING = object()
+
+
+def _normalize_llm_model(value: Any) -> str:
+    """兼容 VCombobox 字符串与 {title, value} 对象，提取干净的模型 ID。"""
+    if isinstance(value, dict):
+        raw = value.get("value") or value.get("title") or ""
+    elif value is None or isinstance(value, bool):
+        raw = ""
+    else:
+        raw = str(value)
+    return str(raw).strip()
+
+
+def _normalize_thinking_level(value: Any) -> str:
+    """规范化大模型思考档位，无效或留空时回退 auto（避免静默落为 off）。"""
+    norm = str(value or "").strip().lower()
+    return norm if norm in _LLM_THINKING_LEVELS else "auto"
+
+
+def _get_host_llm_setting(key: str, default: Any = None) -> Any:
+    try:
+        from app.runtime.settings import get_runtime_setting
+
+        val = get_runtime_setting(key, _SETTING_MISSING)
+        if val is not _SETTING_MISSING and val is not None:
+            return val
+    except Exception:  # noqa: BLE001
+        pass
+    val = getattr(settings, key, _SETTING_MISSING)
+    if val is not _SETTING_MISSING and val is not None:
+        return val
+    return default
+
+
+def _discover_host_llm_models(extra_model: str = "") -> Tuple[List[str], str]:
+    """尝试读取 MoviePilot 当前大模型服务商的可用模型列表（带缓存、失败负缓存与 3 秒超时兜底）。"""
+    provider = str(_get_host_llm_setting("LLM_PROVIDER", "") or "").strip().lower()
+    default_model = str(_get_host_llm_setting("LLM_MODEL", "") or "").strip()
+    base_url = str(_get_host_llm_setting("LLM_BASE_URL", "") or "").strip()
+    preset = str(_get_host_llm_setting("LLM_BASE_URL_PRESET", "") or "").strip()
+    api_key = _get_host_llm_setting("LLM_API_KEY", None)
+    user_agent = _get_host_llm_setting("LLM_USER_AGENT", None)
+    use_proxy = _get_host_llm_setting("LLM_USE_PROXY", None)
+
+    models: List[str] = []
+    if provider:
+        cache_key = (provider, base_url, preset, bool(api_key))
+        now = time.monotonic()
+        cached_models: Optional[List[str]] = None
+        with _HOST_LLM_MODELS_CACHE_LOCK:
+            hit = _HOST_LLM_MODELS_CACHE.get(cache_key)
+            if hit is not None and now < hit[0]:
+                cached_models = list(hit[1])
+
+        if cached_models is not None:
+            models = cached_models
+        else:
+            fetched: List[str] = []
+            try:
+                from app.agent.llm.helper import LLMHelper
+
+                async def _fetch() -> Any:
+                    return await asyncio.wait_for(
+                        LLMHelper().get_models(
+                            provider=provider,
+                            api_key=api_key,
+                            base_url=base_url or None,
+                            base_url_preset=preset or None,
+                            user_agent=user_agent,
+                            use_proxy=use_proxy,
+                        ),
+                        timeout=2.8,
+                    )
+
+                raw_list = _run_coro_sync(_fetch(), timeout=3.0)
+                if isinstance(raw_list, (list, tuple, set)):
+                    for item in raw_list:
+                        if isinstance(item, bool) or item is None:
+                            continue
+                        if isinstance(item, dict):
+                            raw_id = item.get("id")
+                            mid = "" if isinstance(raw_id, bool) or raw_id is None else str(raw_id).strip()
+                        else:
+                            mid = str(item).strip()
+                        if mid and mid not in fetched:
+                            fetched.append(mid)
+            except Exception:  # noqa: BLE001
+                fetched = []
+
+            models = fetched
+            ttl = _HOST_LLM_MODELS_TTL if fetched else _HOST_LLM_MODELS_NEG_TTL
+            expires_at = time.monotonic() + ttl
+            with _HOST_LLM_MODELS_CACHE_LOCK:
+                cur_now = time.monotonic()
+                expired_keys = [k for k, (exp, _v) in _HOST_LLM_MODELS_CACHE.items() if exp <= cur_now]
+                for k in expired_keys:
+                    _HOST_LLM_MODELS_CACHE.pop(k, None)
+                if len(_HOST_LLM_MODELS_CACHE) >= _HOST_LLM_MODELS_MAX_ENTRIES and cache_key not in _HOST_LLM_MODELS_CACHE:
+                    oldest_key = min(_HOST_LLM_MODELS_CACHE, key=lambda k: _HOST_LLM_MODELS_CACHE[k][0])
+                    _HOST_LLM_MODELS_CACHE.pop(oldest_key, None)
+                _HOST_LLM_MODELS_CACHE[cache_key] = (expires_at, list(fetched))
+
+    merged: List[str] = []
+    for cand in (default_model, _normalize_llm_model(extra_model), *models):
+        c = str(cand or "").strip()
+        if c and c not in merged:
+            merged.append(c)
+    return merged, default_model
 
 
 def _build_tmdb_poster_url(poster_path: str) -> str:
@@ -294,7 +434,7 @@ class SmartDiscover(_PluginBase):
         "自动发现并订阅库外高分电影、已完结单季短剧、已看剧集下一季和系列续集（支持复用主程序 AI 终选）。"
     )
     plugin_icon = "Youtube_A.png"
-    plugin_version = "1.9.1"
+    plugin_version = "1.10.0"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "smartdiscover_"
@@ -335,6 +475,8 @@ class SmartDiscover(_PluginBase):
         self._discovery_tag: str = "智能淘片"
         self._tag_ttl_days: int = 14
         self._llm_enabled: bool = False
+        self._llm_model: str = ""
+        self._llm_thinking_level: str = "auto"
         self._llm_tools_enabled: bool = True
         self._llm_pt_check_enabled: bool = True
         self._llm_web_search_enabled: bool = True
@@ -378,6 +520,8 @@ class SmartDiscover(_PluginBase):
             ).strip()
             self._tag_ttl_days = _safe_int(config.get("tag_ttl_days"), 14, 0, 90)
             self._llm_enabled = bool(config.get("llm_enabled", False))
+            self._llm_model = _normalize_llm_model(config.get("llm_model"))
+            self._llm_thinking_level = _normalize_thinking_level(config.get("llm_thinking_level"))
             self._llm_tools_enabled = bool(config.get("llm_tools_enabled", True))
             self._llm_pt_check_enabled = bool(config.get("llm_pt_check_enabled", True))
             self._llm_web_search_enabled = bool(config.get("llm_web_search_enabled", True))
@@ -413,6 +557,8 @@ class SmartDiscover(_PluginBase):
                 media_server=self._media_server,
                 notify=self._notify,
                 llm_enabled=self._llm_enabled,
+                llm_model=self._llm_model,
+                llm_thinking_level=self._llm_thinking_level,
                 llm_tools_enabled=self._llm_tools_enabled,
                 llm_pt_check_enabled=self._llm_pt_check_enabled,
                 llm_web_search_enabled=self._llm_web_search_enabled,
@@ -1542,11 +1688,13 @@ class SmartDiscover(_PluginBase):
         rejected_titles: Sequence[str],
         calendar: CalendarRhythm,
         today: date,
+        cfg: Optional[DiscoveryConfig] = None,
     ) -> Tuple[Optional[HouseholdTasteProfile], bool]:
         """
         第一阶段 AI：家庭口味画像师与负反馈提炼（按指纹缓存 24 小时，避免重复消耗 Token）。
         返回 `(profile, llm_failed)`；若主程序 AI 异常/超时，立即返回 `llm_failed=True` 触发全链路熔断。
         """
+        eff_cfg = cfg if cfg is not None else self._snapshot_config()
         fingerprint = build_library_taste_fingerprint(
             library_snap,
             favorite_directors=favorite_directors,
@@ -1554,6 +1702,8 @@ class SmartDiscover(_PluginBase):
             rejected_titles=rejected_titles,
             today=today,
         )
+        if eff_cfg.llm_model or eff_cfg.llm_thinking_level != "auto":
+            fingerprint = f"{fingerprint}|m={eff_cfg.llm_model}|t={eff_cfg.llm_thinking_level}"
         cached = HouseholdTasteProfile.from_dict(self.get_data("taste_profile_cache"))
         if cached is not None and cached.fingerprint == fingerprint:
             logger.info(f"[SmartDiscover] 命中 24h AI 口味画像缓存（{len(cached.taste_clusters)} 个圈层）")
@@ -1569,7 +1719,13 @@ class SmartDiscover(_PluginBase):
         )
         try:
             raw_reply = _run_coro_sync(
-                self._invoke_host_llm(sys_prompt, user_prompt, timeout=60.0),
+                self._invoke_host_llm(
+                    sys_prompt,
+                    user_prompt,
+                    timeout=60.0,
+                    model=eff_cfg.llm_model or None,
+                    thinking_level=eff_cfg.llm_thinking_level,
+                ),
                 timeout=65.0,
             )
         except Exception as exc:  # noqa: BLE001
@@ -1658,7 +1814,13 @@ class SmartDiscover(_PluginBase):
             )
             try:
                 raw_reply = _run_coro_sync(
-                    self._invoke_host_llm(sys_prompt, user_prompt, timeout=60.0),
+                    self._invoke_host_llm(
+                        sys_prompt,
+                        user_prompt,
+                        timeout=60.0,
+                        model=cfg.llm_model or None,
+                        thinking_level=cfg.llm_thinking_level,
+                    ),
                     timeout=65.0,
                 )
             except Exception as exc:  # noqa: BLE001
@@ -2436,6 +2598,7 @@ class SmartDiscover(_PluginBase):
                 rejected_titles=rejected_titles,
                 calendar=calendar,
                 today=today,
+                cfg=cfg,
             )
             if not llm_failed and not self._stop_event.is_set():
                 _verified_llm, llm_failed = self._collect_llm_brainstorm_candidates(
@@ -2574,13 +2737,27 @@ class SmartDiscover(_PluginBase):
     # ------------------------------------------------------------------
 
     @staticmethod
-    async def _invoke_host_llm(sys_prompt: str, user_prompt: str, timeout: float = 60.0) -> str:
+    async def _invoke_host_llm(
+        sys_prompt: str,
+        user_prompt: str,
+        timeout: float = 60.0,
+        *,
+        model: Optional[str] = None,
+        thinking_level: str = "auto",
+    ) -> str:
         from app.agent.llm.helper import LLMHelper
 
-        # 必须显式传 thinking_level="auto"：MoviePilot 省略或传 "off" 时会向 OpenAI 兼容端点透传
+        # 必须显式传 thinking_level（默认 auto）：MoviePilot 省略或传 "off" 时会向 OpenAI 兼容端点透传
         # reasoning_effort="none"，LiteLLM / 部分推理模型会直接返回 400 UnsupportedParamsError；
         # 传 "auto" 不额外注入厂商思考参数，且不硬编码 temperature，兼容各类模型与网关。
-        llm = await LLMHelper.get_llm(streaming=False, thinking_level="auto")
+        llm_kwargs: Dict[str, Any] = {
+            "streaming": False,
+            "thinking_level": _normalize_thinking_level(thinking_level),
+        }
+        clean_model = _normalize_llm_model(model)
+        if clean_model:
+            llm_kwargs["model"] = clean_model
+        llm = await LLMHelper.get_llm(**llm_kwargs)
         try:
             try:
                 from langchain_core.messages import HumanMessage, SystemMessage
@@ -2604,10 +2781,19 @@ class SmartDiscover(_PluginBase):
         *,
         stop_event: Optional[threading.Event] = None,
         total_timeout: float = 180.0,
+        model: Optional[str] = None,
+        thinking_level: str = "auto",
     ) -> ToolLoopResult:
         from app.agent.llm.helper import LLMHelper
 
-        llm = await LLMHelper.get_llm(streaming=False, thinking_level="auto")
+        llm_kwargs: Dict[str, Any] = {
+            "streaming": False,
+            "thinking_level": _normalize_thinking_level(thinking_level),
+        }
+        clean_model = _normalize_llm_model(model)
+        if clean_model:
+            llm_kwargs["model"] = clean_model
+        llm = await LLMHelper.get_llm(**llm_kwargs)
         try:
             return await run_tool_assisted_llm(
                 llm,
@@ -2999,6 +3185,8 @@ class SmartDiscover(_PluginBase):
                         runtime,
                         stop_event=self._stop_event,
                         total_timeout=180.0,
+                        model=cfg.llm_model or None,
+                        thinking_level=cfg.llm_thinking_level,
                     ),
                     timeout=190.0,
                 )
@@ -3057,7 +3245,13 @@ class SmartDiscover(_PluginBase):
             )
             try:
                 content = _run_coro_sync(
-                    self._invoke_host_llm(sys_prompt, user_prompt, timeout=90.0),
+                    self._invoke_host_llm(
+                        sys_prompt,
+                        user_prompt,
+                        timeout=90.0,
+                        model=cfg.llm_model or None,
+                        thinking_level=cfg.llm_thinking_level,
+                    ),
                     timeout=95.0,
                 )
             except Exception as exc:  # noqa: BLE001
@@ -3480,6 +3674,14 @@ class SmartDiscover(_PluginBase):
             pass
 
         supported_hint = "、".join(sorted(supported))
+        with self._config_lock:
+            cur_llm_model = self._llm_model
+        model_items, host_default_model = _discover_host_llm_models(extra_model=cur_llm_model)
+        model_placeholder = (
+            f"留空使用主程序默认（当前：{host_default_model}）"
+            if host_default_model
+            else "留空跟随 MoviePilot 主程序模型，可下拉选择或手动输入"
+        )
         form = [
             {
                 "component": "VForm",
@@ -3561,6 +3763,41 @@ class SmartDiscover(_PluginBase):
                                         "props": {
                                             "model": "llm_web_search_enabled",
                                             "label": "允许 AI 联网核实新片口碑",
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 8},
+                                "content": [
+                                    {
+                                        "component": "VCombobox",
+                                        "props": {
+                                            "model": "llm_model",
+                                            "label": "指定大模型（留空跟随主程序）",
+                                            "items": model_items,
+                                            "clearable": True,
+                                            "placeholder": model_placeholder,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VSelect",
+                                        "props": {
+                                            "model": "llm_thinking_level",
+                                            "label": "大模型思考档位",
+                                            "items": _LLM_THINKING_ITEMS,
                                         },
                                     }
                                 ],
@@ -3950,6 +4187,8 @@ class SmartDiscover(_PluginBase):
             "enabled": False,
             "notify": True,
             "llm_enabled": False,
+            "llm_model": "",
+            "llm_thinking_level": "auto",
             "llm_tools_enabled": True,
             "llm_pt_check_enabled": True,
             "llm_web_search_enabled": True,

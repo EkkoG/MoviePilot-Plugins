@@ -457,6 +457,36 @@ def _build_lc_deep_tools(toolbox: ReportToolbox) -> List[Any]:
     ]
 
 
+LLM_THINKING_LEVELS: Tuple[str, ...] = ("auto", "off", "minimal", "low", "medium", "high", "max", "xhigh")
+LLM_THINKING_ITEMS: List[Dict[str, str]] = [
+    {"title": "自动（推荐）", "value": "auto"},
+    {"title": "关闭思考（off）", "value": "off"},
+    {"title": "极低（minimal）", "value": "minimal"},
+    {"title": "低（low）", "value": "low"},
+    {"title": "中（medium）", "value": "medium"},
+    {"title": "高（high）", "value": "high"},
+    {"title": "最高（max）", "value": "max"},
+    {"title": "超高（xhigh）", "value": "xhigh"},
+]
+
+
+def normalize_llm_model(value: Any) -> str:
+    """兼容 VCombobox 字符串与 {title, value} 对象，提取干净的模型 ID。"""
+    if isinstance(value, dict):
+        raw = value.get("value") or value.get("title") or ""
+    elif value is None or isinstance(value, bool):
+        raw = ""
+    else:
+        raw = str(value)
+    return str(raw).strip()
+
+
+def normalize_thinking_level(value: Any) -> str:
+    """规范化大模型思考档位，无效或留空时回退 auto（避免静默落为 off）。"""
+    norm = str(value or "").strip().lower()
+    return norm if norm in LLM_THINKING_LEVELS else "auto"
+
+
 class HostLLMRunner:
     """Thread-safe bridge invoking MoviePilot host LLMHelper with runtime tool calling & circuit breaker."""
 
@@ -466,14 +496,18 @@ class HostLLMRunner:
         llm_factory: Optional[Callable[[], Coroutine[Any, Any, Tuple[Any, Callable[[Any], str], Callable[[Any], Coroutine[Any, Any, None]]]]]] = None,
         stop_event: Optional[threading.Event] = None,
         turn_timeout: float = 180.0,
+        llm_model: Optional[str] = None,
+        llm_thinking_level: str = "auto",
     ) -> None:
         self._llm_factory = llm_factory
         self._stop_event = stop_event
         self._turn_timeout = turn_timeout
+        self._llm_model = normalize_llm_model(llm_model)
+        self._llm_thinking_level = normalize_thinking_level(llm_thinking_level)
         self._lock = threading.Lock()
         self._aborted = False
         self._consecutive_errors = 0
-        self._model_label = "mp_host_llm"
+        self._model_label = self._llm_model or "mp_host_llm"
 
     @property
     def model_label(self) -> str:
@@ -510,17 +544,35 @@ class HostLLMRunner:
                 fut.cancel()
                 raise
         if running_loop is None:
-            return asyncio.run(coro)
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            return pool.submit(asyncio.run, coro).result(timeout=timeout)
+            return asyncio.run(asyncio.wait_for(coro, timeout=timeout))
+        pool = ThreadPoolExecutor(max_workers=1)
+        fut = pool.submit(asyncio.run, asyncio.wait_for(coro, timeout=timeout))
+        try:
+            return fut.result(timeout=timeout + 0.5)
+        except Exception:
+            fut.cancel()
+            raise
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
     async def _acquire_host_llm(self) -> Tuple[Any, Callable[[Any], str], Callable[[Any], Coroutine[Any, Any, None]]]:
         if self._llm_factory is not None:
             return await self._llm_factory()
         from app.agent.llm.helper import LLMHelper
 
-        llm = await LLMHelper.get_llm(streaming=False, thinking_level="auto")
-        mname = str(getattr(llm, "model_name", None) or getattr(llm, "model", None) or "mp_host_llm")
+        llm_kwargs: Dict[str, Any] = {
+            "streaming": False,
+            "thinking_level": self._llm_thinking_level,
+        }
+        if self._llm_model:
+            llm_kwargs["model"] = self._llm_model
+        llm = await LLMHelper.get_llm(**llm_kwargs)
+        mname = str(
+            getattr(llm, "model_name", None)
+            or getattr(llm, "model", None)
+            or self._llm_model
+            or "mp_host_llm"
+        )
         self._model_label = mname
         return llm, LLMHelper.extract_text_content, LLMHelper.close_llm
 
@@ -1343,9 +1395,22 @@ def compose_report_with_host_llm(
     stop_event: Optional[threading.Event] = None,
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
     llm_runner: Optional[HostLLMRunner] = None,
+    llm_model: Optional[str] = None,
+    llm_thinking_level: str = "auto",
 ) -> Dict[str, Any]:
     """Run MoviePilot host LLM two-stage runtime tool-calling composition for every user + global."""
-    runner = llm_runner or HostLLMRunner(stop_event=stop_event)
+    norm_model = normalize_llm_model(llm_model)
+    norm_thinking = normalize_thinking_level(llm_thinking_level)
+    runner = llm_runner or HostLLMRunner(
+        stop_event=stop_event,
+        llm_model=norm_model or None,
+        llm_thinking_level=norm_thinking,
+    )
+    model_cache_suffix = (
+        f"|m={norm_model}|t={norm_thinking}"
+        if (norm_model or norm_thinking != "auto")
+        else ""
+    )
     stats: Dict[str, Any] = {
         "cache_hits": 0,
         "generated": 0,
@@ -1390,8 +1455,8 @@ def compose_report_with_host_llm(
         tier = _classify_tier(kind, scope, tb._scope_data)
         fact_bundle = _build_fact_bundle(tb)
         compact_facts = _compact_fact_bundle(fact_bundle)
-        fp1 = _fingerprint(STAGE1_PROMPT_VERSION, fact_bundle, scope=scope)
-        fp2 = _fingerprint(f"{STAGE1_PROMPT_VERSION}:{STAGE2_PROMPT_VERSION}:{tier}", fact_bundle, scope=scope)
+        fp1 = _fingerprint(f"{STAGE1_PROMPT_VERSION}{model_cache_suffix}", fact_bundle, scope=scope)
+        fp2 = _fingerprint(f"{STAGE1_PROMPT_VERSION}:{STAGE2_PROMPT_VERSION}:{tier}{model_cache_suffix}", fact_bundle, scope=scope)
 
         if (
             not force_refresh

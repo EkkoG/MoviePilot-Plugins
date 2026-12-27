@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 import hashlib
 import io
@@ -9,6 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import threading
+import time
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 import zipfile
@@ -37,7 +39,13 @@ from .collector import (
     parse_playback_activity_entry,
     sanitize_secret_text,
 )
-from .composer import HostLLMRunner, compose_report_with_host_llm
+from .composer import (
+    LLM_THINKING_ITEMS,
+    HostLLMRunner,
+    compose_report_with_host_llm,
+    normalize_llm_model,
+    normalize_thinking_level,
+)
 from .renderer import (
     collect_needed_covers18,
     collect_needed_poster_ids,
@@ -212,6 +220,105 @@ def _filter_snapshot_excluded_users(snapshot: Dict[str, Any], excluded_set: set[
     return out
 
 
+_HOST_LLM_MODELS_CACHE_LOCK = threading.Lock()
+_HOST_LLM_MODELS_CACHE: Dict[Tuple[str, str, str, bool], Tuple[float, List[str]]] = {}
+_HOST_LLM_MODELS_TTL = 300.0
+_HOST_LLM_MODELS_NEG_TTL = 45.0
+_HOST_LLM_MODELS_MAX_ENTRIES = 32
+_SETTING_MISSING = object()
+
+
+def _get_host_llm_setting(key: str, default: Any = None) -> Any:
+    try:
+        from app.runtime.settings import get_runtime_setting
+
+        val = get_runtime_setting(key, _SETTING_MISSING)
+        if val is not _SETTING_MISSING and val is not None:
+            return val
+    except Exception:  # noqa: BLE001
+        pass
+    val = getattr(settings, key, _SETTING_MISSING)
+    if val is not _SETTING_MISSING and val is not None:
+        return val
+    return default
+
+
+def _discover_host_llm_models(extra_model: str = "") -> Tuple[List[str], str]:
+    """尝试读取 MoviePilot 当前大模型服务商的可用模型列表（带缓存、失败负缓存与 3 秒超时兜底）。"""
+    provider = str(_get_host_llm_setting("LLM_PROVIDER", "") or "").strip().lower()
+    default_model = str(_get_host_llm_setting("LLM_MODEL", "") or "").strip()
+    base_url = str(_get_host_llm_setting("LLM_BASE_URL", "") or "").strip()
+    preset = str(_get_host_llm_setting("LLM_BASE_URL_PRESET", "") or "").strip()
+    api_key = _get_host_llm_setting("LLM_API_KEY", None)
+    user_agent = _get_host_llm_setting("LLM_USER_AGENT", None)
+    use_proxy = _get_host_llm_setting("LLM_USE_PROXY", None)
+
+    models: List[str] = []
+    if provider:
+        cache_key = (provider, base_url, preset, bool(api_key))
+        now = time.monotonic()
+        cached_models: Optional[List[str]] = None
+        with _HOST_LLM_MODELS_CACHE_LOCK:
+            hit = _HOST_LLM_MODELS_CACHE.get(cache_key)
+            if hit is not None and now < hit[0]:
+                cached_models = list(hit[1])
+
+        if cached_models is not None:
+            models = cached_models
+        else:
+            fetched: List[str] = []
+            try:
+                from app.agent.llm.helper import LLMHelper
+
+                async def _fetch() -> Any:
+                    return await asyncio.wait_for(
+                        LLMHelper().get_models(
+                            provider=provider,
+                            api_key=api_key,
+                            base_url=base_url or None,
+                            base_url_preset=preset or None,
+                            user_agent=user_agent,
+                            use_proxy=use_proxy,
+                        ),
+                        timeout=2.8,
+                    )
+
+                raw_list = HostLLMRunner._run_coro_sync(_fetch(), timeout=3.0)
+                if isinstance(raw_list, (list, tuple, set)):
+                    for item in raw_list:
+                        if isinstance(item, bool) or item is None:
+                            continue
+                        if isinstance(item, dict):
+                            raw_id = item.get("id")
+                            mid = "" if isinstance(raw_id, bool) or raw_id is None else str(raw_id).strip()
+                        else:
+                            mid = str(item).strip()
+                        if mid and mid not in fetched:
+                            fetched.append(mid)
+            except Exception:  # noqa: BLE001
+                fetched = []
+
+            models = fetched
+            ttl = _HOST_LLM_MODELS_TTL if fetched else _HOST_LLM_MODELS_NEG_TTL
+            expires_at = time.monotonic() + ttl
+            with _HOST_LLM_MODELS_CACHE_LOCK:
+                cur_now = time.monotonic()
+                expired_keys = [k for k, (exp, _v) in _HOST_LLM_MODELS_CACHE.items() if exp <= cur_now]
+                for k in expired_keys:
+                    _HOST_LLM_MODELS_CACHE.pop(k, None)
+                if len(_HOST_LLM_MODELS_CACHE) >= _HOST_LLM_MODELS_MAX_ENTRIES and cache_key not in _HOST_LLM_MODELS_CACHE:
+                    oldest_key = min(_HOST_LLM_MODELS_CACHE, key=lambda k: _HOST_LLM_MODELS_CACHE[k][0])
+                    _HOST_LLM_MODELS_CACHE.pop(oldest_key, None)
+                _HOST_LLM_MODELS_CACHE[cache_key] = (expires_at, list(fetched))
+
+    merged: List[str] = []
+    for cand in (default_model, normalize_llm_model(extra_model), *models):
+        c = str(cand or "").strip()
+        if c and c not in merged:
+            merged.append(c)
+    return merged, default_model
+
+
 class AnnualReport(_PluginBase):
     plugin_name = "年度观影报告"
     plugin_desc = (
@@ -219,7 +326,7 @@ class AnnualReport(_PluginBase):
         "复用宿主 AI 编排生成管理员全局年度报告与成员独立 HTML 年鉴，支持成员自助查阅与定向推送。"
     )
     plugin_icon = "statistic.png"
-    plugin_version = "1.4.1"
+    plugin_version = "1.5.0"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG"
     plugin_config_prefix = "annualreport_"
@@ -239,6 +346,8 @@ class AnnualReport(_PluginBase):
         self._report_mode = "auto"  # auto / main / emby18
         self._year = 0  # 0 = current year
         self._enable_llm = True
+        self._llm_model = ""
+        self._llm_thinking_level = "auto"
         self._include_mp_ops = True
         self._min_minutes = 5.0
         self._cron = "0 9 25 12 *"
@@ -257,6 +366,8 @@ class AnnualReport(_PluginBase):
             self._report_mode = mode if mode in ("auto", "main", "emby18") else "auto"
             self._year = _safe_int(cfg.get("year"), 0, 0, 2100)
             self._enable_llm = bool(cfg.get("enable_llm", True))
+            self._llm_model = normalize_llm_model(cfg.get("llm_model"))
+            self._llm_thinking_level = normalize_thinking_level(cfg.get("llm_thinking_level"))
             self._include_mp_ops = bool(cfg.get("include_mp_ops", True))
             self._min_minutes = _safe_float(cfg.get("min_minutes"), 5.0, 1.0, 120.0)
             self._cron = str(cfg.get("cron") or "0 9 25 12 *").strip()
@@ -526,6 +637,8 @@ class AnnualReport(_PluginBase):
             configured_mode = self._report_mode
             year = self._year or datetime.now(_resolve_host_tz()).year
             enable_llm = self._enable_llm
+            llm_model = self._llm_model
+            llm_thinking_level = self._llm_thinking_level
             include_mp_ops = self._include_mp_ops
             min_minutes = self._min_minutes
             notify = self._notify
@@ -724,6 +837,8 @@ class AnnualReport(_PluginBase):
                     stop_event=self._stop_event,
                     progress_cb=_llm_prog,
                     llm_runner=llm_runner,
+                    llm_model=llm_model or None,
+                    llm_thinking_level=llm_thinking_level,
                 )
                 llm_stats.update(c_stats)
 
@@ -1208,12 +1323,23 @@ class AnnualReport(_PluginBase):
         for name in self._list_emby_services().keys():
             server_items.append({"title": name, "value": name})
 
+        with self._config_lock:
+            cur_llm_model = self._llm_model
+        model_items, host_default_model = _discover_host_llm_models(extra_model=cur_llm_model)
+        model_placeholder = (
+            f"留空使用主程序默认（当前：{host_default_model}）"
+            if host_default_model
+            else "留空跟随 MoviePilot 主程序模型，可下拉选择或手动输入"
+        )
+
         form_defaults_out: Dict[str, Any] = {
             "enabled": False,
             "server": "",
             "report_mode": "auto",
             "year": 0,
             "enable_llm": True,
+            "llm_model": "",
+            "llm_thinking_level": "auto",
             "include_mp_ops": True,
             "min_minutes": 5,
             "cron": "0 9 25 12 *",
@@ -1355,6 +1481,41 @@ class AnnualReport(_PluginBase):
                                         {
                                             "component": "VSwitch",
                                             "props": {"model": "notify", "label": "生成完成后推送汇总通知"},
+                                        }
+                                    ],
+                                },
+                            ],
+                        },
+                        {
+                            "component": "VRow",
+                            "content": [
+                                {
+                                    "component": "VCol",
+                                    "props": {"cols": 12, "md": 8},
+                                    "content": [
+                                        {
+                                            "component": "VCombobox",
+                                            "props": {
+                                                "model": "llm_model",
+                                                "label": "指定大模型（留空跟随主程序）",
+                                                "items": model_items,
+                                                "clearable": True,
+                                                "placeholder": model_placeholder,
+                                            },
+                                        }
+                                    ],
+                                },
+                                {
+                                    "component": "VCol",
+                                    "props": {"cols": 12, "md": 4},
+                                    "content": [
+                                        {
+                                            "component": "VSelect",
+                                            "props": {
+                                                "model": "llm_thinking_level",
+                                                "label": "大模型思考档位",
+                                                "items": LLM_THINKING_ITEMS,
+                                            },
                                         }
                                     ],
                                 },

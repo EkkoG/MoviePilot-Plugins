@@ -1678,7 +1678,7 @@ def test_v140_wide_funnel_channel_quota_trap_filter_and_two_round_refill():
         coro.close()
         return r1_json if len(seen_prompts) == 1 else r2_json
 
-    def _capture_invoke(sys_p, user_p, timeout=30.0):
+    def _capture_invoke(sys_p, user_p, timeout=30.0, **_kw):
         seen_prompts.append(user_p)
         async def _noop():
             return ""
@@ -3292,6 +3292,135 @@ def test_v190_douban_status_mark_peer_endorse_no_tmdb_vote_gate_and_llm_taste():
         )
     assert sim_cnt == 1 and 8802 in raw_m
     fake_tc.movie_recommend.assert_called_with(8801)
+
+
+def test_v1100_custom_llm_model_and_thinking_level():
+    import asyncio
+    import json
+
+    plugin_mod, _disc_mod, _stubs = _load_smartdiscover_plugin_module()
+    plugin = plugin_mod.SmartDiscover()
+
+    # 1. Config normalization (VCombobox dict + invalid thinking fallback)
+    plugin.init_plugin({
+        "enabled": True,
+        "llm_enabled": True,
+        "llm_model": {"title": "gemini-2.5-pro", "value": "gemini-2.5-pro"},
+        "llm_thinking_level": "bogus",
+    })
+    cfg = plugin._snapshot_config()
+    assert cfg.llm_model == "gemini-2.5-pro"
+    assert cfg.llm_thinking_level == "auto"
+
+    plugin.init_plugin({
+        "enabled": True,
+        "llm_enabled": True,
+        "llm_model": "claude-sonnet-4-5",
+        "llm_thinking_level": "medium",
+    })
+    cfg2 = plugin._snapshot_config()
+    assert cfg2.llm_model == "claude-sonnet-4-5"
+    assert cfg2.llm_thinking_level == "medium"
+
+    # 2. Both _invoke_host_llm and _invoke_host_llm_with_tools forward model & thinking_level
+    recorded_kwargs = []
+
+    class _FakeLLM:
+        async def ainvoke(self, messages):
+            return SimpleNamespace(content="OK")
+
+    class _FakeLLMHelper:
+        @classmethod
+        async def get_llm(cls, **kwargs):
+            recorded_kwargs.append(kwargs)
+            return _FakeLLM()
+
+        @staticmethod
+        def extract_text_content(c):
+            return str(c or "")
+
+        @staticmethod
+        async def close_llm(_llm):
+            return True
+
+    fake_helper_mod = types.ModuleType("app.agent.llm.helper")
+    fake_helper_mod.LLMHelper = _FakeLLMHelper
+    saved = {k: sys.modules.get(k) for k in ("app.agent", "app.agent.llm", "app.agent.llm.helper")}
+    sys.modules["app.agent"] = types.ModuleType("app.agent")
+    sys.modules["app.agent.llm"] = types.ModuleType("app.agent.llm")
+    sys.modules["app.agent.llm.helper"] = fake_helper_mod
+    try:
+        asyncio.run(
+            plugin_mod.SmartDiscover._invoke_host_llm(
+                "sys", "usr", model="claude-sonnet-4-5", thinking_level="medium"
+            )
+        )
+        asyncio.run(
+            plugin_mod.SmartDiscover._invoke_host_llm(
+                "sys", "usr", model="", thinking_level="auto"
+            )
+        )
+        with patch.object(
+            plugin_mod,
+            "run_tool_assisted_llm",
+            return_value=plugin_mod.ToolLoopResult(tool_supported=True, content="{}"),
+        ):
+            asyncio.run(
+                plugin_mod.SmartDiscover._invoke_host_llm_with_tools(
+                    "sys", "usr", MagicMock(), model="gpt-5.2", thinking_level="high"
+                )
+            )
+    finally:
+        for k, prev in saved.items():
+            if prev is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = prev
+
+    assert recorded_kwargs[0] == {"streaming": False, "thinking_level": "medium", "model": "claude-sonnet-4-5"}
+    assert recorded_kwargs[1] == {"streaming": False, "thinking_level": "auto"}
+    assert recorded_kwargs[2] == {"streaming": False, "thinking_level": "high", "model": "gpt-5.2"}
+
+    # 3. get_form includes VCombobox llm_model & VSelect llm_thinking_level
+    with patch.object(plugin_mod, "_discover_host_llm_models", return_value=(["gpt-5.2", "claude-sonnet-4-5"], "gpt-5.2")):
+        form, defaults = plugin.get_form()
+    form_json = json.dumps(form, ensure_ascii=False)
+    assert '"model": "llm_model"' in form_json
+    assert '"model": "llm_thinking_level"' in form_json
+    assert "claude-sonnet-4-5" in form_json
+    assert defaults["llm_model"] == ""
+    assert defaults["llm_thinking_level"] == "auto"
+
+    # 4. Switching llm_model or llm_thinking_level invalidates 24h taste_profile_cache
+    snap = plugin_mod.MediaLibrarySnapshot(
+        movie_tmdb_ids={5001},
+        watched_movies=[_disc_mod.MediaSeed(media_type="movie", tmdb_id=5001, title="老片", year="2020", watched_users={"u1"})],
+        total_movies=1,
+        user_count=1,
+    )
+    cal = _disc_mod.build_calendar_rhythm(date(2026, 12, 27))
+    prof_reply = '{"summary": "悬疑科幻", "taste_clusters": [{"name": "悬疑", "description": "烧脑", "covered_recently": false, "explore_direction": "英剧"}], "avoid_patterns": [], "director_gaps": []}'
+    with patch.object(plugin_mod, "_run_coro_sync", side_effect=lambda coro, **_kw: (coro.close(), prof_reply)[1]) as mock_sync:
+        cfg_a = _disc_mod.DiscoveryConfig(llm_enabled=True, llm_model="model-a", llm_thinking_level="auto")
+        cfg_b = _disc_mod.DiscoveryConfig(llm_enabled=True, llm_model="model-b", llm_thinking_level="auto")
+        cfg_c = _disc_mod.DiscoveryConfig(llm_enabled=True, llm_model="model-b", llm_thinking_level="high")
+        plugin._build_or_load_taste_profile(
+            snap, favorite_directors=[], favorite_actors=[], recent_subscribed=[], rejected_titles=[], calendar=cal, today=date(2026, 12, 27), cfg=cfg_a
+        )
+        plugin._build_or_load_taste_profile(
+            snap, favorite_directors=[], favorite_actors=[], recent_subscribed=[], rejected_titles=[], calendar=cal, today=date(2026, 12, 27), cfg=cfg_a
+        )
+        assert mock_sync.call_count == 1  # same model hits cache
+        plugin._build_or_load_taste_profile(
+            snap, favorite_directors=[], favorite_actors=[], recent_subscribed=[], rejected_titles=[], calendar=cal, today=date(2026, 12, 27), cfg=cfg_b
+        )
+        assert mock_sync.call_count == 2  # switching model invalidates cache
+        plugin._build_or_load_taste_profile(
+            snap, favorite_directors=[], favorite_actors=[], recent_subscribed=[], rejected_titles=[], calendar=cal, today=date(2026, 12, 27), cfg=cfg_c
+        )
+        assert mock_sync.call_count == 3  # switching thinking_level invalidates cache
+
+
 
 
 

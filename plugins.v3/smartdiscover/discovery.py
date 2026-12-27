@@ -88,6 +88,8 @@ class DiscoveryConfig:
     media_server: str = ""
     notify: bool = True
     llm_enabled: bool = False
+    llm_model: str = ""
+    llm_thinking_level: str = "auto"
     llm_tools_enabled: bool = True
     llm_pt_check_enabled: bool = True
     llm_web_search_enabled: bool = True
