@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import os
+import shutil
 import threading
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -160,7 +162,7 @@ class SeedEvictor(_PluginBase):
         "自动识别跨下载器辅种，防止误删。"
     )
     plugin_icon = "qbittorrent.png"
-    plugin_version = "1.2.0"
+    plugin_version = "1.2.1"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "seedevictor_"
@@ -1178,6 +1180,30 @@ class SeedEvictor(_PluginBase):
             ],
         }
 
+    @staticmethod
+    def _probe_live_free_gb(cfg: EvictionConfig, preview: Dict[str, Any]) -> Tuple[Optional[float], str]:
+        """打开详情页时优先实时读取监控目录剩余空间（本地 statvfs <1ms，避免展示清理后异步删盘前的滞后快照）。"""
+        candidates: List[str] = []
+        mp = normalize_posix_path(cfg.monitor_path)
+        if mp:
+            candidates.append(mp)
+        else:
+            scope = preview.get("volume_scope")
+            if isinstance(scope, dict) and scope.get("device_verified"):
+                rp = normalize_posix_path(scope.get("root_path"))
+                if rp:
+                    candidates.append(rp)
+
+        for path in candidates:
+            if not path or not os.path.exists(path):
+                continue
+            try:
+                du = shutil.disk_usage(path)
+                return round(du.free / float(1024 ** 3), 2), f"实时 · {path}"
+            except OSError:
+                continue
+        return None, ""
+
     def get_page(self) -> List[dict]:
         plugin_id = self.__class__.__name__
         cfg, live_rule_warnings = self._snapshot_config()
@@ -1191,22 +1217,37 @@ class SeedEvictor(_PluginBase):
             float(x.get("estimated_reclaim_gb") if x.get("estimated_reclaim_gb") is not None else (x.get("phys_gb") or 0.0))
             for x in history
         )
-        cur_free = preview.get("current_free_gb")
+        snap_free = preview.get("current_free_gb")
+        live_free, live_disk_src = self._probe_live_free_gb(cfg, preview)
+        has_live_free = live_free is not None
+        cur_free = live_free if has_live_free else snap_free
+
         elig_gb = preview.get("eligible_gb")
         elig_cnt = int(preview.get("eligible_count") or 0)
         plan_gb = preview.get("planned_free_gb")
         plan_cnt = int(preview.get("planned_count") or 0)
-        triggered = bool(preview.get("triggered"))
+        snap_triggered = bool(preview.get("triggered"))
+        triggered = (live_free < cfg.trigger_free_gb) if has_live_free else snap_triggered
+        stale_triggered_recovered = bool(has_live_free and snap_triggered and not triggered)
 
         free_sub = f"低于 {_fmt_size_gb(cfg.trigger_free_gb)} 清理 · 目标 {_fmt_size_gb(cfg.target_free_gb)}"
         pool_val = f"{_fmt_size_gb(elig_gb)}" if preview.get("time") else "未检查"
         pool_sub = f"{elig_cnt} 项符合清理条件" if preview.get("time") else "点右上角刷新清单"
-        plan_val = f"{_fmt_size_gb(plan_gb)}" if (preview.get("time") and triggered) else ("空间充足" if preview.get("time") else "-")
-        plan_sub = (
-            f"预计清理 {plan_cnt} 项（{'试运行' if cfg.dry_run_only else '真实清理'}）"
-            if preview.get("time")
-            else ("当前为试运行模式" if cfg.dry_run_only else "已开启真实清理")
-        )
+        if has_live_free and not triggered:
+            plan_val = "空间充足"
+            plan_sub = "无需清理（当前空间已达标）"
+        elif has_live_free and triggered and (not preview.get("time") or not snap_triggered):
+            plan_val = "待刷新"
+            plan_sub = "剩余空间已低于清理线，点刷新清单查看"
+        elif preview.get("time") and triggered:
+            plan_val = f"{_fmt_size_gb(plan_gb)}"
+            plan_sub = f"预计清理 {plan_cnt} 项（{'试运行' if cfg.dry_run_only else '真实清理'}）"
+        elif preview.get("time"):
+            plan_val = "空间充足"
+            plan_sub = f"无需清理（{'试运行' if cfg.dry_run_only else '真实清理'}）"
+        else:
+            plan_val = "-"
+            plan_sub = "当前为试运行模式" if cfg.dry_run_only else "已开启真实清理"
 
         pages: List[dict] = [
             {
@@ -1296,10 +1337,17 @@ class SeedEvictor(_PluginBase):
             if hl_skip:
                 extra_notes.append(f"硬链接占用 {hl_skip} 项已跳过")
             extra_txt = f" · {' / '.join(extra_notes)}" if extra_notes else ""
-            meta_text = (
-                f"上次检查：{preview.get('time')} · 空间读取：{preview.get('disk_source') or '未知'} · "
-                f"共 {preview.get('total_groups', 0)} 份资源{ign_txt}{extra_txt} · {preview.get('reason') or ''}"
-            )
+            if stale_triggered_recovered:
+                meta_text = (
+                    f"上次检查：{preview.get('time')}（当时剩余 {_fmt_size_gb(snap_free)}） · "
+                    f"空间读取：{live_disk_src}（当前空间充足） · "
+                    f"共 {preview.get('total_groups', 0)} 份资源{ign_txt}{extra_txt}"
+                )
+            else:
+                meta_text = (
+                    f"上次检查：{preview.get('time')} · 空间读取：{live_disk_src or preview.get('disk_source') or '未知'} · "
+                    f"共 {preview.get('total_groups', 0)} 份资源{ign_txt}{extra_txt} · {preview.get('reason') or ''}"
+                )
             pages.append(
                 {
                     "component": "div",
@@ -1315,7 +1363,8 @@ class SeedEvictor(_PluginBase):
                 gname = str(item.get("name") or gkey)
                 sites_txt = " / ".join(item.get("sites") or [])
                 clients_txt = "+".join(item.get("clients") or [])
-                badge = "失效死种" if item.get("all_dead_tracker") else ("待清理" if item.get("planned") else "备选")
+                is_planned = bool(item.get("planned")) and not stale_triggered_recovered
+                badge = "失效死种" if item.get("all_dead_tracker") else ("待清理" if is_planned else "备选")
                 ops = [
                     {
                         "component": "VBtn",

@@ -1521,4 +1521,100 @@ def test_post_eviction_delta_same_scope_guard_and_page_defensive_guards():
     assert "当前没有符合清理条件的资源" in page_text
 
 
+def test_get_page_reads_live_disk_space_over_stale_preview(tmp_path, monkeypatch):
+    """清理后下载器异步删盘导致快照滞后时，详情页应实时显示最新剩余空间并消除过期触发告警。"""
+    import shutil as _shutil
+
+    _mod, plugin_cls, _dl_helper_cls = _load_plugin_class()
+    mon_dir = tmp_path / "downloads"
+    mon_dir.mkdir()
+
+    plugin = plugin_cls()
+    plugin.init_plugin(
+        {
+            "enabled": True,
+            "dry_run_only": False,
+            "monitor_path": str(mon_dir),
+            "trigger_free_gb": 1500,
+            "target_free_gb": 3000,
+        }
+    )
+    # 模拟凌晨 04:34 异步删盘前保存的过期快照：当时剩余 871.5 GiB，仍处于 triggered=True
+    plugin.save_data(
+        "last_preview",
+        {
+            "time": "2026-12-28 04:34:03",
+            "current_free_gb": 871.51,
+            "disk_source": f"本地路径 {mon_dir}",
+            "triggered": True,
+            "eligible_count": 300,
+            "eligible_gb": 3525.38,
+            "planned_count": 47,
+            "planned_free_gb": 1499.65,
+            "total_groups": 1111,
+            "reason": "剩余空间低于 1500 GiB，建议清理 47 项（预计腾出约 1499.6 GiB）",
+            "candidates": [
+                {
+                    "group_key": f"{mon_dir}/ShowA",
+                    "name": "ShowA",
+                    "sites": ["观众"],
+                    "clients": ["qb"],
+                    "torrent_count": 1,
+                    "phys_gb": 100.0,
+                    "reclaim_gb": 100.0,
+                    "min_seed_days": 90,
+                    "min_idle_days": 30,
+                    "uploaded_gb": 1.0,
+                    "planned": True,
+                    "all_dead_tracker": False,
+                }
+            ],
+        },
+    )
+
+    # 场景 1：实际磁盘已释放到 2150 GiB (2.10 TiB) -> 页面必须显示实时 2.10 TiB + 空间充足，不再显示 871.5 GiB / 预计清理 47 项 / 待清理
+    monkeypatch.setattr(
+        _shutil,
+        "disk_usage",
+        lambda _p: _shutil._ntuple_diskusage(18627 * engine.GIB, 16477 * engine.GIB, int(2150.4 * engine.GIB)),
+    )
+    pages = plugin.get_page()
+    cards = pages[0]["content"]
+    assert cards[0]["content"][0]["props"]["color"] == "teal"
+    assert cards[0]["content"][0]["content"][0]["content"][1]["text"] == "2.10 TiB"
+    assert cards[2]["content"][0]["props"]["color"] == "blue-grey"
+    assert cards[2]["content"][0]["content"][0]["content"][1]["text"] == "空间充足"
+    page_str = str(pages)
+    assert "预计清理 47 项" not in page_str
+    assert "当前空间充足" in page_str
+    assert "'text': '待清理'" not in page_str
+
+    # 场景 2：如果磁盘又跌回 900 GiB 且上次快照是空间充足 -> 必须显示实时 900.0 GiB + 告警 + 待刷新
+    plugin.save_data(
+        "last_preview",
+        {
+            "time": "2026-12-28 08:00:00",
+            "current_free_gb": 2150.0,
+            "triggered": False,
+            "eligible_count": 10,
+            "eligible_gb": 500.0,
+            "planned_count": 0,
+            "planned_free_gb": 0.0,
+            "total_groups": 100,
+            "candidates": [],
+        },
+    )
+    monkeypatch.setattr(
+        _shutil,
+        "disk_usage",
+        lambda _p: _shutil._ntuple_diskusage(18627 * engine.GIB, 17727 * engine.GIB, 900 * engine.GIB),
+    )
+    pages2 = plugin.get_page()
+    cards2 = pages2[0]["content"]
+    assert cards2[0]["content"][0]["props"]["color"] == "deep-orange"
+    assert cards2[0]["content"][0]["content"][0]["content"][1]["text"] == "900.0 GiB"
+    assert cards2[2]["content"][0]["content"][0]["content"][1]["text"] == "待刷新"
+
+
+
 
