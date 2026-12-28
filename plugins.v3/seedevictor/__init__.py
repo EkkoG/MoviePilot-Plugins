@@ -162,7 +162,7 @@ class SeedEvictor(_PluginBase):
         "自动识别跨下载器辅种，防止误删。"
     )
     plugin_icon = "qbittorrent.png"
-    plugin_version = "1.2.1"
+    plugin_version = "1.2.2"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "seedevictor_"
@@ -1254,10 +1254,10 @@ class SeedEvictor(_PluginBase):
                 "component": "VRow",
                 "props": {"class": "mb-3"},
                 "content": [
-                    self._build_stat_card("当前剩余空间", _fmt_size_gb(cur_free), free_sub, "deep-orange" if triggered else "teal"),
-                    self._build_stat_card("预计可清理", pool_val, pool_sub, "indigo"),
-                    self._build_stat_card("本次预计腾出", plan_val, plan_sub, "amber" if triggered else "blue-grey"),
-                    self._build_stat_card("累计预计腾出", _fmt_size_gb(total_freed_gb), f"已删 {len(history)} 项 · 保留 {len(protected)} 项", "green"),
+                    self._build_stat_card("当前剩余空间", _fmt_size_gb(cur_free), free_sub, "error" if triggered else "success"),
+                    self._build_stat_card("预计可清理", pool_val, pool_sub, "info"),
+                    self._build_stat_card("本次预计腾出", plan_val, plan_sub, "warning" if triggered else "secondary"),
+                    self._build_stat_card("累计预计腾出", _fmt_size_gb(total_freed_gb), f"已删 {len(history)} 项 · 保留 {len(protected)} 项", "primary"),
                 ],
             }
         ]
@@ -1383,7 +1383,7 @@ class SeedEvictor(_PluginBase):
                     ops.append(
                         {
                             "component": "VBtn",
-                            "props": {"variant": "text", "size": "x-small", "color": "deep-orange"},
+                            "props": {"variant": "text", "size": "x-small", "color": "error"},
                             "text": "立即删掉",
                             "events": {
                                 "click": {

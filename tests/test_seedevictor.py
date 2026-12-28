@@ -1580,9 +1580,9 @@ def test_get_page_reads_live_disk_space_over_stale_preview(tmp_path, monkeypatch
     )
     pages = plugin.get_page()
     cards = pages[0]["content"]
-    assert cards[0]["content"][0]["props"]["color"] == "teal"
+    assert cards[0]["content"][0]["props"]["color"] == "success"
     assert cards[0]["content"][0]["content"][0]["content"][1]["text"] == "2.10 TiB"
-    assert cards[2]["content"][0]["props"]["color"] == "blue-grey"
+    assert cards[2]["content"][0]["props"]["color"] == "secondary"
     assert cards[2]["content"][0]["content"][0]["content"][1]["text"] == "空间充足"
     page_str = str(pages)
     assert "预计清理 47 项" not in page_str
@@ -1611,8 +1611,9 @@ def test_get_page_reads_live_disk_space_over_stale_preview(tmp_path, monkeypatch
     )
     pages2 = plugin.get_page()
     cards2 = pages2[0]["content"]
-    assert cards2[0]["content"][0]["props"]["color"] == "deep-orange"
+    assert cards2[0]["content"][0]["props"]["color"] == "error"
     assert cards2[0]["content"][0]["content"][0]["content"][1]["text"] == "900.0 GiB"
+    assert cards2[2]["content"][0]["props"]["color"] == "warning"
     assert cards2[2]["content"][0]["content"][0]["content"][1]["text"] == "待刷新"
 
 
