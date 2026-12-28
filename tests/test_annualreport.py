@@ -1294,8 +1294,8 @@ def test_v140_visual_first_contrast_cards_rings_and_history_strip(tmp_path: Path
     # 5f. Version parity
     pkg_json = json.loads((_PLUGIN_DIR.parents[1] / "package.v3.json").read_text(encoding="utf-8"))
     init_src = (_PLUGIN_DIR / "__init__.py").read_text(encoding="utf-8")
-    assert pkg_json["AnnualReport"]["version"] == "1.5.0"
-    assert 'plugin_version = "1.5.0"' in init_src
+    assert pkg_json["AnnualReport"]["version"] == "1.5.1"
+    assert 'plugin_version = "1.5.1"' in init_src
     assert composer.STAGE2_PROMPT_VERSION == "mp_stage2_v2"
 
 

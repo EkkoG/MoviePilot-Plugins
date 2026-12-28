@@ -326,7 +326,7 @@ class AnnualReport(_PluginBase):
         "复用宿主 AI 编排生成管理员全局年度报告与成员独立 HTML 年鉴，支持成员自助查阅与定向推送。"
     )
     plugin_icon = "statistic.png"
-    plugin_version = "1.5.0"
+    plugin_version = "1.5.1"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG"
     plugin_config_prefix = "annualreport_"
@@ -1761,9 +1761,9 @@ class AnnualReport(_PluginBase):
                 "props": {"class": "mb-3"},
                 "content": [
                     self._build_stat_card("报告年度与片库", year_label, "primary"),
-                    self._build_stat_card("全服有效观影", hours_label, "deep-orange"),
-                    self._build_stat_card("成员独立年鉴", users_label, "indigo"),
-                    self._build_stat_card(fourth_label, fourth_val, "teal"),
+                    self._build_stat_card("全服有效观影", hours_label, "warning"),
+                    self._build_stat_card("成员独立年鉴", users_label, "info"),
+                    self._build_stat_card(fourth_label, fourth_val, "success"),
                 ],
             }
         )
@@ -1939,7 +1939,7 @@ class AnnualReport(_PluginBase):
                     chips.append(
                         {
                             "component": "VChip",
-                            "props": {"size": "x-small", "color": "teal", "variant": "tonal"},
+                            "props": {"size": "x-small", "color": "success", "variant": "tonal"},
                             "text": mp_chip_txt,
                         }
                     )
@@ -1979,7 +1979,7 @@ class AnnualReport(_PluginBase):
                             "props": {
                                 "size": "x-small",
                                 "variant": "tonal",
-                                "color": "teal",
+                                "color": "info",
                                 "rounded": "lg",
                                 "prepend-icon": "mdi-send-outline",
                             },
@@ -1999,7 +1999,7 @@ class AnnualReport(_PluginBase):
                             "props": {
                                 "size": "x-small",
                                 "variant": "tonal",
-                                "color": "teal",
+                                "color": "success",
                                 "rounded": "lg",
                                 "prepend-icon": "mdi-send-outline",
                             },

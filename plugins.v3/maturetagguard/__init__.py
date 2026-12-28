@@ -310,7 +310,7 @@ class MatureTagGuard(_PluginBase):
         "情色/血腥限制级标签，仅锁 Tags 单字段并支持白名单防重标。"
     )
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.1.0"
+    plugin_version = "1.1.1"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "maturetagguard_"
@@ -1614,13 +1614,13 @@ class MatureTagGuard(_PluginBase):
                 "component": "VRow",
                 "props": {"class": "mb-3"},
                 "content": [
-                    self._build_stat_card("已打标隐藏", f"{len(tagged_items)} 部", "deep-orange"),
-                    self._build_stat_card("已审放行", f"{clean_count} 部", "teal"),
-                    self._build_stat_card("边界待核", f"{len(borderline_items)} 部", "amber"),
+                    self._build_stat_card("已打标隐藏", f"{len(tagged_items)} 部", "error"),
+                    self._build_stat_card("已审放行", f"{clean_count} 部", "success"),
+                    self._build_stat_card("边界待核", f"{len(borderline_items)} 部", "warning"),
                     self._build_stat_card(
                         "待审队列" if pending else "白名单豁免",
                         f"{len(pending)} 部" if pending else f"{len(whitelist)} 部",
-                        "indigo",
+                        "info",
                     ),
                 ],
             }
@@ -1822,7 +1822,7 @@ class MatureTagGuard(_PluginBase):
                                 "content": [
                                     {
                                         "component": "VBtn",
-                                        "props": {"variant": "text", "size": "x-small", "color": "deep-orange"},
+                                        "props": {"variant": "text", "size": "x-small", "color": "error"},
                                         "text": "补打标签",
                                         "events": {
                                             "click": {

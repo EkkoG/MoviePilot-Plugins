@@ -434,7 +434,7 @@ class SmartDiscover(_PluginBase):
         "自动发现并订阅库外高分电影、已完结单季短剧、已看剧集下一季和系列续集（支持复用主程序 AI 终选）。"
     )
     plugin_icon = "Youtube_A.png"
-    plugin_version = "1.10.0"
+    plugin_version = "1.10.1"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "smartdiscover_"
@@ -4297,7 +4297,7 @@ class SmartDiscover(_PluginBase):
         # 2. 严格 2 枚精简徽章，绝不换行挤高卡片
         chips: List[dict] = []
         if not is_preview and status and status != "subscribed":
-            st_label, st_color = status_meta.get(status, (status, "default"))
+            st_label, st_color = status_meta.get(status, (status, "secondary"))
             chips.append(
                 {
                     "component": "VChip",
@@ -4315,7 +4315,7 @@ class SmartDiscover(_PluginBase):
             chips.append(
                 {
                     "component": "VChip",
-                    "props": {"size": "x-small", "variant": "tonal", "color": "indigo"},
+                    "props": {"size": "x-small", "variant": "tonal", "color": "info"},
                     "text": first_chip,
                 }
             )
@@ -4325,7 +4325,7 @@ class SmartDiscover(_PluginBase):
             chips.append(
                 {
                     "component": "VChip",
-                    "props": {"size": "x-small", "variant": "tonal", "color": "teal"},
+                    "props": {"size": "x-small", "variant": "tonal", "color": "success"},
                     "text": score_text,
                 }
             )
@@ -4333,7 +4333,7 @@ class SmartDiscover(_PluginBase):
             chips.append(
                 {
                     "component": "VChip",
-                    "props": {"size": "x-small", "variant": "tonal", "color": "teal"},
+                    "props": {"size": "x-small", "variant": "tonal", "color": "success"},
                     "text": channel_short,
                 }
             )
@@ -4456,12 +4456,12 @@ class SmartDiscover(_PluginBase):
                 "props": {"class": "mb-3"},
                 "content": [
                     self._build_stat_card("今日已订阅", f"{today_count} / {self._daily_limit}", "primary"),
-                    self._build_stat_card("累计淘片", f"{subscribed_total} 部", "deep-orange"),
-                    self._build_stat_card("推荐曝光中", f"{len(tag_ledger)} 部", "indigo"),
+                    self._build_stat_card("累计淘片", f"{subscribed_total} 部", "warning"),
+                    self._build_stat_card("推荐曝光中", f"{len(tag_ledger)} 部", "info"),
                     self._build_stat_card(
                         "最新预览" if preview_items else "不再推荐",
                         f"{min(4, len(preview_items))} 部" if preview_items else f"{len(ignored_keys)} 部",
-                        "teal",
+                        "success",
                     ),
                 ],
             }
