@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, datetime
+import json
+import math
 import os
 import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
@@ -2704,6 +2706,110 @@ def audit_transfer_history_rows(
     return findings
 
 
+def is_tv_or_unspecified_media_type(raw_type: Any) -> bool:
+    """判断媒体类型是否为剧集或未指定（显式为电影/音乐/合集等非剧集类型时返回 False）。"""
+    raw = str(getattr(raw_type, "value", raw_type) or "").strip()
+    if not raw:
+        return True
+    return normalize_media_type(raw) == "tv"
+
+
+def _safe_nonneg_int(value: Any, default: int = 0) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            return default
+        val = int(value)
+        return val if val >= 0 else default
+    try:
+        val = int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+    return val if val >= 0 else default
+
+
+def is_full_or_non_tv_wash_subscription(sub: Dict[str, Any]) -> bool:
+    """
+    判断订阅是否为「全集洗版 / 非剧集洗版」（应跳过追更期综艺自动排除词、合并季提示与缺集自诊）：
+      - 普通追更订阅（best_version=False）-> False（正常守护）
+      - 剧集分集洗版订阅（best_version=True 且 best_version_full=False，type 为剧集或空）-> False（兼容开启默认分集洗版的用户，照常守护）
+      - 剧集全集洗版订阅（best_version=True 且 best_version_full=True）-> True（跳过）
+      - 电影/音乐等非剧集洗版订阅（best_version=True 且 type 显式非剧集）-> True（跳过）
+    """
+    if not bool(sub.get("best_version", False)):
+        return False
+    if bool(sub.get("best_version_full", False)):
+        return True
+    return not is_tv_or_unspecified_media_type(sub.get("type"))
+
+
+def extract_downloaded_episodes_from_sub(sub: Dict[str, Any]) -> Set[int]:
+    """
+    从订阅快照的 note（已入库集号列表）与 episode_priority（分集洗版已下集号优先级表）
+    提取已经拿到至少一个版本的正整数集号集合，兼容列表/字典与 JSON 字符串格式。
+    """
+    out: Set[int] = set()
+    raw_note = sub.get("note")
+    if isinstance(raw_note, str) and raw_note.strip():
+        try:
+            raw_note = json.loads(raw_note)
+        except (ValueError, TypeError):
+            raw_note = None
+    if isinstance(raw_note, (list, tuple, set)):
+        for ep in raw_note:
+            if isinstance(ep, (bool, float)):
+                continue
+            try:
+                val = int(ep)
+            except (TypeError, ValueError):
+                continue
+            if val > 0:
+                out.add(val)
+
+    raw_ep_pri = sub.get("episode_priority")
+    if isinstance(raw_ep_pri, str) and raw_ep_pri.strip():
+        try:
+            raw_ep_pri = json.loads(raw_ep_pri)
+        except (ValueError, TypeError):
+            raw_ep_pri = None
+    if isinstance(raw_ep_pri, dict):
+        for k, v in raw_ep_pri.items():
+            if isinstance(k, (bool, float)) or isinstance(v, bool):
+                continue
+            try:
+                ep_num = int(k)
+                pri = float(v)
+            except (TypeError, ValueError):
+                continue
+            if ep_num > 0 and math.isfinite(pri) and pri > 0:
+                out.add(ep_num)
+    return out
+
+
+def compute_effective_missing_episodes(sub: Dict[str, Any], *, fallback_total: int = 0) -> int:
+    """
+    同时兼容「普通追更」与「分集洗版」的真实缺失集数估算：
+      - lack_episode 始终是真实缺集数的上界（分集洗版下含待洗集数，为 0 时说明媒体库已齐无缺集）；
+      - 当存在 note / episode_priority 记录且目标集范围有效时，取 min(lack_episode, target_cnt - dl_in_range)，
+        既避免分集洗版将「已下 1080p 等洗 4K」误算为缺集，也避免库内原本已有旧集时被局部 note 误报缺集；
+      - 两者均未提供时直接返回 lack_episode。
+    """
+    lack = _safe_nonneg_int(sub.get("lack_episode"), 0)
+    if lack <= 0:
+        return 0
+    raw_total = _safe_nonneg_int(sub.get("total_episode"), 0)
+    total_ep = raw_total if raw_total > 0 else _safe_nonneg_int(fallback_total, 0)
+    start_ep = max(1, _safe_nonneg_int(sub.get("start_episode"), 1))
+    downloaded = extract_downloaded_episodes_from_sub(sub)
+    if downloaded and total_ep >= start_ep:
+        target_cnt = total_ep - start_ep + 1
+        dl_in_range = sum(1 for ep in downloaded if start_ep <= ep <= total_ep)
+        progress_missing = max(0, target_cnt - dl_in_range)
+        return min(lack, progress_missing)
+    return lack
+
+
 def audit_subscriptions(
     subscriptions: Sequence[Dict[str, Any]],
     *,
@@ -2712,7 +2818,7 @@ def audit_subscriptions(
     variety_season_episodes_by_key: Optional[Dict[Tuple[int, int], Sequence[TmdbEpisodeInfo]]] = None,
     current_year: Optional[int] = None,
 ) -> List[SubscriptionFinding]:
-    """巡检活跃订阅：独立特效硬锁提醒、单季停播断层集数偏移提示、综艺未配非正片排除词与先导片 +1 偏移提醒。"""
+    """巡检活跃订阅：独立特效硬锁提醒、单季停播断层集数偏移提示、综艺未配非正片排除词与先导片 +1 偏移提醒（同时兼容普通订阅与分集洗版订阅）。"""
     ep_lookup = season1_episodes_by_tmdb or {}
     v_ids = variety_tmdb_ids or set()
     v_ep_lookup = variety_season_episodes_by_key or {}
@@ -2726,12 +2832,12 @@ def audit_subscriptions(
         effect = str(sub.get("effect") or "").strip()
         exclude = str(sub.get("exclude") or "").strip()
         state = str(sub.get("state") or "").strip().upper()
-        best_version = bool(sub.get("best_version", False))
-        lack_ep = int(sub.get("lack_episode") or 0)
+        pure_wash = is_full_or_non_tv_wash_subscription(sub)
+        lack_ep = compute_effective_missing_episodes(sub)
         total_ep = int(sub.get("total_episode") or 0)
         tid = extract_tmdb_id_from_record(sub)
 
-        if effect and not best_version and state not in ("S", "STOPPED"):
+        if effect and not pure_wash and state not in ("S", "STOPPED"):
             findings.append(
                 SubscriptionFinding(
                     finding_id=f"eff:{sub_id}",
@@ -2743,7 +2849,7 @@ def audit_subscriptions(
                 )
             )
 
-        if not best_version and state not in ("S", "STOPPED") and tid is not None and tid in v_ids:
+        if not pure_wash and state not in ("S", "STOPPED") and tid is not None and tid in v_ids:
             if not exclude:
                 findings.append(
                     SubscriptionFinding(
@@ -2771,7 +2877,7 @@ def audit_subscriptions(
                     )
 
         if (
-            not best_version
+            not pure_wash
             and state not in ("S", "STOPPED")
             and tid is not None
             and season == 1

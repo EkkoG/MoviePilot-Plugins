@@ -42,6 +42,7 @@ from .guard_rules import (
     build_subscription_pre_rules,
     build_variety_exclude_for_show,
     classify_variety_extra_tag,
+    compute_effective_missing_episodes,
     detect_variety_pilot_offset,
     estimate_cour_episode_offset,
     evaluate_overwrite_check,
@@ -53,7 +54,9 @@ from .guard_rules import (
     extract_variety_part_from_filename,
     fallback_simulate_mp_rule,
     has_scrapable_variety_plus_specials,
+    is_full_or_non_tv_wash_subscription,
     is_tmdb_episode_pilot,
+    is_tv_or_unspecified_media_type,
     is_variety_media,
     match_variety_episode_by_date,
     match_variety_plus_special_episode,
@@ -407,7 +410,7 @@ class LibraryGuard(_PluginBase):
         "自动刷新被覆盖的 .strm 媒体信息，定时巡检跨季与杜比视界 P5。"
     )
     plugin_icon = "Emby_A.png"
-    plugin_version = "2.2.0"
+    plugin_version = "2.2.1"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "libraryguard_"
@@ -1408,8 +1411,7 @@ class LibraryGuard(_PluginBase):
             return {"updated": False, "reason": "订阅编号无效"}
         if str(sub.get("state") or "").strip().upper() in ("S", "STOPPED"):
             return {"updated": False, "reason": "订阅已停止"}
-        mtype = normalize_media_type(sub.get("type"))
-        if mtype and mtype != "tv":
+        if not is_tv_or_unspecified_media_type(sub.get("type")):
             return {"updated": False, "reason": "非剧集订阅"}
         tid = extract_tmdb_id_from_record(sub)
         season = parse_season_number(sub.get("season"))
@@ -1437,7 +1439,7 @@ class LibraryGuard(_PluginBase):
         if (
             active_cfg.enable_variety_guard
             and is_variety
-            and not sub.get("best_version")
+            and not is_full_or_non_tv_wash_subscription(sub)
             and not str(sub.get("exclude") or "").strip()
         ):
             s0_eps = self._get_tmdb_episodes_cached(tid, 0)
@@ -3490,9 +3492,9 @@ class LibraryGuard(_PluginBase):
                 if (
                     cfg.enable_variety_guard
                     and tid is not None
-                    and not s.get("best_version")
+                    and not is_full_or_non_tv_wash_subscription(s)
                     and str(s.get("state") or "").strip().upper() not in ("S", "STOPPED")
-                    and normalize_media_type(s.get("type")) in ("", "tv")
+                    and is_tv_or_unspecified_media_type(s.get("type"))
                 ):
                     if tid in variety_tids or self._is_variety_tmdb_cached(tid, category=str(s.get("media_category") or "")):
                         variety_tids.add(tid)
@@ -3502,10 +3504,10 @@ class LibraryGuard(_PluginBase):
                                 variety_sub_ep_map[(tid, s_season)] = v_eps
                 if (
                     tid is not None
-                    and not s.get("best_version")
+                    and not is_full_or_non_tv_wash_subscription(s)
                     and str(s.get("state") or "").strip().upper() not in ("S", "STOPPED")
                     and s_season == 1
-                    and int(s.get("lack_episode") or 0) > 0
+                    and compute_effective_missing_episodes(s) > 0
                     and int(s.get("total_episode") or 0) >= 20
                     and tid not in sub_ep_map
                 ):
@@ -3666,8 +3668,12 @@ class LibraryGuard(_PluginBase):
             "media_category": _field_of(s, "media_category"),
             "state": _field_of(s, "state"),
             "best_version": bool(_field_of(s, "best_version")),
+            "best_version_full": bool(_field_of(s, "best_version_full")),
+            "start_episode": _field_of(s, "start_episode"),
             "lack_episode": _field_of(s, "lack_episode"),
             "total_episode": _field_of(s, "total_episode"),
+            "note": _field_of(s, "note"),
+            "episode_priority": _field_of(s, "episode_priority"),
             "custom_words": _field_of(s, "custom_words"),
             "media_source": _field_of(s, "media_source"),
             "media_id": _field_of(s, "media_id"),
@@ -3914,9 +3920,9 @@ class LibraryGuard(_PluginBase):
                     tid is not None
                     and season is not None
                     and season >= 1
-                    and not s.get("best_version")
+                    and not is_full_or_non_tv_wash_subscription(s)
                     and str(s.get("state") or "").strip().upper() not in ("S", "STOPPED")
-                    and normalize_media_type(s.get("type")) in ("", "tv")
+                    and is_tv_or_unspecified_media_type(s.get("type"))
                 ):
                     if self._is_variety_tmdb_cached(tid, category=str(s.get("media_category") or "")):
                         variety_tids.add(tid)

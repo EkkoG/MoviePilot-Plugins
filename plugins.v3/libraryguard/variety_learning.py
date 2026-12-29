@@ -13,12 +13,16 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from .guard_rules import (
     TmdbEpisodeInfo,
     classify_variety_extra_tag,
+    compute_effective_missing_episodes,
     detect_tmdb_variety_split_strategy,
     detect_variety_pilot_offset,
     extract_air_date_from_filename,
+    extract_downloaded_episodes_from_sub,
     extract_tmdb_id_from_record,
     extract_variety_part_from_filename,
     has_scrapable_variety_plus_specials,
+    is_full_or_non_tv_wash_subscription,
+    is_tv_or_unspecified_media_type,
     normalize_media_type,
     parse_season_number,
     sanitize_secret_text,
@@ -723,12 +727,9 @@ def find_overdue_variety_subscriptions(
 
     for sub in subscriptions:
         state = str(sub.get("state") or "").strip().upper()
-        if state in ("S", "STOPPED") or sub.get("best_version"):
+        if state in ("S", "STOPPED") or is_full_or_non_tv_wash_subscription(sub):
             continue
-        if normalize_media_type(sub.get("type")) not in ("", "tv"):
-            continue
-        lack = int(sub.get("lack_episode") or 0)
-        if lack <= 0:
+        if not is_tv_or_unspecified_media_type(sub.get("type")):
             continue
         sub_id = int(sub.get("id") or 0)
         tid = extract_tmdb_id_from_record(sub)
@@ -739,9 +740,33 @@ def find_overdue_variety_subscriptions(
             continue
 
         eps = episodes_by_key.get((tid, season)) or ()
+        raw_total = sub.get("total_episode")
+        try:
+            parsed_total = int(raw_total) if raw_total is not None and not isinstance(raw_total, bool) else 0
+        except (TypeError, ValueError):
+            parsed_total = 0
+        max_tmdb_ep = max((ep.episode_number for ep in eps if ep.episode_number > 0), default=0)
+        total_ep = parsed_total if parsed_total > 0 else max(len(eps), max_tmdb_ep)
+        try:
+            raw_start = sub.get("start_episode")
+            start_ep = max(1, int(raw_start) if raw_start is not None and not isinstance(raw_start, bool) else 1)
+        except (TypeError, ValueError):
+            start_ep = 1
+        if total_ep < start_ep and max_tmdb_ep >= start_ep:
+            total_ep = max_tmdb_ep
+
+        raw_lack = sub.get("lack_episode")
+        try:
+            raw_lack_int = max(0, int(raw_lack) if raw_lack is not None and not isinstance(raw_lack, bool) else 0)
+        except (TypeError, ValueError):
+            raw_lack_int = 0
+        lack = compute_effective_missing_episodes(sub, fallback_total=total_ep)
+        if lack <= 0:
+            continue
+
         aired_eps: List[Tuple[date, int]] = []
         for ep in eps:
-            if ep.episode_number <= 0 or not ep.air_date:
+            if ep.episode_number < start_ep or not ep.air_date:
                 continue
             try:
                 y, mo, d = (int(x) for x in str(ep.air_date)[:10].split("-"))
@@ -753,13 +778,34 @@ def find_overdue_variety_subscriptions(
         if not aired_eps:
             continue
         aired_eps.sort()
-        # 仅当已播集数 > 已下载集数（total - lack），说明确实存在「已播但未下到」的缺口
-        total_ep = int(sub.get("total_episode") or len(eps) or 0)
-        downloaded_approx = max(0, total_ep - lack)
-        if len(aired_eps) <= downloaded_approx:
-            continue
 
-        overdue_nums = tuple(ep_no for _d, ep_no in aired_eps[-min(6, len(aired_eps)) :])
+        downloaded_eps = extract_downloaded_episodes_from_sub(sub)
+        target_span = max(0, total_ep - start_ep + 1) if total_ep >= start_ep else 0
+        if downloaded_eps:
+            missing_aired = [(ad, ep_num) for ad, ep_num in aired_eps if ep_num not in downloaded_eps]
+            if not missing_aired:
+                # 所有已播集均已拿到至少一个版本（如分集洗版已下 1080p 等洗 4K），绝不误报缺集
+                continue
+            dl_in_range = (
+                sum(1 for ep_num in downloaded_eps if start_ep <= ep_num <= total_ep)
+                if total_ep >= start_ep
+                else 0
+            )
+            progress_missing = max(0, target_span - dl_in_range)
+            # 若 raw_lack < progress_missing，说明部分不在 note 中的老集已预先存在于媒体库，须按 raw_lack 防误报
+            if target_span > 0 and raw_lack_int < progress_missing:
+                dl_from_lack = max(0, target_span - raw_lack_int)
+                if len(aired_eps) <= dl_from_lack:
+                    continue
+            overdue_nums = tuple(ep_no for _d, ep_no in missing_aired[-min(6, len(missing_aired)) :])
+            latest_ad = missing_aired[-1][0]
+        else:
+            dl_from_lack = max(0, target_span - lack) if target_span > 0 else 0
+            if len(aired_eps) <= dl_from_lack:
+                continue
+            overdue_nums = tuple(ep_no for _d, ep_no in aired_eps[-min(6, len(aired_eps)) :])
+            latest_ad = aired_eps[-1][0]
+
         out.append(
             OverdueVarietySub(
                 sub_id=sub_id,
@@ -768,7 +814,7 @@ def find_overdue_variety_subscriptions(
                 season=season,
                 lack_episode=lack,
                 overdue_episodes=overdue_nums,
-                latest_aired_date=aired_eps[-1][0].isoformat(),
+                latest_aired_date=latest_ad.isoformat(),
             )
         )
     return out

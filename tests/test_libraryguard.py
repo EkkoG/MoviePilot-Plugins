@@ -2322,6 +2322,158 @@ def test_v22_end_to_end_self_learning_log_diagnosis_and_whitelist_rollback(tmp_p
         assert rs_chain.updated_contexts == [ctx_kept_by_upstream]
 
 
+def test_v221_episode_wash_dual_mode_compatibility():
+    # 1) 分类矩阵：普通订阅 / 剧集分集洗版 -> 正常守护；全集洗版 / 电影洗版 / 音乐洗版 -> 跳过追更期检查
+    sub_normal = {"id": 1, "name": "普通综艺", "type": "电视剧", "season": 1, "state": "R", "best_version": False, "best_version_full": False, "media_source": "themoviedb", "media_id": "257161", "total_episode": 10, "lack_episode": 5, "exclude": ""}
+    sub_ep_wash = {"id": 2, "name": "分集洗版综艺", "type": "电视剧", "season": 1, "state": "R", "best_version": True, "best_version_full": False, "media_source": "themoviedb", "media_id": "257161", "total_episode": 10, "lack_episode": 10, "note": [1, 2, 3], "episode_priority": {"1": 80, "2": 80, "3": 80}, "exclude": ""}
+    sub_ep_wash_all_dl = {"id": 3, "name": "分集洗版已播全下", "type": "电视剧", "season": 1, "state": "R", "best_version": True, "best_version_full": False, "media_source": "themoviedb", "media_id": "257161", "total_episode": 10, "lack_episode": 10, "note": "[1, 2, 3, 4, 5]", "episode_priority": '{"1": 80, "2": 80, "3": 80, "4": 80, "5": 80}', "exclude": "纯享"}
+    sub_full_wash = {"id": 4, "name": "全集洗版综艺", "type": "电视剧", "season": 1, "state": "R", "best_version": True, "best_version_full": True, "media_source": "themoviedb", "media_id": "257161", "total_episode": 10, "lack_episode": 10, "exclude": ""}
+    sub_movie_wash = {"id": 5, "name": "电影洗版", "type": "电影", "season": None, "state": "R", "best_version": True, "best_version_full": False, "effect": "DV"}
+    sub_music_wash = {"id": 6, "name": "音乐洗版", "type": "音乐", "season": None, "state": "R", "best_version": True, "best_version_full": False, "effect": "Dolby Atmos"}
+    sub_ep_wash_done_partial_note = {"id": 7, "name": "库内已有前8集", "type": "电视剧", "season": 1, "state": "R", "best_version": True, "best_version_full": False, "media_source": "themoviedb", "media_id": "257161", "total_episode": 10, "lack_episode": 0, "note": [9, 10], "exclude": "纯享"}
+    sub_ep_wash_preexist = {"id": 8, "name": "库内已有前7集缺2集", "type": "电视剧", "season": 1, "state": "R", "best_version": True, "best_version_full": False, "media_source": "themoviedb", "media_id": "257161", "total_episode": 10, "lack_episode": 2, "note": [9], "exclude": "纯享"}
+    sub_ep_wash_pilot_gap = {"id": 9, "name": "先导占坑缺E01", "type": "电视剧", "season": 1, "state": "R", "best_version": True, "best_version_full": False, "media_source": "themoviedb", "media_id": "257161", "total_episode": 10, "lack_episode": 10, "note": [2, 3, 4, 5], "exclude": "纯享"}
+    sub_legacy_no_full = {"id": 10, "name": "旧宿主无full字段", "type": "电视剧", "season": 1, "state": "R", "best_version": True}
+
+    assert guard_rules.is_full_or_non_tv_wash_subscription(sub_normal) is False
+    assert guard_rules.is_full_or_non_tv_wash_subscription(sub_ep_wash) is False
+    assert guard_rules.is_full_or_non_tv_wash_subscription(sub_legacy_no_full) is False
+    assert guard_rules.is_full_or_non_tv_wash_subscription(sub_full_wash) is True
+    assert guard_rules.is_full_or_non_tv_wash_subscription(sub_movie_wash) is True
+    assert guard_rules.is_full_or_non_tv_wash_subscription(sub_music_wash) is True
+
+    # 2) compute_effective_missing_episodes 与畸形输入防护
+    assert guard_rules.compute_effective_missing_episodes(sub_ep_wash_done_partial_note) == 0
+    assert guard_rules.compute_effective_missing_episodes(sub_ep_wash_preexist) == 2
+    assert guard_rules.compute_effective_missing_episodes({"best_version": True, "total_episode": -1, "lack_episode": "bad", "start_episode": "x"}) == 0
+    assert guard_rules.extract_downloaded_episodes_from_sub(
+        {"note": [1, 1.9, True, -2, {"a": 1}, "3"], "episode_priority": {True: 90, "2": 0, "4": "inf", "5": "80", "6": None}}
+    ) == {1, 3, 5}
+
+    # 3) audit_subscriptions：普通与分集洗版均检出 variety_missing_exclude，全集洗版/电影洗版/音乐洗版均跳过
+    findings = guard_rules.audit_subscriptions(
+        [sub_normal, sub_ep_wash, sub_full_wash, sub_movie_wash, sub_music_wash],
+        variety_tmdb_ids={257161},
+    )
+    f_ids = {f.finding_id for f in findings}
+    assert "vex_sub:1" in f_ids
+    assert "vex_sub:2" in f_ids
+    assert "vex_sub:4" not in f_ids
+    assert "eff:5" not in f_ids
+    assert "eff:6" not in f_ids
+
+    # 4) find_overdue_variety_subscriptions：已播 5 集（1..5）
+    #   - sub_normal（缺5集，已下5集）-> 不缺
+    #   - sub_ep_wash（note 只有 1..3，缺 E04/E05）-> 命中且仅报 (4, 5)
+    #   - sub_ep_wash_all_dl（lack=10 但 note/ep_pri 已有 1..5）-> 绝不误报
+    #   - sub_ep_wash_done_partial_note（lack=0, note=[9,10]）-> 绝不误报
+    #   - sub_ep_wash_preexist（lack=2, note=[9]，前 7 集在库里）-> 绝不误报
+    #   - sub_ep_wash_pilot_gap（note=[2,3,4,5]，E01 真缺且未播 E05 占坑）-> 命中且报 (1,)
+    #   - sub_full_wash -> 跳过
+    eps_5_aired = [
+        guard_rules.TmdbEpisodeInfo(episode_number=i, air_date=f"2026-11-{i:02d}", name=f"第{i}期")
+        for i in range(1, 6)
+    ] + [
+        guard_rules.TmdbEpisodeInfo(episode_number=i, air_date=f"2027-02-{i:02d}", name=f"第{i}期")
+        for i in range(6, 11)
+    ]
+    from datetime import date as _date
+
+    overdue = variety_learning.find_overdue_variety_subscriptions(
+        [
+            sub_normal,
+            sub_ep_wash,
+            sub_ep_wash_all_dl,
+            sub_full_wash,
+            sub_ep_wash_done_partial_note,
+            sub_ep_wash_preexist,
+            sub_ep_wash_pilot_gap,
+        ],
+        variety_tmdb_ids={257161},
+        episodes_by_key={(257161, 1): eps_5_aired},
+        today=_date(2026, 12, 29),
+    )
+    by_id = {o.sub_id: o for o in overdue}
+    assert set(by_id.keys()) == {2, 9}
+    assert by_id[2].lack_episode == 7
+    assert by_id[2].overdue_episodes == (4, 5)
+    assert by_id[9].overdue_episodes == (1,)
+
+    # start_episode > 1 且 total_episode 过期小于 start_episode 时不误算 start_episode 之前的集
+    sub_start6 = {
+        "id": 11,
+        "name": "中段追更",
+        "type": "电视剧",
+        "season": 1,
+        "state": "R",
+        "best_version": True,
+        "best_version_full": False,
+        "media_source": "themoviedb",
+        "media_id": "257161",
+        "start_episode": 6,
+        "total_episode": 5,
+        "lack_episode": 5,
+        "note": [1, 2, 3],
+    }
+    eps_10_aired = [
+        guard_rules.TmdbEpisodeInfo(episode_number=i, air_date=f"2026-11-{i:02d}", name=f"第{i}期")
+        for i in range(1, 11)
+    ]
+    ov_start6 = variety_learning.find_overdue_variety_subscriptions(
+        [sub_start6],
+        variety_tmdb_ids={257161},
+        episodes_by_key={(257161, 1): eps_10_aired},
+        today=_date(2026, 12, 29),
+    )
+    assert len(ov_start6) == 1 and ov_start6[0].overdue_episodes == (6, 7, 8, 9, 10)
+
+    # 5) _normalize_sub_row 与 preprovision_subscription：保留 best_version_full/note/episode_priority；分集洗版写入排除词，全集洗版不写入
+    _mod, PluginCls, _FakeEvent, _FakeMSH = _load_plugin_class()
+    norm = PluginCls._normalize_sub_row(
+        SimpleNamespace(
+            id=2,
+            name="分集洗版综艺",
+            type="电视剧",
+            season=1,
+            best_version=1,
+            best_version_full=0,
+            start_episode=1,
+            note=[1, 2],
+            episode_priority={"1": 80},
+            lack_episode=8,
+            total_episode=10,
+            media_source="themoviedb",
+            media_id="257161",
+        )
+    )
+    assert norm["best_version"] is True and norm["best_version_full"] is False
+    assert norm["note"] == [1, 2] and norm["episode_priority"] == {"1": 80}
+
+    plugin = PluginCls()
+    plugin.init_plugin({"enabled": True, "enable_variety_guard": True, "enable_subscribe_prerule": False, "notify": False})
+    written_ex = {}
+
+    def _fake_upd(sid, val, **kw):
+        written_ex[sid] = val
+        return True
+
+    with (
+        patch.object(plugin, "_get_tmdb_seasons_cached", return_value=[guard_rules.TmdbSeasonInfo(season_number=1, episode_count=10, air_year=2026)]),
+        patch.object(plugin, "_fetch_tmdb_tv_info", return_value={"name": "喜人奇妙夜", "genres": [{"id": 10764}]}),
+        patch.object(plugin, "_get_tmdb_episodes_cached", return_value=[]),
+        patch.object(plugin, "_get_default_subscribe_exclude", return_value=""),
+        patch.object(plugin, "_update_subscribe_exclude", side_effect=_fake_upd),
+    ):
+        r_ep = plugin.preprovision_subscription(sub_ep_wash)
+        r_full = plugin.preprovision_subscription(sub_full_wash)
+        r_music = plugin.preprovision_subscription(sub_music_wash)
+    assert r_ep.get("variety_exclude_applied") is True
+    assert 2 in written_ex and "纯享" in written_ex[2]
+    assert r_full.get("variety_exclude_applied") is not True
+    assert r_music.get("updated") is False
+    assert 4 not in written_ex
+
+
 
 
 
