@@ -1,4 +1,4 @@
-"""媒体库守护核心纯逻辑：搜索订阅预配识别词、下载预检、同步整理/覆写拦截、TMDB 分段偏移计算、四层实测校验与跨季/订阅巡检。"""
+"""媒体库守护核心纯逻辑：搜索订阅预配识别词、综艺专项护栏、下载预检、同步整理/覆写拦截、TMDB 分段偏移计算、四层实测校验与健康巡检。"""
 
 from __future__ import annotations
 
@@ -84,6 +84,80 @@ _RE_HDR_COMPAT = re.compile(
 )
 _RE_DV = re.compile(r"(?<![A-Za-z0-9])(?:Dolby[\s.]?Vision|DoVi|DV)(?![A-Za-z0-9])", re.IGNORECASE)
 _RE_SDR = re.compile(r"(?<![A-Za-z0-9])SDR(?![A-Za-z0-9])", re.IGNORECASE)
+
+# 综艺专项识别与过滤常量（TMDB 10764=真人秀/Reality，10767=脱口秀/Talk）
+VARIETY_GENRE_IDS = frozenset({10764, 10767})
+_VARIETY_CATEGORY_KEYWORDS = ("综艺", "綜藝", "真人秀", "脱口秀", "脫口秀", "reality", "talk")
+_VARIETY_EXTRA_CN_PAIRS: Tuple[Tuple[str, ...], ...] = (
+    ("纯享", "純享"),
+    ("加更",),
+    ("花絮",),
+    ("先导", "先導"),
+    ("预告", "預告"),
+    ("番外",),
+    ("衍生",),
+    ("未播",),
+    ("精编", "精編"),
+    ("幕后", "幕後"),
+    ("陪看",),
+    ("超前营业", "超前營業"),
+    ("超前聚会", "超前聚會"),
+    ("直拍",),
+    ("特辑", "特輯"),
+    ("抢先看", "搶先看"),
+    ("售后", "售後"),
+    ("直播版",),
+    ("特别企划", "特別企劃"),
+)
+_VARIETY_EXTRA_CN_TOKENS: Tuple[str, ...] = tuple(tok for grp in _VARIETY_EXTRA_CN_PAIRS for tok in grp)
+_VARIETY_EXTRA_EN_TOKENS: Tuple[str, ...] = (
+    "Pure",
+    "Plus",
+    "Extras",
+    "Extra",
+    "Featurettes",
+    "Featurette",
+    "Trailers",
+    "Trailer",
+    "Bonus",
+    "Behind.The.Scenes",
+    "Preview",
+    "Pilot",
+    "Aftershow",
+    "Spinoff",
+    "Recap",
+)
+_RE_STREAMING_PLUS_BRANDS = re.compile(
+    r"(?<![A-Za-z0-9])(?:HDR10|Dolby[\s._-]*Digital|Digital|DD|DTS|Disney|Paramount|Apple[\s._-]*TV|Discovery|ESPN|BET|AMC|MGM|MGTV|Mango)[\s._-]*Plus(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_RE_VARIETY_MAIN_OVERRIDE = re.compile(r"(?<!非)正片")
+_RE_CALENDAR_DATE = re.compile(r"(?<![A-Za-z0-9])(19\d{2}|20[0-3]\d)(?P<dsep>[._-]?)([01]\d)(?P=dsep)([0-3]\d)(?![A-Za-z0-9])")
+_RE_VARIETY_PART_CN_PERIOD = re.compile(
+    r"第\s*(\d{1,3})\s*[期集话話]\s*[.\s_(\[【（-]*([上中下])(?:[集部篇])?(?![\u4e00-\u9fff0-9])"
+)
+_RE_VARIETY_PART_EP_CN = re.compile(
+    r"(?<![A-Za-z0-9])(?:S\d{1,2})?E(?:P)?(\d{1,3})[.\s_(\[【（-]*([上中下])(?:[集部篇])?(?![\u4e00-\u9fff0-9])",
+    re.IGNORECASE,
+)
+_RE_VARIETY_PART_EP_EN = re.compile(
+    r"(?<![A-Za-z0-9])(?:S\d{1,2})?E(?:P)?(\d{1,3})[.\s_-]*(?:Part|Pt)[.\s_-]*0?([1-3])(?![0-9A-Za-z])",
+    re.IGNORECASE,
+)
+_RE_VARIETY_PART_EP_AB = re.compile(
+    r"(?<![A-Za-z0-9])(?:S\d{1,2})?E(?:P)?(\d{1,3})([AB])(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_RE_VARIETY_PART_DATE = re.compile(
+    r"(?<![A-Za-z0-9])(?:19\d{2}|20[0-3]\d)(?P<dsep>[._-]?)([01]\d)(?P=dsep)([0-3]\d)[.\s_(\[【（-]*(?:(?P<cn>[上中下])|(?:Part|Pt)[.\s_-]*0?(?P<en>[1-3]))(?![0-9A-Za-z\u4e00-\u9fff])",
+    re.IGNORECASE,
+)
+_RE_TMDB_SPLIT_UPPER = re.compile(r"(?:[（(\[【\s._-]|第\s*\d+\s*[期集])[上](?:[集部篇）)\]】\s._\-:：]|$)|(?<![A-Za-z0-9])Part[\s._-]*0?1(?![0-9])", re.IGNORECASE)
+_RE_TMDB_SPLIT_LOWER = re.compile(r"(?:[（(\[【\s._-]|第\s*\d+\s*[期集])[下](?:[集部篇）)\]】\s._\-:：]|$)|(?<![A-Za-z0-9])Part[\s._-]*0?2(?![0-9])", re.IGNORECASE)
+_RE_TMDB_PILOT_TITLE = re.compile(r"先导|先導|超前|序章|第\s*0\s*[期集]|EP\s*00\b|\bPilot\b", re.IGNORECASE)
+_RE_TMDB_EP1_TITLE = re.compile(r"第\s*(?:0?1|一)\s*[期集]|(?<![A-Za-z0-9])E(?:P)?0?1(?![0-9])", re.IGNORECASE)
+_RE_TMDB_PLUS_TITLE = re.compile(r"加更|加长|加長|(?<![A-Za-z0-9])Plus(?![A-Za-z0-9])", re.IGNORECASE)
+_RE_LEADING_GLOBAL_FLAGS = re.compile(r"^\(\?([aiLmsux]+)\)(.*)$", re.DOTALL)
 
 
 def sanitize_secret_text(text: str, extra_secrets: Sequence[str] = ()) -> str:
@@ -318,6 +392,7 @@ class GuardConfig:
     enable_transfer_guard: bool = True
     enable_overwrite_guard: bool = True
     enable_subscribe_prerule: bool = True
+    enable_variety_guard: bool = True
     auto_pause_mismatch: bool = True
     auto_apply_rules: bool = True
     auto_retransfer_healed: bool = True
@@ -367,6 +442,8 @@ class TorrentCandidate:
     meta_year: Optional[int] = None
     episodes: Tuple[int, ...] = ()
     applied_words: Tuple[str, ...] = ()
+    is_variety: bool = False
+    media_alt_titles: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -466,6 +543,439 @@ class QualityProfile:
     dynamic_range: str  # "hdr_compat" | "dv_p5" | "sdr" | "unknown"
 
 
+@dataclass(frozen=True)
+class VarietyPartHint:
+    period_num: Optional[int]
+    part_index: int  # 1, 2, or 3
+    part_label: str  # "Part1" | "Part2" | "Part3"
+    raw_token: str
+
+
+# ------------------------------------------------------------------
+# 0.5 综艺专项识别、非正片过滤、日期映射与上下集拆分策略
+# ------------------------------------------------------------------
+
+
+def is_variety_media(
+    *,
+    genre_ids: Sequence[Any] = (),
+    category: str = "",
+    tmdb_info: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """判断剧集是否为综艺/真人秀/脱口秀（仅依 TMDB genre_ids 10764/10767 或宿主明确分类，避免误伤常规剧/纪录片）。"""
+    ids: Set[int] = set()
+    for g in genre_ids or ():
+        try:
+            ids.add(int(g))
+        except (TypeError, ValueError):
+            pass
+    if isinstance(tmdb_info, dict):
+        for g in tmdb_info.get("genre_ids") or ():
+            try:
+                ids.add(int(g))
+            except (TypeError, ValueError):
+                pass
+        for g in tmdb_info.get("genres") or ():
+            if isinstance(g, dict) and g.get("id") is not None:
+                try:
+                    ids.add(int(g["id"]))
+                except (TypeError, ValueError):
+                    pass
+    if ids & VARIETY_GENRE_IDS:
+        return True
+    cat_l = str(category or "").strip().lower()
+    if cat_l and any(k in cat_l for k in _VARIETY_CATEGORY_KEYWORDS):
+        return True
+    return False
+
+
+def classify_variety_extra_tag(
+    text: str,
+    *,
+    show_titles: Sequence[str] = (),
+    allow_main_override: bool = True,
+) -> str:
+    """
+    判断综艺文件名/种子标题是否属于非正片（纯享/加更/花絮/先导/衍生/陪看/彩蛋等）。
+    自动剥离节目本身片名与 Disney+/Paramount+/AppleTV+ 等流媒体厂牌，避免自撞与误伤。
+    命中返回具体标签，正片返回空串。
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    cleaned = raw
+    for title in show_titles:
+        t = str(title or "").strip()
+        if len(t) >= 2:
+            cleaned = re.sub(re.escape(t), " ", cleaned, flags=re.IGNORECASE)
+    if allow_main_override and _RE_VARIETY_MAIN_OVERRIDE.search(cleaned):
+        return ""
+    cleaned_no_brands = _RE_STREAMING_PLUS_BRANDS.sub(" ", cleaned)
+
+    for tok in _VARIETY_EXTRA_CN_TOKENS:
+        if tok in cleaned_no_brands:
+            return tok
+
+    for tok in _VARIETY_EXTRA_EN_TOKENS:
+        pat = re.escape(tok).replace(r"\.", r"[\s._-]+")
+        if re.search(rf"(?<![A-Za-z0-9]){pat}(?![A-Za-z0-9])", cleaned_no_brands, re.IGNORECASE):
+            return tok
+    return ""
+
+
+def _wrap_regex_branch(pattern: str) -> str:
+    """将正则分支安全包装为非捕获组，自动把行首全局标志 (?i) 转换为局部作用域 (?i:...) 防止 Python 3.11+ 报错。"""
+    p = str(pattern or "").strip()
+    if not p:
+        return ""
+    m = _RE_LEADING_GLOBAL_FLAGS.match(p)
+    if m:
+        return f"(?{m.group(1)}:{m.group(2)})"
+    return f"(?:{p})"
+
+
+def has_scrapable_variety_plus_specials(
+    s0_episodes: Sequence[TmdbEpisodeInfo],
+    *,
+    season_number: Optional[int] = None,
+) -> bool:
+    """
+    判断 TMDB Season 0（特别篇）是否持续维护了该综艺的「加更/Plus」词条（可正常刮削入库）：
+      - 若指定季号在 S00 中已有 >= 2 条「第N季...加更/Plus」，或 S00 累计 >= 3 条「加更/Plus」，判定为可正常刮削；
+      - 否则判定为不可稳定刮削，订阅阶段继续排除加更避免污染或无元数据。
+    """
+    if not s0_episodes:
+        return False
+    plus_eps = [e for e in s0_episodes if e.name and _RE_TMDB_PLUS_TITLE.search(e.name)]
+    if len(plus_eps) >= 3:
+        return True
+    if season_number is not None and season_number >= 1:
+        s_pat = re.compile(rf"第\s*0?{int(season_number)}\s*季|(?<![A-Za-z0-9])S0?{int(season_number)}(?![0-9])", re.IGNORECASE)
+        season_hits = [e for e in plus_eps if s_pat.search(e.name)]
+        if len(season_hits) >= 2:
+            return True
+    return False
+
+
+def match_variety_plus_special_episode(
+    filename: str,
+    *,
+    season_number: int,
+    episode_number: Optional[int],
+    s0_episodes: Sequence[TmdbEpisodeInfo],
+    file_date: Optional[date] = None,
+) -> Optional[TmdbEpisodeInfo]:
+    """
+    当综艺「加更/Plus」文件误入正片季时，尝试在 TMDB Season 0 中寻找唯一对应的加更特别篇用于安全改道入库：
+      1. 优先按文件名播出日期在 S00 加更条目中精确唯一匹配；
+      2. 次选按「第{season}季 + 第{episode}期 + 加更」唯一匹配（出现多条如「加更」与「还有加更」时不瞎猜，返回 None 保持拦截）。
+    """
+    if not s0_episodes or season_number <= 0:
+        return None
+    plus_eps = [e for e in s0_episodes if e.episode_number > 0 and e.name and _RE_TMDB_PLUS_TITLE.search(e.name)]
+    if not plus_eps:
+        return None
+
+    eff_date = file_date or extract_air_date_from_filename(filename)
+    if eff_date is not None:
+        matched = match_variety_episode_by_date(eff_date, plus_eps, max_day_diff=0)
+        if matched is not None:
+            return matched
+
+    if episode_number is not None and episode_number > 0:
+        s_pat = re.compile(rf"第\s*0?{int(season_number)}\s*季|(?<![A-Za-z0-9])S0?{int(season_number)}(?![0-9])", re.IGNORECASE)
+        e_pat = re.compile(rf"第\s*0?{int(episode_number)}\s*[期集]|(?<![A-Za-z0-9])E(?:P)?0?{int(episode_number)}(?![0-9])", re.IGNORECASE)
+        hits = [e for e in plus_eps if s_pat.search(e.name) and e_pat.search(e.name)]
+        if len(hits) == 1:
+            return hits[0]
+    return None
+
+
+def build_variety_exclude_for_show(
+    *,
+    cn_title: str = "",
+    en_title: str = "",
+    existing_default_exclude: str = "",
+    allow_plus: bool = False,
+) -> str:
+    """
+    为综艺订阅生成防误伤的非正片排除正则：
+      - 自动剔除出现在该综艺自身中英文片名里的词（含简繁成对与分隔符归一化），绝不屏蔽自己；
+      - 当 allow_plus=True（TMDB Season 0 持续维护了加更可正常刮削）时放行「加更/Plus」；
+      - Plus 词前加流媒体厂牌与音视频编码负向回顾，不误杀 HDR10.Plus / Dolby.Digital.Plus / Disney.Plus 等；
+      - 若宿主配置了全局默认订阅排除词，安全转换行首全局标志并合并保留，返回前用 re.compile 校验。
+    """
+    cn_l = str(cn_title or "").strip()
+    en_norm = re.sub(r"[\s._-]+", " ", str(en_title or "").strip()).lower()
+
+    cn_kept: List[str] = []
+    for grp in _VARIETY_EXTRA_CN_PAIRS:
+        if allow_plus and "加更" in grp:
+            continue
+        if any(tok in cn_l for tok in grp):
+            continue
+        cn_kept.extend(grp)
+
+    en_kept: List[str] = []
+    for tok in _VARIETY_EXTRA_EN_TOKENS:
+        if allow_plus and tok == "Plus":
+            continue
+        tok_plain = tok.replace(".", " ").lower()
+        if tok_plain in en_norm:
+            continue
+        if tok == "Plus":
+            en_kept.append(
+                r"(?<!HDR10.)(?<!Digital.)(?<!DD.)(?<!DTS.)(?<!Disney.)(?<!Paramount.)"
+                r"(?<!TV.)(?<!Discovery.)(?<!ESPN.)(?<!BET.)(?<!AMC.)(?<!MGM.)Plus"
+            )
+        else:
+            en_kept.append(re.escape(tok).replace(r"\.", r"[\s._-]+"))
+
+    parts: List[str] = []
+    if cn_kept:
+        parts.append("|".join(cn_kept))
+    if en_kept:
+        parts.append(rf"(?i:(?<![A-Za-z0-9])(?:{'|'.join(en_kept)})(?![A-Za-z0-9]))")
+    variety_regex = "|".join(parts)
+    if not variety_regex:
+        return str(existing_default_exclude or "").strip()
+
+    default_ex = str(existing_default_exclude or "").strip()
+    if default_ex:
+        if variety_regex in default_ex:
+            return default_ex
+        merged = f"{_wrap_regex_branch(default_ex)}|(?:{variety_regex})"
+        try:
+            re.compile(merged, re.IGNORECASE)
+            return merged
+        except re.error:
+            pass
+    try:
+        re.compile(variety_regex, re.IGNORECASE)
+        return variety_regex
+    except re.error:
+        return default_ex
+
+
+def extract_air_date_from_filename(text: str) -> Optional[date]:
+    """从综艺文件名提取完整播出日期（YYYYMMDD / YYYY-MM-DD / YYYY.MM.DD，要求分隔符一致且不误匹配 2025.0720p 或哈希）。"""
+    s = str(text or "")
+    for m in _RE_CALENDAR_DATE.finditer(s):
+        y, mo, d = int(m.group(1)), int(m.group(3)), int(m.group(4))
+        if 1990 <= y <= 2035 and 1 <= mo <= 12 and 1 <= d <= 31:
+            try:
+                return date(y, mo, d)
+            except ValueError:
+                continue
+    return None
+
+
+def match_variety_episode_by_date(
+    file_date: date,
+    episodes: Sequence[TmdbEpisodeInfo],
+    *,
+    max_day_diff: int = 1,
+) -> Optional[TmdbEpisodeInfo]:
+    """
+    将综艺文件名里的播出日期与 TMDB 分集 air_date 对齐：
+      - 优先精确匹配当天（diff == 0），且仅当该日唯一对应 1 集时返回（避免上/下两集同日播出时瞎猜）；
+      - 无精确匹配时再检查 ±max_day_diff 天（如抢先看/时区差 1 天），同样要求唯一命中。
+    """
+    exact: List[TmdbEpisodeInfo] = []
+    near: List[Tuple[int, TmdbEpisodeInfo]] = []
+    for ep in episodes:
+        ep_date = _parse_iso_date(ep.air_date)
+        if ep_date is None:
+            continue
+        diff = abs((ep_date - file_date).days)
+        if diff == 0:
+            exact.append(ep)
+        elif diff <= max_day_diff:
+            near.append((diff, ep))
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        return None
+    if len(near) == 1:
+        return near[0][1]
+    return None
+
+
+def extract_variety_part_from_filename(filename: str) -> Optional[VarietyPartHint]:
+    """从综艺文件名提取「上/中/下」「Part1/2/3」「A/B」等单期分段标记，确保上/中/下三段标识互不碰撞。"""
+    base = os.path.basename(str(filename or "").replace("\\", "/"))
+    if not base:
+        return None
+
+    def _cn_part_idx(ch: str) -> Tuple[int, str]:
+        if ch == "上":
+            return 1, "Part1"
+        if ch == "中":
+            return 3, "PartMid"
+        return 2, "Part2"
+
+    m = _RE_VARIETY_PART_CN_PERIOD.search(base)
+    if m:
+        p_idx, p_lbl = _cn_part_idx(m.group(2))
+        return VarietyPartHint(period_num=int(m.group(1)), part_index=p_idx, part_label=p_lbl, raw_token=m.group(2))
+
+    m2 = _RE_VARIETY_PART_EP_CN.search(base)
+    if m2:
+        p_idx, p_lbl = _cn_part_idx(m2.group(2))
+        return VarietyPartHint(period_num=int(m2.group(1)), part_index=p_idx, part_label=p_lbl, raw_token=m2.group(2))
+
+    m3 = _RE_VARIETY_PART_EP_EN.search(base)
+    if m3:
+        idx = int(m3.group(2))
+        return VarietyPartHint(period_num=int(m3.group(1)), part_index=idx, part_label=f"Part{idx}", raw_token=f"Part{idx}")
+
+    m4 = _RE_VARIETY_PART_EP_AB.search(base)
+    if m4:
+        ch = m4.group(2).upper()
+        idx = 1 if ch == "A" else 2
+        return VarietyPartHint(period_num=int(m4.group(1)), part_index=idx, part_label=f"Part{idx}", raw_token=ch)
+
+    m5 = _RE_VARIETY_PART_DATE.search(base)
+    if m5:
+        cn_tok = m5.group("cn")
+        if cn_tok:
+            p_idx, p_lbl = _cn_part_idx(cn_tok)
+            return VarietyPartHint(period_num=None, part_index=p_idx, part_label=p_lbl, raw_token=cn_tok)
+        idx = int(m5.group("en"))
+        return VarietyPartHint(period_num=None, part_index=idx, part_label=f"Part{idx}", raw_token=f"Part{idx}")
+
+    return None
+
+
+def detect_tmdb_variety_split_strategy(episodes: Sequence[TmdbEpisodeInfo]) -> str:
+    """
+    分析 TMDB 综艺当季分集是按「每期拆上/下两集（split_two）」还是「每期 1 集（single）」建档。
+    兼容新季首周仅有 2~3 集时的上下拆集识别；仅有 1 集时返回 unknown 不盲判。
+    """
+    valid = sorted([e for e in episodes if e.episode_number > 0], key=lambda e: e.episode_number)
+    if len(valid) < 2:
+        return "unknown"
+
+    paired_hits = 0
+    i = 0
+    while i + 1 < len(valid):
+        n1 = str(valid[i].name or "")
+        n2 = str(valid[i + 1].name or "")
+        if _RE_TMDB_SPLIT_UPPER.search(n1) and _RE_TMDB_SPLIT_LOWER.search(n2):
+            paired_hits += 1
+            i += 2
+            continue
+        i += 1
+    if (len(valid) <= 3 and paired_hits >= 1) or (paired_hits >= 2 and (paired_hits * 2) / len(valid) >= 0.4):
+        return "split_two"
+    return "single"
+
+
+def is_tmdb_episode_pilot(episodes: Sequence[TmdbEpisodeInfo], episode_number: int) -> bool:
+    """判断 TMDB 指定集号本身标题是否为先导片/超前聚会等特别开篇，用于统一放行合法的先导片 E01。"""
+    for ep in episodes:
+        if ep.episode_number == episode_number and ep.name and _RE_TMDB_PILOT_TITLE.search(ep.name):
+            return True
+    return False
+
+
+def detect_variety_pilot_offset(episodes: Sequence[TmdbEpisodeInfo]) -> Optional[Tuple[int, str]]:
+    """
+    检测 TMDB 是否把「先导片/超前」编成了第 1 集，导致第 1 期正片落到第 2 集（整季需 +1 偏移）。
+    """
+    by_num = {e.episode_number: e for e in episodes if e.episode_number > 0}
+    e1 = by_num.get(1)
+    e2 = by_num.get(2)
+    if not e1 or not e2:
+        return None
+    n1 = str(e1.name or "").strip()
+    n2 = str(e2.name or "").strip()
+    if n1 and n2 and _RE_TMDB_PILOT_TITLE.search(n1) and _RE_TMDB_EP1_TITLE.search(n2) and not _RE_TMDB_PILOT_TITLE.search(n2):
+        return (1, f"TMDB 第 1 集为「{n1}」，第 2 集才是「{n2}」，正片集号相对站点期号整体 +1")
+    return None
+
+
+def resolve_variety_split_target(
+    *,
+    part_hint: VarietyPartHint,
+    file_date: Optional[date],
+    tmdb_episodes: Sequence[TmdbEpisodeInfo],
+    meta_begin_episode: Optional[int],
+    meta_part: str = "",
+) -> Optional[Tuple[int, str, str]]:
+    """
+    结合 TMDB 分集策略决定综艺「上/下」分段文件的正确落位，返回 (target_episode, target_part, reason) 或 None（无需干预）：
+      - 仅当建档策略明确为 split_two 或 single 时介入（unknown 不盲猜）；
+      - split_two：按日期同日两集或期号×2 精确定位到对应单集（仅在集号不等时拦截，不因已有 meta_part 陷入重整死循环，且绝不把「中」塞进两集槽位）；
+      - single：保留目标期号，若 MoviePilot 未保留分段标识（meta_part 为空）则补上 Part1/Part2/PartMid 防互相覆盖。
+    """
+    if not tmdb_episodes:
+        return None
+    strategy = detect_tmdb_variety_split_strategy(tmdb_episodes)
+    if strategy == "unknown":
+        return None
+    valid = sorted([e for e in tmdb_episodes if e.episode_number > 0], key=lambda e: e.episode_number)
+    if not valid:
+        return None
+    pilot = detect_variety_pilot_offset(valid)
+    pilot_shift = pilot[0] if pilot else 0
+
+    if strategy == "split_two":
+        if part_hint.raw_token == "中" or part_hint.part_index not in (1, 2):
+            return None
+        # 优先按播出日期同日两集精确配对
+        if file_date is not None:
+            same_day = [e for e in valid if _parse_iso_date(e.air_date) == file_date]
+            if len(same_day) == 2:
+                chosen = same_day[part_hint.part_index - 1]
+                if chosen.episode_number != meta_begin_episode:
+                    return (
+                        chosen.episode_number,
+                        "",
+                        f"TMDB 按上下拆集建档，{file_date.isoformat()} {part_hint.raw_token} 对应 E{chosen.episode_number:02d}",
+                    )
+                return None
+
+        # 次选按期号映射：第 N 期上 -> pilot_shift + 2N-1，第 N 期下 -> pilot_shift + 2N
+        if part_hint.period_num is not None and part_hint.period_num >= 1:
+            expected_ep = pilot_shift + (part_hint.period_num - 1) * 2 + part_hint.part_index
+            valid_nums = {e.episode_number for e in valid}
+            if expected_ep in valid_nums and expected_ep != meta_begin_episode:
+                return (
+                    expected_ep,
+                    "",
+                    f"TMDB 按上下拆集建档，第 {part_hint.period_num} 期{part_hint.raw_token} 应映射至 E{expected_ep:02d}",
+                )
+        return None
+
+    # single 策略：每期 1 集，未保留 Part 标记时补齐 Part1/Part2/PartMid 防止上/中/下互相覆盖
+    target_ep: Optional[int] = None
+    if file_date is not None:
+        matched = match_variety_episode_by_date(file_date, valid, max_day_diff=1)
+        if matched is not None:
+            target_ep = matched.episode_number
+    if target_ep is None:
+        base_ep = part_hint.period_num if part_hint.period_num is not None else meta_begin_episode
+        if base_ep is not None:
+            target_ep = base_ep + pilot_shift if (pilot_shift and part_hint.period_num is not None) else base_ep
+
+    if target_ep is None:
+        return None
+    if not str(meta_part or "").strip():
+        return (
+            target_ep,
+            part_hint.part_label,
+            f"TMDB 每期合并为 1 集，文件名带「{part_hint.raw_token}」但未保留分段标识，补齐 {part_hint.part_label} 防止上下集互相覆盖",
+        )
+    if meta_begin_episode is not None and target_ep != meta_begin_episode:
+        return (
+            target_ep,
+            part_hint.part_label,
+            f"综艺分段期号应对应 E{target_ep:02d}-{part_hint.part_label}",
+        )
+    return None
+
+
 # ------------------------------------------------------------------
 # 1. 下载前确定性预检（快速筛选可疑种子，正常下载 0 大模型消耗）
 # ------------------------------------------------------------------
@@ -480,6 +990,29 @@ def precheck_torrent_candidate(
         return []
 
     signals: List[PrecheckSignal] = []
+    # 综艺非正片混入正片季预检（区分主标题强命中与仅副标题提及，避免副标题「含彩蛋/下期预告」误暂停正片）
+    if candidate.is_variety and (candidate.meta_season is None or candidate.meta_season > 0):
+        show_titles = [t for t in (candidate.media_title, *candidate.media_alt_titles) if t]
+        title_tag = classify_variety_extra_tag(candidate.torrent_title, show_titles=show_titles)
+        sub_tag = "" if title_tag else classify_variety_extra_tag(candidate.torrent_subtitle, show_titles=show_titles)
+        if title_tag:
+            signals.append(
+                PrecheckSignal(
+                    code="variety_non_main_content",
+                    severity="high",
+                    summary=f"检测到综艺非正片（{title_tag}）被识别进正片季，可能挤占正片集数或覆盖正片",
+                    details={"extra_tag": title_tag, "meta_season": candidate.meta_season, "subtitle_only": False},
+                )
+            )
+        elif sub_tag:
+            signals.append(
+                PrecheckSignal(
+                    code="variety_non_main_content",
+                    severity="medium",
+                    summary=f"种子副标题包含综艺非正片特征（{sub_tag}），建议核查是否为正片",
+                    details={"extra_tag": sub_tag, "meta_season": candidate.meta_season, "subtitle_only": True},
+                )
+            )
     season_map: Dict[int, TmdbSeasonInfo] = {
         s.season_number: s for s in tmdb_seasons if s.season_number >= 0
     }
@@ -1615,13 +2148,21 @@ def evaluate_transfer_intercept(
     meta_end_episode: Optional[int],
     tmdb_seasons: Sequence[TmdbSeasonInfo],
     applied_words: Sequence[str] = (),
+    is_variety: bool = False,
+    show_titles: Sequence[str] = (),
+    tmdb_season_episodes: Sequence[TmdbEpisodeInfo] = (),
+    meta_part: str = "",
 ) -> TransferInterceptDecision:
     """
     毫秒级同步整理前判定（纯内存逻辑，0 阻塞，低误报设计）：
       1. 目标季在 TMDB 不存在（如 S05E11 / 芙莉莲 S02E01）
-      2. 目标集数超过 TMDB 当季总集数（如 E34 > 10 / S01E44 > 30）
-      3. 源片年份与目标季首播年相差 >= 2 年且 TMDB 存在更匹配的季（跳过多季合集父目录与 BluRay 重制版）
-      4. 文件名/父目录开头包含明确数字续集指向 TMDB 另一有效季（排除国语2.0/杜比5.1 与 Part/Cour）
+      2. 综艺专项护栏（仅在 is_variety=True 时激活）：
+         - 非正片（纯享/加更/花絮/先导/衍生等）试图写入正片季（Season 1+）时秒拦（若 TMDB 当集本身即先导片则放行）；
+         - 日期命名（YYYYMMDD）与 TMDB air_date 映射不符时秒拦并给出准确集号；
+         - 单期上/下分段与 TMDB 建档策略不符（拆两集需重算集号，或合 1 集缺失 Part 标记防覆盖）时秒拦；
+      3. 目标集数超过 TMDB 当季总集数（如 E34 > 10 / S01E44 > 30）
+      4. 源片年份与目标季首播年相差 >= 2 年且 TMDB 存在更匹配的季（跳过多季合集父目录与 BluRay 重制版）
+      5. 文件名/父目录开头包含明确数字续集指向 TMDB 另一有效季（排除国语2.0/杜比5.1 与 Part/Cour）
     """
     if not tmdb_seasons or meta_season is None or meta_season <= 0:
         return TransferInterceptDecision(should_cancel=False)
@@ -1629,6 +2170,10 @@ def evaluate_transfer_intercept(
     regular_seasons = {s.season_number: s for s in tmdb_seasons if s.season_number > 0}
     if not regular_seasons:
         return TransferInterceptDecision(should_cancel=False)
+
+    norm = str(src_path or "").replace("\\", "/")
+    base = os.path.basename(norm)
+    parent = os.path.basename(os.path.dirname(norm))
 
     # 1. 目标季号超出 TMDB 有效季清单
     if meta_season not in regular_seasons:
@@ -1639,10 +2184,88 @@ def evaluate_transfer_intercept(
             details={"meta_season": meta_season, "valid_seasons": sorted(regular_seasons)},
         )
 
+    # 2. 综艺专项同步护栏（非正片入正片季 / 日期命名映射 / 上下分段策略对齐）
+    if is_variety:
+        # 2a. 仅检查文件名（不检查父目录，因为多组会把正片与纯享/加更放在同一个父目录下）
+        extra_tag = classify_variety_extra_tag(base, show_titles=show_titles)
+        if extra_tag:
+            # 若 TMDB 当集标题本身就包含该标签（例如 TMDB 明确把先导片编成 E01），则视为合法正片位不误拦
+            ep_title_allows = False
+            if meta_begin_episode is not None and tmdb_season_episodes:
+                ep_map = {e.episode_number: e for e in tmdb_season_episodes}
+                cur_ep = ep_map.get(meta_begin_episode)
+                if cur_ep and cur_ep.name:
+                    if extra_tag.lower() in cur_ep.name.lower() or (
+                        extra_tag in ("先导", "先導", "Pilot") and _RE_TMDB_PILOT_TITLE.search(cur_ep.name)
+                    ):
+                        ep_title_allows = True
+            if not ep_title_allows:
+                return TransferInterceptDecision(
+                    should_cancel=True,
+                    reason_code="variety_extra_in_main_season",
+                    summary=f"拦截综艺非正片（{extra_tag}）写入第 {meta_season} 季正片目录，防止挤占或覆盖正片",
+                    details={"extra_tag": extra_tag, "meta_season": meta_season, "meta_episode": meta_begin_episode},
+                )
+
+        file_date = extract_air_date_from_filename(base)
+        part_hint = extract_variety_part_from_filename(base)
+
+        # 2b. 单期上/中/下或 Part 分段策略对齐（优先于纯日期匹配，因为上/下两集常共享同一播出日期）
+        if part_hint is not None and tmdb_season_episodes:
+            split_res = resolve_variety_split_target(
+                part_hint=part_hint,
+                file_date=file_date,
+                tmdb_episodes=tmdb_season_episodes,
+                meta_begin_episode=meta_begin_episode,
+                meta_part=meta_part,
+            )
+            if split_res is not None:
+                target_ep, target_part, split_reason = split_res
+                return TransferInterceptDecision(
+                    should_cancel=True,
+                    reason_code="variety_part_split_mismatch",
+                    summary=split_reason,
+                    details={
+                        "meta_season": meta_season,
+                        "meta_episode": meta_begin_episode,
+                        "target_episode": target_ep,
+                        "target_part": target_part,
+                        "raw_token": part_hint.raw_token,
+                    },
+                )
+
+        # 2c. 无显式集号标签且非多集文件的日期命名（如 20250412）按 TMDB air_date 精确对齐
+        is_multi_ep = bool(
+            meta_begin_episode is not None and meta_end_episode is not None and meta_end_episode > meta_begin_episode
+        )
+        if (
+            file_date is not None
+            and tmdb_season_episodes
+            and not is_multi_ep
+            and not _RE_EPISODE_RANGE.search(base)
+            and not _RE_EPISODE_ONLY.search(base)
+        ):
+            matched_ep = match_variety_episode_by_date(file_date, tmdb_season_episodes, max_day_diff=1)
+            if matched_ep is not None and matched_ep.episode_number != meta_begin_episode:
+                return TransferInterceptDecision(
+                    should_cancel=True,
+                    reason_code="variety_date_episode_mismatch",
+                    summary=(
+                        f"综艺日期 {file_date.isoformat()} 对应 TMDB 第 {meta_season} 季 E{matched_ep.episode_number:02d}"
+                        + (f"（原识别为 E{meta_begin_episode:02d}）" if meta_begin_episode else "（原未识别出集号）")
+                    ),
+                    details={
+                        "meta_season": meta_season,
+                        "meta_episode": meta_begin_episode,
+                        "file_date": file_date.isoformat(),
+                        "target_episode": matched_ep.episode_number,
+                    },
+                )
+
     target_info = regular_seasons[meta_season]
     max_ep = max([ep for ep in (meta_begin_episode, meta_end_episode) if isinstance(ep, int) and ep > 0], default=None)
 
-    # 2. 集数超出 TMDB 当季总集数
+    # 3. 集数超出 TMDB 当季总集数
     if target_info.episode_count > 0 and max_ep is not None and max_ep > target_info.episode_count:
         return TransferInterceptDecision(
             should_cancel=True,
@@ -1654,9 +2277,6 @@ def evaluate_transfer_intercept(
     if applied_words:
         return TransferInterceptDecision(should_cancel=False)
 
-    norm = str(src_path or "").replace("\\", "/")
-    base = os.path.basename(norm)
-    parent = os.path.basename(os.path.dirname(norm))
     src_year = parse_year_from_media_path(src_path, skip_multi_season_parent=True)
 
     # 3. 源文件名/直接父目录包含明确季标或开头数字续集，指向 TMDB 另一有效季（排除 Part/Cour 与音轨数字）
@@ -1690,7 +2310,9 @@ def evaluate_transfer_intercept(
         and not _RE_REMASTER_HINT.search(base)
         and not _RE_REMASTER_HINT.search(parent)
     ):
-        has_explicit_matching_non_s1 = bool(meta_season > 1 and _RE_SEASON_TAG.search(base))
+        has_explicit_matching_non_s1 = bool(
+            meta_season > 1 and any(int(m.group(1)) == meta_season for m in _RE_SEASON_TAG.finditer(base))
+        )
         if not has_explicit_matching_non_s1:
             better = [
                 s
@@ -1760,15 +2382,43 @@ def evaluate_overwrite_check(
     existing_src_hint: str = "",
     meta_season: Optional[int] = None,
     tmdb_seasons: Sequence[TmdbSeasonInfo] = (),
+    is_variety: bool = False,
+    show_titles: Sequence[str] = (),
 ) -> OverwriteDecision:
     """
     同路径覆盖前的同步裁判：
-      1. 分辨率降级保护（如 4K 被 1080p 覆盖 -> 拒绝）
-      2. 动态范围降级保护（如 HDR 兼容版被同/低分辨率 SDR 或纯 DV P5 覆盖 -> 拒绝）
-      3. 跨年跨季覆盖保护（原片与新片年份相差 >= 2 年且 TMDB 存在对应新片年份的其它季 -> 拒绝）
+      1. 综艺正片与分段保护（拒绝纯享/加更/花絮/先导覆写正片；拒绝不同上/下分段互相覆写）
+      2. 分辨率降级保护（如 4K 被 1080p 覆盖 -> 拒绝）
+      3. 动态范围降级保护（如 HDR 兼容版被同/低分辨率 SDR 或纯 DV P5 覆盖 -> 拒绝）
+      4. 跨年跨季覆盖保护（原片与新片年份相差 >= 2 年且 TMDB 存在对应新片年份的其它季 -> 拒绝；已显式标明匹配的 S02+ 洗版放行）
     """
     if not existing_src_hint:
         return OverwriteDecision(reject_overwrite=False)
+
+    new_base = os.path.basename(str(src_path or "").replace("\\", "/"))
+    old_base = os.path.basename(str(existing_src_hint or "").replace("\\", "/"))
+
+    if is_variety:
+        new_extra = classify_variety_extra_tag(new_base, show_titles=show_titles)
+        old_extra = classify_variety_extra_tag(old_base, show_titles=show_titles)
+        if new_extra and not old_extra:
+            return OverwriteDecision(
+                reject_overwrite=True,
+                reason_code="variety_extra_overwrite_main",
+                summary=f"拒绝综艺非正片（{new_extra}）覆盖库内已有正片",
+            )
+        new_part = extract_variety_part_from_filename(new_base)
+        old_part = extract_variety_part_from_filename(old_base)
+        if (
+            new_part is not None
+            and old_part is not None
+            and (new_part.part_index, new_part.part_label) != (old_part.part_index, old_part.part_label)
+        ):
+            return OverwriteDecision(
+                reject_overwrite=True,
+                reason_code="variety_part_overwrite_conflict",
+                summary=f"拒绝综艺分段互相覆盖：库内为「{old_part.raw_token}」，新文件为「{new_part.raw_token}」",
+            )
 
     new_q = parse_quality_from_media_path(src_path)
     old_q = parse_quality_from_media_path(existing_src_hint)
@@ -1794,7 +2444,19 @@ def evaluate_overwrite_check(
 
     new_yr = parse_year_from_media_path(src_path, skip_multi_season_parent=True)
     old_yr = parse_year_from_media_path(existing_src_hint, skip_multi_season_parent=True)
-    if new_yr is not None and old_yr is not None and abs(new_yr - old_yr) >= 2 and tmdb_seasons and meta_season:
+    has_explicit_matching_non_s1 = bool(
+        meta_season
+        and meta_season > 1
+        and any(int(m.group(1)) == meta_season for m in _RE_SEASON_TAG.finditer(new_base))
+    )
+    if (
+        new_yr is not None
+        and old_yr is not None
+        and abs(new_yr - old_yr) >= 2
+        and tmdb_seasons
+        and meta_season
+        and not has_explicit_matching_non_s1
+    ):
         regular_seasons = {s.season_number: s for s in tmdb_seasons if s.season_number > 0}
         better = [
             s
@@ -1820,12 +2482,16 @@ def audit_transfer_history_rows(
     rows: Sequence[Dict[str, Any]],
     *,
     tmdb_seasons_by_id: Optional[Dict[int, Sequence[TmdbSeasonInfo]]] = None,
+    variety_tmdb_ids: Optional[Set[int]] = None,
+    enable_variety_audit: bool = True,
 ) -> List[CrossSeasonFinding]:
-    """巡检近期成功整理记录，发现跨年混入、季号超界与集数超界。"""
+    """巡检近期成功整理记录，发现跨年混入、季号超界、集数超界与综艺非正片混入正片季。"""
     seasons_lookup = tmdb_seasons_by_id or {}
+    variety_ids = variety_tmdb_ids or set()
     grouped: Dict[Tuple[int, int], Dict[str, Any]] = {}
     out_of_range_buckets: Dict[Tuple[int, int], Dict[str, Any]] = {}
     ep_overflow_buckets: Dict[Tuple[int, int], Dict[str, Any]] = {}
+    variety_extra_buckets: Dict[Tuple[int, int], Dict[str, Any]] = {}
     findings: List[CrossSeasonFinding] = []
 
     for row in rows:
@@ -1845,6 +2511,19 @@ def audit_transfer_history_rows(
         max_ep = parse_max_episode(row.get("episodes"))
 
         key = (tid, season)
+        if enable_variety_audit and (tid in variety_ids or "综艺" in dest or "綜藝" in dest):
+            base_src = os.path.basename(src.replace("\\", "/"))
+            extra_tag = classify_variety_extra_tag(base_src, show_titles=[title])
+            if extra_tag:
+                vb = variety_extra_buckets.setdefault(
+                    key,
+                    {"title": title, "tags": set(), "paths": [], "count": 0},
+                )
+                vb["count"] += 1
+                vb["tags"].add(extra_tag)
+                sample_p = src or dest
+                if sample_p and len(vb["paths"]) < 3 and sample_p not in vb["paths"]:
+                    vb["paths"].append(sample_p)
         bucket = grouped.setdefault(
             key,
             {"title": title, "years": set(), "paths": [], "count": 0},
@@ -1938,7 +2617,27 @@ def audit_transfer_history_rows(
                 )
             )
 
-    order_map = {"season_out_of_range": 0, "episode_out_of_range": 1, "multi_year_same_season": 2}
+    for (tid, season), vb in variety_extra_buckets.items():
+        tags_str = " / ".join(sorted(vb["tags"])[:4])
+        findings.append(
+            CrossSeasonFinding(
+                finding_id=f"vex:{tid}:s{season:02d}",
+                kind="variety_extra_in_main_season",
+                tmdb_id=tid,
+                title=vb["title"],
+                season=season,
+                summary=f"第 {season} 季正片目录混入了 {vb['count']} 个综艺非正片（{tags_str}），建议核查并替换回正片",
+                sample_paths=tuple(vb["paths"]),
+                transfer_count=int(vb["count"]),
+            )
+        )
+
+    order_map = {
+        "season_out_of_range": 0,
+        "episode_out_of_range": 1,
+        "variety_extra_in_main_season": 2,
+        "multi_year_same_season": 3,
+    }
     findings.sort(key=lambda f: (order_map.get(f.kind, 9), -f.transfer_count, f.title))
     return findings
 
@@ -1947,10 +2646,14 @@ def audit_subscriptions(
     subscriptions: Sequence[Dict[str, Any]],
     *,
     season1_episodes_by_tmdb: Optional[Dict[int, Sequence[TmdbEpisodeInfo]]] = None,
+    variety_tmdb_ids: Optional[Set[int]] = None,
+    variety_season_episodes_by_key: Optional[Dict[Tuple[int, int], Sequence[TmdbEpisodeInfo]]] = None,
     current_year: Optional[int] = None,
 ) -> List[SubscriptionFinding]:
-    """巡检活跃订阅：独立特效硬锁提醒 + 单季停播断层集数偏移提示。"""
+    """巡检活跃订阅：独立特效硬锁提醒、单季停播断层集数偏移提示、综艺未配非正片排除词与先导片 +1 偏移提醒。"""
     ep_lookup = season1_episodes_by_tmdb or {}
+    v_ids = variety_tmdb_ids or set()
+    v_ep_lookup = variety_season_episodes_by_key or {}
     cur_year = current_year or datetime.now().year
     findings: List[SubscriptionFinding] = []
 
@@ -1959,6 +2662,7 @@ def audit_subscriptions(
         title = str(sub.get("name") or f"订阅#{sub_id}").strip()
         season = parse_season_number(sub.get("season"))
         effect = str(sub.get("effect") or "").strip()
+        exclude = str(sub.get("exclude") or "").strip()
         state = str(sub.get("state") or "").strip().upper()
         best_version = bool(sub.get("best_version", False))
         lack_ep = int(sub.get("lack_episode") or 0)
@@ -1976,6 +2680,33 @@ def audit_subscriptions(
                     summary=f"订阅单独限定了特效「{effect}」，可能导致非该特效的更新或完结包被跳过",
                 )
             )
+
+        if not best_version and state not in ("S", "STOPPED") and tid is not None and tid in v_ids:
+            if not exclude:
+                findings.append(
+                    SubscriptionFinding(
+                        finding_id=f"vex_sub:{sub_id}",
+                        kind="variety_missing_exclude",
+                        sub_id=sub_id,
+                        title=title,
+                        season=season,
+                        summary="综艺订阅未配置非正片排除词，可能误下纯享/加更/花絮并挤占正片集数（可点击「预配订阅词」自动补齐）",
+                    )
+                )
+            if season is not None and season >= 1 and (tid, season) in v_ep_lookup:
+                pilot = detect_variety_pilot_offset(v_ep_lookup[(tid, season)])
+                if pilot is not None:
+                    findings.append(
+                        SubscriptionFinding(
+                            finding_id=f"vpilot:{sub_id}:s{season:02d}",
+                            kind="variety_pilot_offset_hint",
+                            sub_id=sub_id,
+                            title=title,
+                            season=season,
+                            summary=pilot[1],
+                            suggested_offset=pilot[0],
+                        )
+                    )
 
         if (
             not best_version

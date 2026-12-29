@@ -736,7 +736,7 @@ def test_plugin_frieren_auto_apply_and_full_fastapi_endpoints():
     )
 
     routes = plugin.get_api()
-    assert len(routes) == 9
+    assert len(routes) == 10
     for r in routes:
         assert r.get("allow_anonymous") is True
         assert r.get("dependencies")
@@ -1413,6 +1413,554 @@ def test_v2_self_heal_fail_closed_allowlist_and_late_straggler_drain():
         plugin.handle_transfer_intercept(FakeEvent(ev_new))
         assert ev_new.cancel is True
         mock_bg2.assert_called_once()
+
+
+# ------------------------------------------------------------------
+# 9. v2.1 综艺专项护栏测试：非正片排除、日期映射、上下分段策略、先导片偏移与覆写保护
+# ------------------------------------------------------------------
+
+
+def test_v21_variety_classification_exclude_and_self_collision():
+    import re
+
+    assert guard_rules.is_variety_media(genre_ids=[10764, 35]) is True
+    assert guard_rules.is_variety_media(tmdb_info={"genres": [{"id": 10767, "name": "Talk"}]}) is True
+    assert guard_rules.is_variety_media(category="综艺") is True
+    assert guard_rules.is_variety_media(genre_ids=[18, 99], category="纪录片") is False
+
+    # 命中真实 PT 综艺非正片
+    assert guard_rules.classify_variety_extra_tag(
+        "现在就出发.纯享.Natural.High.S04E16.Pure.2026.2160p.TX.WEB-DL-ADWeb.mkv",
+        show_titles=["现在就出发"],
+    ) == "纯享"
+    assert guard_rules.classify_variety_extra_tag(
+        "现在就出发.加更.Natural.High.S03E17.Plus.2025.2160p-ADWeb.mp4",
+        show_titles=["现在就出发"],
+    ) == "加更"
+    assert guard_rules.classify_variety_extra_tag(
+        "喜人奇妙夜.Amazing.Night.S03E01.Pure.2026.2160p-ADWeb.mkv",
+        show_titles=["喜人奇妙夜"],
+    ) == "Pure"
+
+    # 不误伤正片、流媒体厂牌 Disney.Plus / Apple.TV.Plus、以及节目自身片名
+    assert guard_rules.classify_variety_extra_tag("现在就出发.Natural.High.S04E01.2023.2160p-HHWEB.mkv") == ""
+    assert guard_rules.classify_variety_extra_tag("Show.S01E01.2025.2160p.Disney.Plus.WEB-DL.mkv") == ""
+    assert guard_rules.classify_variety_extra_tag("Show.S01E01.2025.2160p.Apple.TV.Plus.WEB-DL.mkv") == ""
+    assert guard_rules.classify_variety_extra_tag("纯享音乐会.S01E01.2026.2160p.mkv", show_titles=["纯享音乐会"]) == ""
+    assert guard_rules.classify_variety_extra_tag("某综艺.第1期正片(含彩蛋).2026.mkv") == ""
+
+    # 排除正则合法且防自撞、保留全局默认排除词
+    ex = guard_rules.build_variety_exclude_for_show(
+        cn_title="纯享音乐会",
+        en_title="Pure Music",
+        existing_default_exclude="CAM|TS",
+    )
+    pat = re.compile(ex)
+    assert pat.search("CAM.2026.mkv")
+    assert pat.search("某综艺.加更.S01E01.Plus.mkv")
+    assert not pat.search("纯享音乐会.Pure.Music.S01E01.2026.mkv")
+    assert not pat.search("某综艺.S01E01.Disney.Plus.WEB-DL.mkv")
+
+
+def test_v21_variety_date_split_part_and_pilot_offset():
+    # 日期提取与 TMDB air_date 对齐（含 ±1 天容差，拒绝同日两集歧义）
+    d1 = guard_rules.extract_air_date_from_filename("奔跑吧.20250412.2160p.WEB-DL.mkv")
+    assert d1 is not None and d1.isoformat() == "2025-04-12"
+    eps_single = [
+        guard_rules.TmdbEpisodeInfo(episode_number=1, air_date="2025-04-12", name="第1期"),
+        guard_rules.TmdbEpisodeInfo(episode_number=2, air_date="2025-04-19", name="第2期"),
+    ]
+    assert guard_rules.match_variety_episode_by_date(d1, eps_single).episode_number == 1
+    d_pre = guard_rules.extract_air_date_from_filename("奔跑吧.2025.04.18.2160p.mkv")
+    assert guard_rules.match_variety_episode_by_date(d_pre, eps_single, max_day_diff=1).episode_number == 2
+
+    # 分段提取与策略：split_two vs single
+    p_down = guard_rules.extract_variety_part_from_filename("综艺.第2期下.20250419.2160p.mkv")
+    assert p_down is not None and p_down.period_num == 2 and p_down.part_index == 2 and p_down.part_label == "Part2"
+
+    eps_split_two = [
+        guard_rules.TmdbEpisodeInfo(episode_number=1, air_date="2025-04-12", name="第1期上"),
+        guard_rules.TmdbEpisodeInfo(episode_number=2, air_date="2025-04-12", name="第1期下"),
+        guard_rules.TmdbEpisodeInfo(episode_number=3, air_date="2025-04-19", name="第2期上"),
+        guard_rules.TmdbEpisodeInfo(episode_number=4, air_date="2025-04-19", name="第2期下"),
+    ]
+    assert guard_rules.detect_tmdb_variety_split_strategy(eps_split_two) == "split_two"
+    # 同日两集时纯日期匹配应返回 None（不瞎猜），由 split 解析精确落到 E04
+    d2 = guard_rules.extract_air_date_from_filename("综艺.第2期下.20250419.2160p.mkv")
+    assert guard_rules.match_variety_episode_by_date(d2, eps_split_two) is None
+    res_two = guard_rules.resolve_variety_split_target(
+        part_hint=p_down, file_date=d2, tmdb_episodes=eps_split_two, meta_begin_episode=2, meta_part=""
+    )
+    assert res_two is not None and res_two[0] == 4 and res_two[1] == ""
+
+    # single 策略下，未保留 Part 标识时补齐 Part2 防覆盖上集
+    res_one = guard_rules.resolve_variety_split_target(
+        part_hint=p_down, file_date=d2, tmdb_episodes=eps_single, meta_begin_episode=2, meta_part=""
+    )
+    assert res_one is not None and res_one[0] == 2 and res_one[1] == "Part2"
+
+    # 先导片占第 1 集检测
+    eps_pilot = [
+        guard_rules.TmdbEpisodeInfo(episode_number=1, air_date="2026-01-01", name="先导片：集结出发"),
+        guard_rules.TmdbEpisodeInfo(episode_number=2, air_date="2026-01-08", name="第1期：草原之旅"),
+    ]
+    pilot = guard_rules.detect_variety_pilot_offset(eps_pilot)
+    assert pilot is not None and pilot[0] == 1
+
+
+def test_v21_variety_intercept_overwrite_preprovision_and_audit():
+    seasons = [
+        guard_rules.TmdbSeasonInfo(season_number=1, episode_count=10, air_year=2023),
+        guard_rules.TmdbSeasonInfo(season_number=4, episode_count=20, air_year=2026),
+    ]
+    eps_s4 = [
+        guard_rules.TmdbEpisodeInfo(episode_number=1, air_date="2026-04-12", name="第1期"),
+        guard_rules.TmdbEpisodeInfo(episode_number=2, air_date="2026-04-19", name="第2期"),
+    ]
+
+    # 1) 整理前拦截：非正片秒拦，但 TMDB 当集本身就是先导片时放行
+    dec_extra = guard_rules.evaluate_transfer_intercept(
+        src_path="/dl/现在就出发.Natural.High.S04/现在就出发.纯享.Natural.High.S04E16.Pure.2026.mkv",
+        meta_season=4,
+        meta_begin_episode=16,
+        meta_end_episode=16,
+        tmdb_seasons=seasons,
+        is_variety=True,
+        show_titles=["现在就出发"],
+        tmdb_season_episodes=eps_s4,
+    )
+    assert dec_extra.should_cancel and dec_extra.reason_code == "variety_extra_in_main_season"
+
+    eps_pilot = [guard_rules.TmdbEpisodeInfo(episode_number=1, air_date="2026-04-05", name="先导片")]
+    dec_pilot_ok = guard_rules.evaluate_transfer_intercept(
+        src_path="/dl/某综艺/某综艺.先导片.S04E01.2026.mkv",
+        meta_season=4,
+        meta_begin_episode=1,
+        meta_end_episode=1,
+        tmdb_seasons=seasons,
+        is_variety=True,
+        show_titles=["某综艺"],
+        tmdb_season_episodes=eps_pilot,
+    )
+    assert dec_pilot_ok.should_cancel is False
+
+    # 2) 覆写裁判：拒绝纯享覆写正片、拒绝下集覆写上集、放行 S04 明确季标跨年洗版
+    ow_extra = guard_rules.evaluate_overwrite_check(
+        src_path="/dl/现在就出发.纯享.Natural.High.S04E01.Pure.2026.2160p.mkv",
+        existing_src_hint="/dl/Natural.High.S04E01.2023.2160p.mkv",
+        meta_season=4,
+        tmdb_seasons=seasons,
+        is_variety=True,
+        show_titles=["现在就出发"],
+    )
+    assert ow_extra.reject_overwrite and ow_extra.reason_code == "variety_extra_overwrite_main"
+
+    ow_part = guard_rules.evaluate_overwrite_check(
+        src_path="/dl/某综艺.第1期下.2026.2160p.mkv",
+        existing_src_hint="/dl/某综艺.第1期上.2026.2160p.mkv",
+        meta_season=4,
+        tmdb_seasons=seasons,
+        is_variety=True,
+    )
+    assert ow_part.reject_overwrite and ow_part.reason_code == "variety_part_overwrite_conflict"
+
+    ow_s4_wash = guard_rules.evaluate_overwrite_check(
+        src_path="/dl/Natural.High.S04E01.2023.2160p.HDR.mkv",
+        existing_src_hint="/dl/Natural.High.S04E01.2026.1080p.mkv",
+        meta_season=4,
+        tmdb_seasons=seasons,
+        is_variety=True,
+    )
+    assert ow_s4_wash.reject_overwrite is False
+
+    # 3) 插件端到端：日期命名多文件批次自愈（零大模型，逐文件映射不同集号 + EpisodeFormat）
+    mod, PluginCls, FakeEvent, _FakeMSH = _load_plugin_class()
+    plugin = PluginCls()
+    plugin.init_plugin(
+        {
+            "enabled": True,
+            "enable_variety_guard": True,
+            "enable_transfer_guard": True,
+            "auto_retransfer_healed": True,
+            "enable_llm": False,
+            "notify": False,
+        }
+    )
+    fi_d1 = SimpleNamespace(path="/dl/Show/某综艺.20260412.2160p.mkv")
+    fi_d2 = SimpleNamespace(path="/dl/Show/某综艺.20260419.2160p.mkv")
+    dedup_key = "ti:999:/dl/Show:variety_date_episode_mismatch"
+    assert plugin._enqueue_heal_item(dedup_key, fi_d1, fi_d1.path) is True
+    assert plugin._enqueue_heal_item(dedup_key, fi_d2, fi_d2.path) is False
+
+    captured_calls = []
+
+    def _fake_rt(**kw):
+        captured_calls.append((kw["src_path"], kw["target_season"], kw.get("target_episode"), kw.get("target_part")))
+        return True, "ok"
+
+    with patch.object(plugin, "_trigger_safe_retransfer", side_effect=_fake_rt):
+        res_heal = plugin._heal_intercepted_transfer(
+            rec_id="vrec1",
+            dedup_key=dedup_key,
+            fileitem=fi_d1,
+            src_path=fi_d1.path,
+            title="某综艺",
+            tmdb_id=999,
+            meta_season=4,
+            meta_begin_episode=12,
+            intercept_reason="日期映射不符",
+            reason_code="variety_date_episode_mismatch",
+            decision_details={"target_episode": 1},
+            tmdb_seasons=seasons,
+            season_episodes=eps_s4,
+            is_variety=True,
+            target_storage="u115",
+            orig_transfer_type="move",
+            cfg=plugin._snapshot_config(),
+        )
+    assert res_heal["heal_status"] == "healed"
+    assert captured_calls == [
+        (fi_d1.path, 4, 1, ""),
+        (fi_d2.path, 4, 2, ""),
+    ]
+
+    # 4) 综艺订阅预配自动补齐 exclude（跳过已有自定义 exclude）并支持一键撤回
+    sub_updates = {}
+    sub_empty = {
+        "id": 801,
+        "name": "现在就出发",
+        "type": "电视剧",
+        "season": 4,
+        "state": "R",
+        "best_version": False,
+        "exclude": "",
+        "media_source": "themoviedb",
+        "media_id": "231072",
+        "total_episode": 10,
+        "lack_episode": 4,
+    }
+    sub_custom = {
+        "id": 802,
+        "name": "喜人奇妙夜",
+        "type": "电视剧",
+        "season": 3,
+        "state": "R",
+        "best_version": False,
+        "exclude": "纯享|加更",
+        "media_source": "themoviedb",
+        "media_id": "257161",
+        "total_episode": 10,
+        "lack_episode": 4,
+    }
+
+    def _fake_upd(sid, val, **kw):
+        sub_updates[sid] = val
+        return True
+
+    with (
+        patch.object(plugin, "_load_active_subscriptions", return_value=[sub_empty, sub_custom]),
+        patch.object(plugin, "_get_tmdb_seasons_cached", return_value=seasons),
+        patch.object(plugin, "_fetch_tmdb_tv_info", return_value={"name": "现在就出发", "genres": [{"id": 10764, "name": "Reality"}]}),
+        patch.object(plugin, "_get_default_subscribe_exclude", return_value="CAM"),
+        patch.object(plugin, "_update_subscribe_exclude", side_effect=_fake_upd),
+        patch.object(plugin, "_read_custom_identifiers", return_value=([], False)),
+        patch.object(plugin, "_write_custom_identifiers"),
+        patch.object(plugin, "_collect_regression_filenames", return_value=[]),
+    ):
+        r_pre = plugin.api_precheck_subs_now()
+        assert set(r_pre.keys()) == {"success", "message", "data"}
+        assert r_pre["success"] is True
+        assert 801 in sub_updates and "CAM" in sub_updates[801] and "纯享" in sub_updates[801]
+        assert 802 not in sub_updates  # 绝不覆盖用户已有自定义 exclude
+
+        r_rb = plugin.api_rollback_variety_exclude(payload={"sub_id": 801})
+        assert set(r_rb.keys()) == {"success", "message", "data"}
+        assert r_rb["success"] is True
+        assert sub_updates[801] is None
+
+    # 5) 巡检检出存量综艺非正片混入、未配排除词与先导片 +1 偏移
+    tr_findings = guard_rules.audit_transfer_history_rows(
+        [
+            {
+                "status": True,
+                "type": "电视剧",
+                "tmdb_id": 231072,
+                "title": "现在就出发",
+                "seasons": "S04",
+                "episodes": "E16",
+                "src": "/dl/现在就出发.纯享.Natural.High.S04E16.Pure.2026.mkv",
+                "dest": "/vol1/media/serials/show/现在就出发 (2023)/Season 4/现在就出发 - S04E16.mkv",
+            }
+        ],
+        tmdb_seasons_by_id={231072: seasons},
+        variety_tmdb_ids={231072},
+    )
+    assert any(f.kind == "variety_extra_in_main_season" for f in tr_findings)
+
+    sub_findings = guard_rules.audit_subscriptions(
+        [sub_empty],
+        variety_tmdb_ids={231072},
+        variety_season_episodes_by_key={
+            (231072, 4): [
+                guard_rules.TmdbEpisodeInfo(episode_number=1, air_date="2026-01-01", name="先导片"),
+                guard_rules.TmdbEpisodeInfo(episode_number=2, air_date="2026-01-08", name="第1期"),
+            ]
+        },
+    )
+    sub_kinds = {f.kind for f in sub_findings}
+    assert "variety_missing_exclude" in sub_kinds
+    assert "variety_pilot_offset_hint" in sub_kinds
+
+
+def test_v21_cold_audit_regressions_and_scrapable_plus():
+    import re
+
+    # C4: 全局默认排除词带行首 (?i) 时合并必须合法编译，不抛 re.error
+    ex_flags = guard_rules.build_variety_exclude_for_show(
+        cn_title="純享之夜",  # 繁体片名须同时避让简体「纯享」
+        en_title="Behind-The-Scenes Club",  # 连字符片名须归一化避让
+        existing_default_exclude=r"(?i)\bCAM\b|\bTC\b",
+    )
+    compiled = re.compile(ex_flags, re.IGNORECASE)
+    assert compiled.search("cam.2026.mkv")
+    assert not compiled.search("纯享之夜.S01E01.mkv")
+    assert not compiled.search("Behind.The.Scenes.Club.S01E01.mkv")
+    # M1: 不误伤 HDR10.Plus / Dolby.Digital.Plus / ESPN.Plus / BET.Plus / 会员版 / BTS
+    for benign in (
+        "Show.S01E01.2160p.HDR10.Plus.WEB-DL.mkv",
+        "Show.S01E01.Dolby.Digital.Plus.5.1.mkv",
+        "Show.S01E01.ESPN.Plus.WEB-DL.mkv",
+        "Show.S01E01.BET.Plus.WEB-DL.mkv",
+        "某综艺.第1期.会员版.2160p.mkv",
+        "Show.feat.BTS.S01E01.2026.mkv",
+    ):
+        assert guard_rules.classify_variety_extra_tag(benign) == "", f"不应误伤: {benign}"
+        assert not compiled.search(benign), f"订阅排除词不应误伤: {benign}"
+
+    # C3: 上/中/下 三段互不碰撞，下不覆盖中，split_two 拒绝把「中」塞入两集槽位
+    p_up = guard_rules.extract_variety_part_from_filename("某综艺.第1期【上】.2026.mkv")
+    p_mid = guard_rules.extract_variety_part_from_filename("某综艺.第1期中.2026.mkv")
+    p_down = guard_rules.extract_variety_part_from_filename("某综艺.第1期下.2026.mkv")
+    assert p_up and p_mid and p_down
+    assert len({(p.part_index, p.part_label) for p in (p_up, p_mid, p_down)}) == 3
+    ow_mid_down = guard_rules.evaluate_overwrite_check(
+        src_path="/dl/某综艺.第1期下.2026.mkv",
+        existing_src_hint="/dl/某综艺.第1期中.2026.mkv",
+        meta_season=1,
+        is_variety=True,
+    )
+    assert ow_mid_down.reject_overwrite and ow_mid_down.reason_code == "variety_part_overwrite_conflict"
+
+    # C2 + M6: 新季首周 2 集带冒号「第1期上：出发」「第1期下：游戏」识别为 split_two；
+    # 集号已对齐后即使 meta_part="Part2" 也不再拦截（杜绝死循环）；仅有 1 集返回 unknown 不盲判
+    eps_week1 = [
+        guard_rules.TmdbEpisodeInfo(episode_number=1, air_date="2026-04-12", name="第1期上：出发"),
+        guard_rules.TmdbEpisodeInfo(episode_number=2, air_date="2026-04-12", name="第1期下：游戏"),
+    ]
+    assert guard_rules.detect_tmdb_variety_split_strategy(eps_week1) == "split_two"
+    assert guard_rules.resolve_variety_split_target(
+        part_hint=p_down, file_date=None, tmdb_episodes=eps_week1, meta_begin_episode=2, meta_part="Part2"
+    ) is None
+    assert guard_rules.resolve_variety_split_target(
+        part_hint=p_mid, file_date=None, tmdb_episodes=eps_week1, meta_begin_episode=1, meta_part=""
+    ) is None
+    assert guard_rules.resolve_variety_split_target(
+        part_hint=p_down, file_date=None, tmdb_episodes=eps_week1[:1], meta_begin_episode=1, meta_part=""
+    ) is None
+
+    # M2: 日期提取拒绝 2025.0720p / 2025.1010bit / 2025.01-12 / [A20250412]
+    for fake_date_name in (
+        "Show.2025.0720p.WEB-DL.mkv",
+        "Show.2025.1010bit.HEVC.mkv",
+        "奔跑吧.2025.01-12.1080p.mkv",
+        "Show.[A20250412].mkv",
+    ):
+        assert guard_rules.extract_air_date_from_filename(fake_date_name) is None, f"误解析日期: {fake_date_name}"
+
+    # M3: 显式 Sxx 必须等于 meta_season 才豁免跨年覆写（S01E01.2020 不可冒充 S02 洗版）
+    two_seasons = [
+        guard_rules.TmdbSeasonInfo(season_number=1, episode_count=10, air_year=2020),
+        guard_rules.TmdbSeasonInfo(season_number=2, episode_count=10, air_year=2024),
+    ]
+    ow_wrong_s = guard_rules.evaluate_overwrite_check(
+        src_path="/dl/Show.S01E01.2020.2160p.mkv",
+        existing_src_hint="/dl/Show.S02E01.2024.2160p.mkv",
+        meta_season=2,
+        tmdb_seasons=two_seasons,
+    )
+    assert ow_wrong_s.reject_overwrite and ow_wrong_s.reason_code == "cross_year_same_season"
+
+    # C5: 英文 /show/ 目录不将常规美剧误判为综艺
+    mod, PluginCls, FakeEvent, _FakeMSH = _load_plugin_class()
+    plugin = PluginCls()
+    plugin.init_plugin({"enabled": True, "enable_variety_guard": True, "enable_overwrite_guard": True, "notify": False})
+    with patch.object(plugin, "_fetch_tmdb_tv_info", return_value={"name": "Drama", "genres": [{"id": 18, "name": "Drama"}]}):
+        assert plugin._is_variety_tmdb_cached(1001, dest_hint="/media/show/Drama/Season 1/Drama - S01E01.mkv") is False
+    # audit_transfer_history_rows 遵守 enable_variety_audit=False 且不把 /show/ 当综艺
+    assert (
+        guard_rules.audit_transfer_history_rows(
+            [
+                {
+                    "status": True,
+                    "type": "电视剧",
+                    "tmdb_id": 1001,
+                    "title": "Drama",
+                    "seasons": "S01",
+                    "episodes": "E01",
+                    "src": "/dl/Drama.S01E01.Pilot.2160p.mkv",
+                    "dest": "/media/show/Drama/Season 1/Drama - S01E01.mkv",
+                }
+            ],
+            variety_tmdb_ids=set(),
+            enable_variety_audit=True,
+        )
+        == []
+    )
+
+    # M4: 用户手动改过 exclude 后，api_rollback_variety_exclude 拒绝覆盖手写规则
+    plugin.save_data(
+        "sub_variety_ledger",
+        [{"sub_id": 901, "title": "现在就出发", "season": 4, "applied_exclude": "纯享|花絮", "previous_exclude": "", "status": "applied"}],
+    )
+    with (
+        patch.object(plugin, "_get_subscription_by_id", return_value={"id": 901, "exclude": "用户手写规则"}),
+        patch.object(plugin, "_update_subscribe_exclude") as mock_upd,
+    ):
+        rb = plugin.api_rollback_variety_exclude(payload={"sub_id": 901})
+        assert rb["success"] is False
+        mock_upd.assert_not_called()
+
+    # M5: 自愈放行清单绝不绕过 TransferOverwriteCheck 的画质降级保护
+    plugin._register_self_heal_allow("/dl/Show.S01E01.1080p.mkv", 1, reason_code="season_not_in_tmdb")
+    ow_ev = SimpleNamespace(
+        fileitem=SimpleNamespace(path="/dl/Show.S01E01.1080p.mkv"),
+        target_path="/lib/Show.S01E01.mkv",
+        target_storage="u115",
+        overwrite_mode="size",
+        overwrite=None,
+        source="",
+        reason="",
+    )
+    with patch.object(
+        plugin,
+        "_lookup_existing_transfer_by_dest",
+        return_value={"status": True, "src": "/dl/Show.S01E01.2160p.HDR.mkv", "title": "Show", "seasons": "S01"},
+    ):
+        plugin.handle_transfer_overwrite_check(FakeEvent(ow_ev))
+        assert ow_ev.overwrite is False
+
+    # 可刮削加更（TMDB Season 0 维护加更词条）：订阅放行加更/Plus，误入正片季时自动改道 Season 0
+    s0_scrapable = [
+        guard_rules.TmdbEpisodeInfo(episode_number=206, air_date="2026-12-07", name="第4季 第9期加更"),
+        guard_rules.TmdbEpisodeInfo(episode_number=214, air_date="2026-12-14", name="第4季 第10期加更"),
+        guard_rules.TmdbEpisodeInfo(episode_number=217, air_date="2026-12-19", name="第4季 特别加更"),
+    ]
+    assert guard_rules.has_scrapable_variety_plus_specials(s0_scrapable, season_number=4) is True
+    ex_allow_plus = guard_rules.build_variety_exclude_for_show(cn_title="现在就出发", allow_plus=True)
+    p_ap = re.compile(ex_allow_plus, re.IGNORECASE)
+    assert not p_ap.search("现在就出发.加更.Natural.High.S04E09.Plus.2026.mkv")
+    assert p_ap.search("现在就出发.纯享.Natural.High.S04E09.Pure.2026.mkv")
+    m_s0 = guard_rules.match_variety_plus_special_episode(
+        "现在就出发.加更.Natural.High.S04E09.Plus.2026.mkv",
+        season_number=4,
+        episode_number=9,
+        s0_episodes=s0_scrapable,
+    )
+    assert m_s0 is not None and m_s0.episode_number == 206
+
+    # 端到端验证：同目录混放「加更 + 纯享」时（包括先纯享后加更与同队列纵深防线）：
+    # 1) handle_transfer_intercept 将 :plus 与 :other 拆分独立队列，绝不互相饿死；
+    # 2) V1 即使同队列混入纯享文件，也会逐文件校验只改道真加更（含中文期号），绝不把纯享覆盖写入 Season 0！
+    fi_pure = SimpleNamespace(path="/dl/NowGo/现在就出发.纯享.Natural.High.S04E09.Pure.2026.mkv")
+    fi_plus = SimpleNamespace(path="/dl/NowGo/现在就出发.加更.Natural.High.S04E09.Plus.2026.mkv")
+    fi_plus_cn = SimpleNamespace(path="/dl/NowGo/现在就出发.第4季第10期加更.2026.mkv")
+    ev_pure = SimpleNamespace(
+        fileitem=fi_pure,
+        meta=SimpleNamespace(begin_season=4, begin_episode=9, end_episode=9, part="", apply_words=[]),
+        mediainfo=SimpleNamespace(type="电视剧", tmdb_id=231620, title="现在就出发", genre_ids=[10764]),
+        target_storage="u115",
+        target_path="/vol1/media/serials/综艺/现在就出发/Season 4/S04E09.mkv",
+        transfer_type="move",
+        cancel=False,
+        source="",
+        reason="",
+    )
+    ev_plus = SimpleNamespace(
+        fileitem=fi_plus,
+        meta=SimpleNamespace(begin_season=4, begin_episode=9, end_episode=9, part="", apply_words=[]),
+        mediainfo=SimpleNamespace(type="电视剧", tmdb_id=231620, title="现在就出发", genre_ids=[10764]),
+        target_storage="u115",
+        target_path="/vol1/media/serials/综艺/现在就出发/Season 4/S04E09.mkv",
+        transfer_type="move",
+        cancel=False,
+        source="",
+        reason="",
+    )
+    with (
+        patch.object(plugin, "_get_tmdb_seasons_cached", return_value=[guard_rules.TmdbSeasonInfo(season_number=4, episode_count=20, air_year=2026)]),
+        patch.object(plugin, "_get_tmdb_episodes_cached", return_value=[]),
+        patch.object(plugin, "_submit_bg_task", return_value=True) as mock_bg_mix,
+    ):
+        plugin.handle_transfer_intercept(FakeEvent(ev_pure))
+        plugin.handle_transfer_intercept(FakeEvent(ev_plus))
+        assert ev_pure.cancel is True and ev_plus.cancel is True
+        # 纯享 (:other) 与 加更 (:plus) 拆分为两个独立批次，均触发各自处理不饿死
+        assert mock_bg_mix.call_count == 2
+
+    dk_plus = "ti:231620:/dl/NowGo:variety_extra_in_main_season:plus"
+    plugin._drain_heal_items(dk_plus)
+    plugin._enqueue_heal_item(dk_plus, fi_plus, fi_plus.path)
+    plugin._enqueue_heal_item(dk_plus, fi_pure, fi_pure.path)  # 故意混入纯享验证纵深防线
+    plugin._enqueue_heal_item(dk_plus, fi_plus_cn, fi_plus_cn.path)  # 中文期号加更
+    routed_calls = []
+    with (
+        patch.object(plugin, "_get_tmdb_episodes_cached", return_value=s0_scrapable),
+        patch.object(
+            plugin,
+            "_trigger_safe_retransfer",
+            side_effect=lambda **kw: (routed_calls.append((kw["src_path"], kw["target_season"], kw.get("target_episode"))), (True, "ok"))[1],
+        ),
+    ):
+        r_v1 = plugin._heal_intercepted_transfer(
+            rec_id="vplus1",
+            dedup_key=dk_plus,
+            fileitem=fi_plus,
+            src_path=fi_plus.path,
+            title="现在就出发",
+            show_titles=["现在就出发"],
+            tmdb_id=231620,
+            meta_season=4,
+            meta_begin_episode=9,
+            intercept_reason="非正片混入",
+            reason_code="variety_extra_in_main_season",
+            decision_details={"extra_tag": "加更"},
+            tmdb_seasons=[guard_rules.TmdbSeasonInfo(season_number=4, episode_count=20, air_year=2026)],
+            season_episodes=[],
+            is_variety=True,
+            target_storage="u115",
+            orig_transfer_type="move",
+            cfg=plugin._snapshot_config(),
+        )
+    assert routed_calls == [
+        (fi_plus.path, 0, 206),
+        (fi_plus_cn.path, 0, 214),
+    ]
+    assert r_v1["heal_status"] == "blocked"  # 同批有 1 个纯享被拦截
+
+    # 用户已在 MP 界面手动清空 exclude 时，撤回接口应平滑同步记录为 rolled_back 而不卡死
+    plugin.save_data(
+        "sub_variety_ledger",
+        [{"sub_id": 902, "title": "现在就出发", "season": 4, "applied_exclude": "纯享|花絮", "previous_exclude": "", "status": "applied"}],
+    )
+    with (
+        patch.object(plugin, "_get_subscription_by_id", return_value={"id": 902, "exclude": ""}),
+        patch.object(plugin, "_update_subscribe_exclude") as mock_upd_cleared,
+    ):
+        rb_clr = plugin.api_rollback_variety_exclude(payload={"sub_id": 902})
+        assert rb_clr["success"] is True
+        mock_upd_cleared.assert_not_called()
+
+
 
 
 

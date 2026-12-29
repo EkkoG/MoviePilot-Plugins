@@ -264,8 +264,10 @@ def build_transfer_intercept_prompt(
     intercept_reason: str,
     tmdb_seasons: Sequence[TmdbSeasonInfo],
     cour_estimate: Optional[CourOffsetEstimate] = None,
+    is_variety: bool = False,
+    variety_hint: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, str]:
-    """构建整理拦截后的异步自愈决策提示词，支持区分全局识别词修复与单文件指定季重整。"""
+    """构建整理拦截后的异步自愈决策提示词，支持区分全局识别词修复、综艺专项策略与单文件指定季重整。"""
     sys_prompt = (
         "你是 MoviePilot 媒体库入库自愈助手。有一个文件在整理入库前被同步拦截了，"
         "请结合源文件路径、被拦截原因、TMDB 分季信息以及你的只读核查工具，判断如何自动修正。\n"
@@ -273,7 +275,8 @@ def build_transfer_intercept_prompt(
         "1. 若属于合并季集数偏移（如 TMDB 只有 Season 1 但源文件标 S02E01），且有 TMDB 日期依据 -> 返回 verdict='offset_rule'，episode_offset 严格采用 TMDB 算出的准确数字。\n"
         "2. 若整个目录/整季资源普遍标错季号或采用数字续集/独立季名（如 大宋提刑官2、The.Outcast.3、神断狄仁杰 S01）-> 返回 verdict='season_rewrite_rule' 与准确 target_season。\n"
         "3. 若只是合集包内偶发单集文件名手误（如 S01 包内夹杂 S05E11），不需要改全局词表 -> 返回 verdict='single_file_retransfer' 与准确 target_season。\n"
-        "4. 若确实匹配错剧或无法安全自动归位 -> 返回 verdict='wrong_match' 或 'uncertain'。\n"
+        "4. 若属于综艺非正片（纯享/加更/花絮/先导/衍生等）试图写入正片季，除非 TMDB 当季该集本身就是该内容，否则返回 verdict='wrong_match' 保持拦截不污染正片。\n"
+        "5. 若确实匹配错剧或无法安全自动归位 -> 返回 verdict='wrong_match' 或 'uncertain'。\n"
         "仅输出一个合法 JSON 对象：\n"
         '{"verdict": "offset_rule|season_rewrite_rule|single_file_retransfer|wrong_match|uncertain", '
         '"confidence": "high|medium|low", "target_season": 1, "episode_offset": 0, '
@@ -283,6 +286,7 @@ def build_transfer_intercept_prompt(
         "src_path": src_path,
         "title": title,
         "tmdb_id": tmdb_id,
+        "is_variety": is_variety,
         "recognized_season": meta_season,
         "recognized_episode": meta_begin_episode,
         "intercept_reason": intercept_reason,
@@ -291,6 +295,8 @@ def build_transfer_intercept_prompt(
             for s in tmdb_seasons
         ],
     }
+    if variety_hint:
+        payload["variety_strategy_hint"] = variety_hint
     if cour_estimate is not None:
         payload["tmdb_cour_offset_estimate"] = {
             "target_season": cour_estimate.target_season,
