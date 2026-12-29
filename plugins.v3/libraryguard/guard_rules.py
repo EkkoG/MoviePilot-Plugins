@@ -63,10 +63,18 @@ _RE_KNOWN_WEB_TAG = re.compile(
 )
 _RE_LITERAL_TOKEN = re.compile(r"[A-Za-z0-9\u4e00-\u9fff]+")
 _RE_SECRET_QS = re.compile(
-    r"([?&](?:api_key|apikey|token|access_token|key|secret)=)([^&\s'\"]+)",
+    r"""((?:[?&]|(?<![A-Za-z0-9_]))["']?[A-Za-z0-9_-]*(?:api_?key|apikey|token|passkey|secret|password)["']?\s*[:=]\s*["']?)([^&\s'",;}\]]+)""",
     re.IGNORECASE,
 )
-_RE_BEARER = re.compile(r"(Bearer\s+)([A-Za-z0-9._\-+/=]{8,})", re.IGNORECASE)
+_RE_COOKIE_SECRET = re.compile(
+    r"""((?:[?&]|(?<![A-Za-z0-9_]))["']?[A-Za-z0-9_-]*cookie["']?\s*[:=]\s*["']?)([^\r\n'"]+)""",
+    re.IGNORECASE,
+)
+_RE_BEARER = re.compile(
+    r"((?:Authorization\s*:\s*)?(?:Bearer|Basic|Token)\s+)([A-Za-z0-9._\-+/=]{6,})",
+    re.IGNORECASE,
+)
+_RE_URL_CREDS = re.compile(r"(://)([^\s/@:'\"]+:[^\s/@'\"]+)(@)")
 _RE_REPLACEMENT_BACKREF = re.compile(r"(?<!\\)(?:\\\\)*\\(?:(\d+)|g<([^>]+)>)")
 _RE_RESERVED_NAMED_GROUP = re.compile(r"\(\?P<(front|mid|back)>")
 _RE_OVERLAPPING_WILDCARDS = re.compile(r"\.[*+]\s*\.[*+]")
@@ -161,12 +169,14 @@ _RE_LEADING_GLOBAL_FLAGS = re.compile(r"^\(\?([aiLmsux]+)\)(.*)$", re.DOTALL)
 
 
 def sanitize_secret_text(text: str, extra_secrets: Sequence[str] = ()) -> str:
-    """脱敏日志或页面错误中的敏感凭据。"""
+    """脱敏日志或页面错误中的敏感凭据（含 URL 凭据、JSON/引号键值、带前缀密钥、Bearer/Basic 与多段 Cookie）。"""
     cleaned = str(text or "")
     for secret in extra_secrets:
         s = str(secret or "").strip()
         if len(s) >= 4:
             cleaned = cleaned.replace(s, "***")
+    cleaned = _RE_URL_CREDS.sub(r"\1***:***\3", cleaned)
+    cleaned = _RE_COOKIE_SECRET.sub(r"\1***", cleaned)
     cleaned = _RE_SECRET_QS.sub(r"\1***", cleaned)
     cleaned = _RE_BEARER.sub(r"\1***", cleaned)
     return cleaned
@@ -393,6 +403,7 @@ class GuardConfig:
     enable_overwrite_guard: bool = True
     enable_subscribe_prerule: bool = True
     enable_variety_guard: bool = True
+    enable_variety_learning: bool = True
     auto_pause_mismatch: bool = True
     auto_apply_rules: bool = True
     auto_retransfer_healed: bool = True
@@ -594,10 +605,11 @@ def classify_variety_extra_tag(
     *,
     show_titles: Sequence[str] = (),
     allow_main_override: bool = True,
+    extra_learned_tokens: Sequence[str] = (),
 ) -> str:
     """
-    判断综艺文件名/种子标题是否属于非正片（纯享/加更/花絮/先导/衍生/陪看/彩蛋等）。
-    自动剥离节目本身片名与 Disney+/Paramount+/AppleTV+ 等流媒体厂牌，避免自撞与误伤。
+    判断综艺文件名/种子标题是否属于非正片（纯享/加更/花絮/先导/衍生/陪看等 + 已通过零误伤回归的自学习词条）。
+    自动剥离节目本身片名与 HDR10+/Dolby Digital Plus/Disney+ 等音视频和流媒体厂牌，避免自撞与误伤。
     命中返回具体标签，正片返回空串。
     """
     raw = str(text or "").strip()
@@ -620,6 +632,21 @@ def classify_variety_extra_tag(
         pat = re.escape(tok).replace(r"\.", r"[\s._-]+")
         if re.search(rf"(?<![A-Za-z0-9]){pat}(?![A-Za-z0-9])", cleaned_no_brands, re.IGNORECASE):
             return tok
+
+    for tok in extra_learned_tokens or ():
+        t = str(tok or "").strip()
+        if not t:
+            continue
+        if all("\u4e00" <= ch <= "\u9fff" for ch in t):
+            if t in cleaned_no_brands:
+                return t
+        else:
+            segs = [re.escape(seg) for seg in re.split(r"[\s._-]+", t) if seg]
+            if not segs:
+                continue
+            pat = r"[\s._-]+".join(segs)
+            if re.search(rf"(?<![A-Za-z0-9]){pat}(?![A-Za-z0-9])", cleaned_no_brands, re.IGNORECASE):
+                return t
     return ""
 
 
@@ -697,10 +724,12 @@ def build_variety_exclude_for_show(
     en_title: str = "",
     existing_default_exclude: str = "",
     allow_plus: bool = False,
+    extra_learned_tokens: Sequence[str] = (),
 ) -> str:
     """
     为综艺订阅生成防误伤的非正片排除正则：
       - 自动剔除出现在该综艺自身中英文片名里的词（含简繁成对与分隔符归一化），绝不屏蔽自己；
+      - 合并已通过 200 条正片零误伤回归的自学习词条；
       - 当 allow_plus=True（TMDB Season 0 持续维护了加更可正常刮削）时放行「加更/Plus」；
       - Plus 词前加流媒体厂牌与音视频编码负向回顾，不误杀 HDR10.Plus / Dolby.Digital.Plus / Disney.Plus 等；
       - 若宿主配置了全局默认订阅排除词，安全转换行首全局标志并合并保留，返回前用 re.compile 校验。
@@ -730,6 +759,22 @@ def build_variety_exclude_for_show(
             )
         else:
             en_kept.append(re.escape(tok).replace(r"\.", r"[\s._-]+"))
+
+    for raw_t in extra_learned_tokens or ():
+        t = str(raw_t or "").strip()
+        if not t:
+            continue
+        if all("\u4e00" <= ch <= "\u9fff" for ch in t):
+            if t not in cn_l and t not in cn_kept:
+                cn_kept.append(re.escape(t))
+        else:
+            t_plain = re.sub(r"[\s._-]+", " ", t).lower()
+            if t_plain not in en_norm:
+                segs = [re.escape(seg) for seg in re.split(r"[\s._-]+", t) if seg]
+                if segs:
+                    ep = r"[\s._-]+".join(segs)
+                    if ep not in en_kept:
+                        en_kept.append(ep)
 
     parts: List[str] = []
     if cn_kept:
@@ -984,6 +1029,8 @@ def resolve_variety_split_target(
 def precheck_torrent_candidate(
     candidate: TorrentCandidate,
     tmdb_seasons: Sequence[TmdbSeasonInfo],
+    *,
+    extra_learned_tokens: Sequence[str] = (),
 ) -> List[PrecheckSignal]:
     """对新加入下载器的剧集种子执行确定性预检，返回异常信号列表。"""
     if candidate.media_type != "tv":
@@ -993,8 +1040,20 @@ def precheck_torrent_candidate(
     # 综艺非正片混入正片季预检（区分主标题强命中与仅副标题提及，避免副标题「含彩蛋/下期预告」误暂停正片）
     if candidate.is_variety and (candidate.meta_season is None or candidate.meta_season > 0):
         show_titles = [t for t in (candidate.media_title, *candidate.media_alt_titles) if t]
-        title_tag = classify_variety_extra_tag(candidate.torrent_title, show_titles=show_titles)
-        sub_tag = "" if title_tag else classify_variety_extra_tag(candidate.torrent_subtitle, show_titles=show_titles)
+        title_tag = classify_variety_extra_tag(
+            candidate.torrent_title,
+            show_titles=show_titles,
+            extra_learned_tokens=extra_learned_tokens,
+        )
+        sub_tag = (
+            ""
+            if title_tag
+            else classify_variety_extra_tag(
+                candidate.torrent_subtitle,
+                show_titles=show_titles,
+                extra_learned_tokens=extra_learned_tokens,
+            )
+        )
         if title_tag:
             signals.append(
                 PrecheckSignal(
@@ -2152,6 +2211,7 @@ def evaluate_transfer_intercept(
     show_titles: Sequence[str] = (),
     tmdb_season_episodes: Sequence[TmdbEpisodeInfo] = (),
     meta_part: str = "",
+    extra_learned_tokens: Sequence[str] = (),
 ) -> TransferInterceptDecision:
     """
     毫秒级同步整理前判定（纯内存逻辑，0 阻塞，低误报设计）：
@@ -2187,7 +2247,7 @@ def evaluate_transfer_intercept(
     # 2. 综艺专项同步护栏（非正片入正片季 / 日期命名映射 / 上下分段策略对齐）
     if is_variety:
         # 2a. 仅检查文件名（不检查父目录，因为多组会把正片与纯享/加更放在同一个父目录下）
-        extra_tag = classify_variety_extra_tag(base, show_titles=show_titles)
+        extra_tag = classify_variety_extra_tag(base, show_titles=show_titles, extra_learned_tokens=extra_learned_tokens)
         if extra_tag:
             # 若 TMDB 当集标题本身就包含该标签（例如 TMDB 明确把先导片编成 E01），则视为合法正片位不误拦
             ep_title_allows = False
@@ -2384,6 +2444,7 @@ def evaluate_overwrite_check(
     tmdb_seasons: Sequence[TmdbSeasonInfo] = (),
     is_variety: bool = False,
     show_titles: Sequence[str] = (),
+    extra_learned_tokens: Sequence[str] = (),
 ) -> OverwriteDecision:
     """
     同路径覆盖前的同步裁判：
@@ -2399,8 +2460,8 @@ def evaluate_overwrite_check(
     old_base = os.path.basename(str(existing_src_hint or "").replace("\\", "/"))
 
     if is_variety:
-        new_extra = classify_variety_extra_tag(new_base, show_titles=show_titles)
-        old_extra = classify_variety_extra_tag(old_base, show_titles=show_titles)
+        new_extra = classify_variety_extra_tag(new_base, show_titles=show_titles, extra_learned_tokens=extra_learned_tokens)
+        old_extra = classify_variety_extra_tag(old_base, show_titles=show_titles, extra_learned_tokens=extra_learned_tokens)
         if new_extra and not old_extra:
             return OverwriteDecision(
                 reject_overwrite=True,
@@ -2484,6 +2545,7 @@ def audit_transfer_history_rows(
     tmdb_seasons_by_id: Optional[Dict[int, Sequence[TmdbSeasonInfo]]] = None,
     variety_tmdb_ids: Optional[Set[int]] = None,
     enable_variety_audit: bool = True,
+    extra_learned_tokens: Sequence[str] = (),
 ) -> List[CrossSeasonFinding]:
     """巡检近期成功整理记录，发现跨年混入、季号超界、集数超界与综艺非正片混入正片季。"""
     seasons_lookup = tmdb_seasons_by_id or {}
@@ -2513,7 +2575,7 @@ def audit_transfer_history_rows(
         key = (tid, season)
         if enable_variety_audit and (tid in variety_ids or "综艺" in dest or "綜藝" in dest):
             base_src = os.path.basename(src.replace("\\", "/"))
-            extra_tag = classify_variety_extra_tag(base_src, show_titles=[title])
+            extra_tag = classify_variety_extra_tag(base_src, show_titles=[title], extra_learned_tokens=extra_learned_tokens)
             if extra_tag:
                 vb = variety_extra_buckets.setdefault(
                     key,

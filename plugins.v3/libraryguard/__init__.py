@@ -1,4 +1,4 @@
-"""MoviePilot v3 插件：媒体库守护（搜索订阅预配识别词 + 综艺专项护栏 + 同步整理/覆写拦截自愈 + 下载前预检 + .strm 刷新 + 健康巡检）。"""
+"""MoviePilot v3 插件：媒体库守护（搜索订阅预配识别词 + 综艺闭环自强化与护栏 + 同步整理/覆写拦截自愈 + 下载前预检 + .strm 刷新 + 健康巡检）。"""
 
 from __future__ import annotations
 
@@ -47,6 +47,7 @@ from .guard_rules import (
     evaluate_overwrite_check,
     evaluate_transfer_intercept,
     extract_air_date_from_filename,
+    extract_release_group,
     extract_sequel_hint_from_text,
     extract_tmdb_id_from_record,
     extract_variety_part_from_filename,
@@ -69,6 +70,31 @@ from .guard_rules import (
     verify_custom_identifier_rule,
 )
 from .guard_tools import GuardToolRuntime, run_tool_assisted_review
+from .variety_learning import (
+    build_variety_learning_prompt,
+    build_variety_missing_diag_prompt,
+    diagnose_overdue_variety_deterministic,
+    extract_candidate_extra_tokens_from_observations,
+    extract_relevant_log_lines,
+    find_overdue_variety_subscriptions,
+    is_video_filename,
+    parse_variety_learning_response,
+    parse_variety_missing_diag_response,
+    update_variety_show_profile,
+    validate_learned_extra_token,
+    verify_token_grounded_in_observations,
+)
+
+# 动态兼容不同 MoviePilot v3 小版本（如 v3.1.7–v3.2.x 尚无 ResourceSubmit 事件）
+_EVENT_RESOURCE_SELECTION = getattr(ChainEventType, "ResourceSelection", None)
+_EVENT_RESOURCE_SUBMIT = getattr(ChainEventType, "ResourceSubmit", None)
+_EVENT_TRANSFER_FAILED = getattr(EventType, "TransferFailed", None)
+
+
+def _register_optional_event(event_type: Any) -> Callable[[Any], Any]:
+    if event_type is None:
+        return lambda fn: fn
+    return eventmanager.register(event_type)
 from .llm_reviewer import (
     DownloadVerdict,
     build_download_verdict_prompt,
@@ -376,11 +402,12 @@ def _get_subscribe_oper() -> Any:
 class LibraryGuard(_PluginBase):
     plugin_name = "媒体库守护"
     plugin_desc = (
-        "搜索订阅自动预配识别词与综艺非正片排除词，整理入库与覆写前同步拦截错季、超集、综艺非正片混入、"
-        "日期/上下集策略不符及画质降级并自动修复重整，自动刷新被覆盖的 .strm 媒体信息，定时巡检跨季与杜比视界 P5。"
+        "搜索订阅自动预配识别词与综艺非正片排除词，通过搜索选择/提交前钩子与日志闭环自强化综艺词典和缺集自诊，"
+        "整理入库与覆写前同步拦截错季、超集、综艺非正片混入、日期/上下集策略不符及画质降级并自动修复重整，"
+        "自动刷新被覆盖的 .strm 媒体信息，定时巡检跨季与杜比视界 P5。"
     )
     plugin_icon = "Emby_A.png"
-    plugin_version = "2.1.0"
+    plugin_version = "2.2.0"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "libraryguard_"
@@ -393,6 +420,7 @@ class LibraryGuard(_PluginBase):
         self._data_lock = threading.RLock()
         self._rules_lock = threading.Lock()
         self._audit_lock = threading.Lock()
+        self._learn_lock = threading.Lock()
         self._strm_lock = threading.Lock()
         self._dl_pool_lock = threading.Lock()
         self._dl_pool: Optional[ThreadPoolExecutor] = None
@@ -404,6 +432,7 @@ class LibraryGuard(_PluginBase):
         self._tmdb_episodes_cache: Dict[Tuple[int, int], Tuple[float, List[TmdbEpisodeInfo]]] = {}
         self._tmdb_variety_cache: Dict[int, Tuple[float, bool]] = {}
         self._tmdb_en_title_cache: Dict[int, Tuple[float, str]] = {}
+        self._learned_tokens_cache: Optional[Tuple[str, ...]] = None
         self._heal_lock = threading.Lock()
         self._self_heal_allowlist: Dict[Tuple[str, int], Tuple[float, str]] = {}
         self._retransferred_paths: Dict[str, float] = {}
@@ -418,6 +447,7 @@ class LibraryGuard(_PluginBase):
         self._enable_overwrite_guard: bool = True
         self._enable_subscribe_prerule: bool = True
         self._enable_variety_guard: bool = True
+        self._enable_variety_learning: bool = True
         self._auto_pause_mismatch: bool = True
         self._auto_apply_rules: bool = True
         self._auto_retransfer_healed: bool = True
@@ -437,6 +467,7 @@ class LibraryGuard(_PluginBase):
 
     def init_plugin(self, config: Optional[dict] = None) -> None:
         self._stop_event.clear()
+        self._invalidate_learned_tokens_cache()
         if not config:
             return
         with self._config_lock:
@@ -446,6 +477,7 @@ class LibraryGuard(_PluginBase):
             self._enable_overwrite_guard = bool(config.get("enable_overwrite_guard", True))
             self._enable_subscribe_prerule = bool(config.get("enable_subscribe_prerule", True))
             self._enable_variety_guard = bool(config.get("enable_variety_guard", True))
+            self._enable_variety_learning = bool(config.get("enable_variety_learning", True))
             self._auto_pause_mismatch = bool(config.get("auto_pause_mismatch", True))
             self._auto_apply_rules = bool(config.get("auto_apply_rules", True))
             self._auto_retransfer_healed = bool(config.get("auto_retransfer_healed", True))
@@ -472,6 +504,7 @@ class LibraryGuard(_PluginBase):
                 enable_overwrite_guard=self._enable_overwrite_guard,
                 enable_subscribe_prerule=self._enable_subscribe_prerule,
                 enable_variety_guard=self._enable_variety_guard,
+                enable_variety_learning=self._enable_variety_learning,
                 auto_pause_mismatch=self._auto_pause_mismatch,
                 auto_apply_rules=self._auto_apply_rules,
                 auto_retransfer_healed=self._auto_retransfer_healed,
@@ -884,6 +917,137 @@ class LibraryGuard(_PluginBase):
         self._set_tmdb_en_title_cache(tid, en_t, ttl=ttl)
         return en_t
 
+    def _is_variety_fast_no_io(
+        self,
+        tmdb_id: Optional[int],
+        *,
+        mediainfo: Any = None,
+        category: str = "",
+        dest_hint: str = "",
+    ) -> bool:
+        """零网络 IO 的快速综艺判定（仅供 ResourceSelection / ResourceSubmit 等高频同步钩子使用）。"""
+        if mediainfo is not None:
+            g_ids = _field_of(mediainfo, "genre_ids") or ()
+            cat = str(_field_of(mediainfo, "category") or category or "").strip()
+            if is_variety_media(genre_ids=g_ids, category=cat):
+                if tmdb_id is not None:
+                    self._set_tmdb_variety_cache(int(tmdb_id), True, ttl=_TMDB_SEASONS_CACHE_TTL)
+                return True
+            if g_ids:
+                if tmdb_id is not None:
+                    self._set_tmdb_variety_cache(int(tmdb_id), False, ttl=_TMDB_SEASONS_CACHE_TTL)
+                return False
+        dest_norm = str(dest_hint or "").replace("\\", "/")
+        if "综艺" in dest_norm or "綜藝" in dest_norm:
+            return True
+        if category and is_variety_media(category=category):
+            return True
+        if tmdb_id is None:
+            return False
+        now = time.monotonic()
+        with self._tmdb_cache_lock:
+            hit = self._tmdb_variety_cache.get(int(tmdb_id))
+            return bool(hit[1]) if (hit is not None and now < hit[0]) else False
+
+    def _is_scrapable_plus_fast_no_io(self, tmdb_id: Optional[int], season: Optional[int]) -> Optional[bool]:
+        """零网络 IO 读取已缓存的 TMDB Season 0 加更可刮削判定；未缓存时返回 None（调用方保持放行避免误伤）。"""
+        if tmdb_id is None:
+            return None
+        now = time.monotonic()
+        with self._tmdb_cache_lock:
+            hit = self._tmdb_episodes_cache.get((int(tmdb_id), 0))
+            if hit is not None and now < hit[0]:
+                return has_scrapable_variety_plus_specials(hit[1], season_number=season)
+        return None
+
+    def _get_active_learned_tokens(self) -> Tuple[str, ...]:
+        """线程安全获取当前生效的自学习综艺非正片词条（带内存缓存，避免同步钩子反复查库）。"""
+        with self._data_lock:
+            if self._learned_tokens_cache is not None:
+                return self._learned_tokens_cache
+            rows = self._load_list_data("learned_variety_extra_tokens")
+            active = tuple(
+                str(r.get("token") or "").strip()
+                for r in rows
+                if isinstance(r, dict) and r.get("status") == "applied" and str(r.get("token") or "").strip()
+            )
+            self._learned_tokens_cache = active
+            return active
+
+    def _invalidate_learned_tokens_cache(self) -> None:
+        with self._data_lock:
+            self._learned_tokens_cache = None
+
+    def _record_variety_observations_batch(self, obs_list: Sequence[Dict[str, Any]]) -> None:
+        """异步去重落盘综艺搜索/提交/失败观测样本（上限 200 条）并顺带更新单节目发布组策略档案。"""
+        if not obs_list:
+            return
+        now_s = _now_str()
+        with self._data_lock:
+            existing = self._load_list_data("variety_observations")
+            seen_keys = {
+                (
+                    str(o.get("source") or ""),
+                    int(o.get("tmdb_id") or 0),
+                    str(o.get("torrent_title") or ""),
+                    str((o.get("inner_files") or [""])[0] if o.get("inner_files") else ""),
+                )
+                for o in existing
+                if isinstance(o, dict)
+            }
+            profiles = self._load_dict_data("variety_show_profiles")
+            changed_obs = False
+            changed_prof = False
+
+            for item in obs_list:
+                tid = int(item.get("tmdb_id") or 0)
+                t_title = str(item.get("torrent_title") or "").strip()
+                inner = [str(f)[:160] for f in (item.get("inner_files") or ())[:8] if str(f or "").strip()]
+                key = (str(item.get("source") or ""), tid, t_title, inner[0] if inner else "")
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    rec = {
+                        "ts": now_s,
+                        "source": str(item.get("source") or ""),
+                        "tmdb_id": tid,
+                        "title": str(item.get("title") or "").strip()[:60],
+                        "season": item.get("season"),
+                        "episodes": list(item.get("episodes") or ())[:10],
+                        "torrent_title": t_title[:200],
+                        "subtitle": str(item.get("subtitle") or "").strip()[:160],
+                        "inner_files": inner,
+                        "release_group": str(item.get("release_group") or "").strip()[:40],
+                        "matched_known_extra": str(item.get("matched_known_extra") or "").strip()[:30],
+                    }
+                    existing.insert(0, rec)
+                    changed_obs = True
+
+                if tid > 0:
+                    grp = str(item.get("release_group") or "").strip()
+                    if grp or item.get("matched_known_extra"):
+                        p_key = str(tid)
+                        profiles[p_key] = update_variety_show_profile(
+                            profiles.get(p_key) if isinstance(profiles.get(p_key), dict) else None,
+                            tmdb_id=tid,
+                            title=str(item.get("title") or "").strip(),
+                            release_group=grp,
+                            extra_tag=str(item.get("matched_known_extra") or "").strip(),
+                            updated_at=now_s,
+                        )
+                        changed_prof = True
+
+            if changed_obs:
+                self.save_data("variety_observations", existing[:200])
+            if changed_prof:
+                if len(profiles) > 100:
+                    sorted_p = sorted(
+                        profiles.items(),
+                        key=lambda kv: str((kv[1] or {}).get("updated_at") or ""),
+                        reverse=True,
+                    )[:100]
+                    profiles = dict(sorted_p)
+                self.save_data("variety_show_profiles", profiles)
+
     @staticmethod
     def _fetch_tmdb_tv_info(tmdb_id: int) -> Dict[str, Any]:
         try:
@@ -1284,6 +1448,7 @@ class LibraryGuard(_PluginBase):
                 en_title=en_title,
                 existing_default_exclude=default_ex,
                 allow_plus=variety_allows_plus,
+                extra_learned_tokens=self._get_active_learned_tokens(),
             )
             if variety_ex and self._update_subscribe_exclude(
                 sub_id,
@@ -1630,6 +1795,7 @@ class LibraryGuard(_PluginBase):
             else []
         )
 
+        learned_tokens = self._get_active_learned_tokens() if is_variety else ()
         decision = evaluate_transfer_intercept(
             src_path=src_path,
             meta_season=meta_season,
@@ -1641,6 +1807,7 @@ class LibraryGuard(_PluginBase):
             show_titles=show_titles,
             tmdb_season_episodes=season_eps,
             meta_part=meta_part,
+            extra_learned_tokens=learned_tokens,
         )
         if not decision.should_cancel:
             return
@@ -1768,7 +1935,11 @@ class LibraryGuard(_PluginBase):
                         seen_paths_v1.add(norm_q)
                         q_base = os.path.basename(norm_q)
                         # 纵深防线：逐文件校验确属「加更/Plus」，绝不把同批次的纯享/花絮改道覆盖 Season 0 真加更
-                        q_tag = classify_variety_extra_tag(q_base, show_titles=eff_show_titles)
+                        q_tag = classify_variety_extra_tag(
+                            q_base,
+                            show_titles=eff_show_titles,
+                            extra_learned_tokens=self._get_active_learned_tokens(),
+                        )
                         if q_tag not in ("加更", "Plus"):
                             blocked_cnt += 1
                             continue
@@ -2305,6 +2476,7 @@ class LibraryGuard(_PluginBase):
             tmdb_seasons=tmdb_seasons,
             is_variety=is_variety,
             show_titles=show_titles,
+            extra_learned_tokens=self._get_active_learned_tokens() if is_variety else (),
         )
         if not decision.reject_overwrite:
             return
@@ -2350,6 +2522,293 @@ class LibraryGuard(_PluginBase):
                 f"被拦新片：{os.path.basename(src_path.replace(chr(92), '/'))}\n"
                 f"库内原文件未受影响，本地种子文件未删除。",
             )
+
+    # ------------------------------------------------------------------
+    # 模块 C2：搜索选择与提交下载器前闭环观测/拦截（ResourceSelection / ResourceSubmit / TransferFailed）
+    # ------------------------------------------------------------------
+
+    @_register_optional_event(_EVENT_RESOURCE_SELECTION)
+    def handle_resource_selection(self, event: Event) -> None:
+        """
+        订阅/搜索候选选择阶段同步钩子（零同步网络 IO）：
+          1. 采样所有综艺候选种子标题/副标题供闭环自强化学习；
+          2. 仅对自动订阅来源（origin 以 subscribe 开头）且为单集候选时，提前滤除主标题明确命中的不可刮削综艺非正片；
+             多集/整季合集包延后交给 ResourceSubmit（按内部 file_list）与 TransferIntercept 精准处理；
+             保留上游插件已经写入的 updated_contexts，绝不覆盖清空。
+        """
+        cfg = self._snapshot_config()
+        if not cfg.enabled or (not cfg.enable_variety_guard and not cfg.enable_variety_learning) or self._stop_event.is_set():
+            return
+        if not event or not event.event_data:
+            return
+        data = event.event_data
+        contexts = (
+            data.updated_contexts
+            if (getattr(data, "updated", False) and getattr(data, "updated_contexts", None) is not None)
+            else _field_of(data, "contexts")
+        )
+        if not isinstance(contexts, list) or not contexts:
+            return
+
+        origin_l = str(_field_of(data, "origin") or "").strip().lower()
+        is_auto_subscribe = origin_l.startswith("subscribe")
+        learned_tokens = self._get_active_learned_tokens()
+        kept: List[Any] = []
+        filtered_any = False
+        obs_batch: List[Dict[str, Any]] = []
+
+        for ctx in contexts:
+            media_info = _field_of(ctx, "media_info")
+            meta_info = _field_of(ctx, "meta_info")
+            torrent_info = _field_of(ctx, "torrent_info")
+            if normalize_media_type(_field_of(media_info, "type") or _field_of(meta_info, "type")) != "tv":
+                kept.append(ctx)
+                continue
+            tid = extract_tmdb_id_from_record(
+                {
+                    "tmdb_id": _field_of(media_info, "tmdb_id"),
+                    "media_source": _field_of(media_info, "media_source"),
+                    "media_id": _field_of(media_info, "media_id"),
+                }
+            )
+            if not self._is_variety_fast_no_io(tid, mediainfo=media_info):
+                kept.append(ctx)
+                continue
+
+            t_title = str(_field_of(torrent_info, "title") or _field_of(meta_info, "org_string") or "").strip()
+            t_sub = str(_field_of(torrent_info, "description") or _field_of(meta_info, "subtitle") or "").strip()
+            m_title = str(_field_of(media_info, "title") or _field_of(meta_info, "name") or "").strip()
+            show_titles = [
+                str(t).strip()
+                for t in (m_title, _field_of(media_info, "original_title"), _field_of(media_info, "en_title"))
+                if str(t or "").strip()
+            ]
+            meta_season = parse_season_number(_field_of(meta_info, "begin_season"))
+            meta_ep = _safe_int(_field_of(meta_info, "begin_episode"), 0, 0, 9999) or None
+            meta_ep2 = _safe_int(_field_of(meta_info, "end_episode"), 0, 0, 9999) or None
+            extra_tag = classify_variety_extra_tag(
+                t_title,
+                show_titles=show_titles,
+                extra_learned_tokens=learned_tokens,
+            )
+
+            if cfg.enable_variety_learning and t_title:
+                obs_batch.append(
+                    {
+                        "source": "resource_selection",
+                        "tmdb_id": tid or 0,
+                        "title": m_title,
+                        "season": meta_season,
+                        "episodes": [meta_ep] if meta_ep else [],
+                        "torrent_title": t_title,
+                        "subtitle": t_sub,
+                        "release_group": extract_release_group(t_title),
+                        "matched_known_extra": extra_tag,
+                    }
+                )
+
+            # 整季/多集合集包（例如「S04.全集含花絮」）延后交给 ResourceSubmit 按真实 file_list 判定，不在选种阶段误杀
+            t_low = t_title.lower()
+            is_pack = bool(
+                (meta_ep2 is not None and meta_ep is not None and meta_ep2 > meta_ep)
+                or (meta_ep is None and any(k in t_low for k in ("全集", "合集", "complete", "collection")))
+            )
+
+            should_drop = False
+            if cfg.enable_variety_guard and is_auto_subscribe and extra_tag and not is_pack and (meta_season is None or meta_season > 0):
+                if extra_tag in ("加更", "Plus"):
+                    # 仅当已缓存明确判定该综艺 Season 0 不可刮削加更时才在选种阶段剔除；未缓存时放行交给入库前 V1 判定
+                    scrapable = self._is_scrapable_plus_fast_no_io(tid, meta_season)
+                    if scrapable is False:
+                        should_drop = True
+                elif extra_tag in ("先导", "先導", "Pilot"):
+                    # 无论 meta_ep 为 1 还是 None，仅当已缓存非空当季分集且确认 E01 非先导片时才剔除（冷缓存放行）
+                    with self._tmdb_cache_lock:
+                        ep_hit = self._tmdb_episodes_cache.get((int(tid), int(meta_season or 1))) if tid else None
+                    if ep_hit is not None and time.monotonic() < ep_hit[0] and ep_hit[1] and not is_tmdb_episode_pilot(ep_hit[1], 1):
+                        should_drop = True
+                else:
+                    should_drop = True
+
+            if should_drop:
+                filtered_any = True
+            else:
+                kept.append(ctx)
+
+        if filtered_any:
+            data.updated = True
+            data.updated_contexts = kept
+            data.source = self.__class__.__name__
+
+        if obs_batch:
+            key = f"vobs_sel:{_short_id(str(len(obs_batch)) + ':' + obs_batch[0]['torrent_title'])}"
+            self._submit_bg_task(key, lambda: self._record_variety_observations_batch(obs_batch))
+
+    @_register_optional_event(_EVENT_RESOURCE_SUBMIT)
+    def handle_resource_submit(self, event: Event) -> None:
+        """
+        种子解析完成后、提交下载器前的同步钩子（含真实内部 file_list）：
+          1. 采集种子内真实视频文件名供闭环自学习；
+          2. 对非用户手选的自动综艺任务：若种子内 100% 视频文件均为不可刮削非正片则直接取消提交；
+             若为混合整季包（同时含正片与非正片）则放行，由整理前 TransferIntercept 逐文件精准处理。
+        """
+        cfg = self._snapshot_config()
+        if not cfg.enabled or (not cfg.enable_variety_guard and not cfg.enable_variety_learning) or self._stop_event.is_set():
+            return
+        if not event or not event.event_data:
+            return
+        data = event.event_data
+        if getattr(data, "cancel", False):
+            return
+
+        context = _field_of(data, "context")
+        media_info = _field_of(context, "media_info")
+        meta_info = _field_of(context, "meta_info")
+        torrent_info = _field_of(context, "torrent_info")
+        if normalize_media_type(_field_of(media_info, "type") or _field_of(meta_info, "type")) != "tv":
+            return
+        tid = extract_tmdb_id_from_record(
+            {
+                "tmdb_id": _field_of(media_info, "tmdb_id"),
+                "media_source": _field_of(media_info, "media_source"),
+                "media_id": _field_of(media_info, "media_id"),
+            }
+        )
+        cat = str((_field_of(data, "options") or {}).get("media_category") or "").strip() if isinstance(_field_of(data, "options"), dict) else ""
+        if not self._is_variety_fast_no_io(tid, mediainfo=media_info, category=cat):
+            return
+
+        t_title = str(_field_of(torrent_info, "title") or _field_of(data, "folder_name") or _field_of(meta_info, "org_string") or "").strip()
+        t_sub = str(_field_of(torrent_info, "description") or _field_of(meta_info, "subtitle") or "").strip()
+        m_title = str(_field_of(media_info, "title") or _field_of(meta_info, "name") or "").strip()
+        show_titles = [
+            str(t).strip()
+            for t in (m_title, _field_of(media_info, "original_title"), _field_of(media_info, "en_title"))
+            if str(t or "").strip()
+        ]
+        meta_season = parse_season_number(_field_of(meta_info, "begin_season"))
+        raw_files = list(_field_of(data, "file_list") or ())
+        video_files = [str(f) for f in raw_files if is_video_filename(str(f))]
+        learned_tokens = self._get_active_learned_tokens()
+
+        if cfg.enable_variety_learning and (t_title or video_files):
+            sample_tag = classify_variety_extra_tag(t_title, show_titles=show_titles, extra_learned_tokens=learned_tokens)
+            obs = [
+                {
+                    "source": "resource_submit",
+                    "tmdb_id": tid or 0,
+                    "title": m_title,
+                    "season": meta_season,
+                    "episodes": sorted(int(e) for e in (_field_of(data, "episodes") or ()) if isinstance(e, int))[:10],
+                    "torrent_title": t_title,
+                    "subtitle": t_sub,
+                    "inner_files": [os.path.basename(f.replace("\\", "/")) for f in video_files[:8]],
+                    "release_group": extract_release_group(t_title),
+                    "matched_known_extra": sample_tag,
+                }
+            ]
+            self._submit_bg_task(f"vobs_sub:{_short_id(t_title)}", lambda: self._record_variety_observations_batch(obs))
+
+        user_specified = bool(_field_of(data, "user_specified"))
+        if not cfg.enable_variety_guard or user_specified or not video_files or (meta_season is not None and meta_season <= 0):
+            return
+
+        blocked_tags: List[str] = []
+        scrapable_plus = self._is_scrapable_plus_fast_no_io(tid, meta_season)
+        for vf in video_files:
+            base = os.path.basename(vf.replace("\\", "/"))
+            tag = classify_variety_extra_tag(base, show_titles=show_titles, extra_learned_tokens=learned_tokens)
+            if not tag:
+                # 包含至少 1 个正片视频文件 -> 混合整季包放行下载，交由整理拦截逐文件过滤
+                return
+            if tag in ("加更", "Plus") and scrapable_plus is not False:
+                return
+            if tag in ("先导", "先導", "Pilot"):
+                with self._tmdb_cache_lock:
+                    ep_hit = self._tmdb_episodes_cache.get((int(tid), int(meta_season or 1))) if tid else None
+                if ep_hit is None or time.monotonic() >= ep_hit[0] or not ep_hit[1] or is_tmdb_episode_pilot(ep_hit[1], 1):
+                    return
+            blocked_tags.append(tag)
+
+        # 全部视频文件均为不可刮削综艺非正片 -> 提交下载器前直接取消
+        uniq_tags = " / ".join(sorted(set(blocked_tags))[:3])
+        reason = f"种子内全部 {len(video_files)} 个视频文件均为综艺非正片（{uniq_tags}），已阻止提交下载器"
+        data.cancel = True
+        data.source = self.__class__.__name__
+        data.reason = reason
+
+        dedup_key = f"rs:{tid}:{_short_id(t_title or video_files[0])}"
+        if not self._claim_intercept_dedup(dedup_key):
+            return
+        rec_id = _short_id(f"{dedup_key}:{_now_ts()}")
+        rec = {
+            "id": rec_id,
+            "time": _now_str(),
+            "kind": "resource_submit_guard",
+            "title": m_title or t_title,
+            "tmdb_id": tid,
+            "src_path": t_title or video_files[0],
+            "meta_season": meta_season,
+            "reason_code": "variety_extra_torrent_submit",
+            "reason": reason,
+            "heal_status": "blocked",
+            "status": "blocked",
+        }
+        with self._data_lock:
+            items = [x for x in self._load_list_data("intercepted_transfers") if x.get("id") != rec_id]
+            items.insert(0, rec)
+            self.save_data("intercepted_transfers", items[:_MAX_INTERCEPTED_RECORDS])
+
+    @_register_optional_event(_EVENT_TRANSFER_FAILED)
+    def handle_transfer_failed(self, event: Event) -> None:
+        """记录整理失败的综艺视频文件样本，供缺集自诊与自学习分析。"""
+        cfg = self._snapshot_config()
+        if not cfg.enabled or not cfg.enable_variety_learning or self._stop_event.is_set():
+            return
+        if not event or not event.event_data:
+            return
+        data = event.event_data
+        fileitem = _field_of(data, "fileitem")
+        meta = _field_of(data, "meta")
+        mediainfo = _field_of(data, "mediainfo")
+        transferinfo = _field_of(data, "transferinfo")
+        src_path = str(_field_of(fileitem, "path") or "").strip()
+        if not src_path:
+            return
+        base = os.path.basename(src_path.replace("\\", "/"))
+        if not is_video_filename(base):
+            return
+        tid = extract_tmdb_id_from_record(
+            {
+                "tmdb_id": _field_of(mediainfo, "tmdb_id"),
+                "media_source": _field_of(mediainfo, "media_source"),
+                "media_id": _field_of(mediainfo, "media_id"),
+            }
+        )
+        if not self._is_variety_fast_no_io(tid, mediainfo=mediainfo):
+            return
+        title = str(_field_of(mediainfo, "title") or _field_of(meta, "name") or "").strip()
+        fail_msg = str(
+            _field_of(transferinfo, "message")
+            or _field_of(data, "message")
+            or _field_of(data, "errmsg")
+            or ""
+        ).strip()[:120]
+        obs = [
+            {
+                "source": "transfer_failed",
+                "tmdb_id": tid or 0,
+                "title": title,
+                "season": parse_season_number(_field_of(meta, "begin_season")),
+                "episodes": [],
+                "torrent_title": base,
+                "subtitle": fail_msg,
+                "inner_files": [base],
+                "release_group": extract_release_group(base),
+                "matched_known_extra": "",
+            }
+        ]
+        self._submit_bg_task(f"vobs_tf:{_short_id(src_path)}", lambda: self._record_variety_observations_batch(obs))
 
     # ------------------------------------------------------------------
     # 模块 D：下载前预检（EventType.DownloadAdded 异步执行，不阻塞下载流程）
@@ -2464,7 +2923,11 @@ class LibraryGuard(_PluginBase):
             candidate = TorrentCandidate(**{**candidate.__dict__, "is_variety": effective_is_variety})
 
         valid_tmdb_seasons = {s.season_number for s in tmdb_seasons if s.season_number >= 0}
-        signals = precheck_torrent_candidate(candidate, tmdb_seasons)
+        signals = precheck_torrent_candidate(
+            candidate,
+            tmdb_seasons,
+            extra_learned_tokens=self._get_active_learned_tokens() if candidate.is_variety else (),
+        )
         # 若唯一命中为「先导片」且 TMDB 当季该集本身就是先导片，或命中为「加更/Plus」且 TMDB Season 0 可刮削，放行下载
         if signals and all(s.code == "variety_non_main_content" for s in signals):
             tag = str(signals[0].details.get("extra_tag") or "")
@@ -2972,6 +3435,7 @@ class LibraryGuard(_PluginBase):
                 tmdb_seasons_by_id=tmdb_seasons_map,
                 variety_tmdb_ids=variety_tids if cfg.enable_variety_guard else set(),
                 enable_variety_audit=cfg.enable_variety_guard,
+                extra_learned_tokens=self._get_active_learned_tokens() if cfg.enable_variety_guard else (),
             )
             cross_records: List[Dict[str, Any]] = []
             for f in raw_cross_findings:
@@ -3292,12 +3756,280 @@ class LibraryGuard(_PluginBase):
             )
         return services
 
+    # ------------------------------------------------------------------
+    # 模块 G：综艺闭环自强化（样本提炼 + 200 条正片零误伤回归 + 日志缺集自诊）
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _resolve_log_dir() -> str:
+        log_path = getattr(settings, "LOG_PATH", None)
+        if log_path:
+            return str(log_path)
+        cfg_path = getattr(settings, "CONFIG_PATH", None)
+        if cfg_path:
+            return str(Path(cfg_path) / "logs")
+        return ""
+
+    def run_variety_self_learning(self, *, trigger: str = "manual") -> Dict[str, Any]:
+        """
+        执行一次综艺闭环自强化：
+          1. 从搜索候选/提交文件清单/整理失败观测样本中提炼新的非正片修饰词（规则聚类 + 可选大模型归纳），
+             强制通过「近期 200 条真实正片零误伤回归 + 禁学词表 + 用户白名单」闸门后持久化；
+          2. 针对已过 TMDB 播出日仍缺集的活跃综艺订阅，结合观测样本与 MoviePilot 尾部日志做缺集自诊。
+        """
+        if not self._learn_lock.acquire(blocking=False):
+            return {"success": False, "message": "已有综艺自学习任务正在运行，请稍后再试"}
+
+        cfg = self._snapshot_config()
+        try:
+            with self._data_lock:
+                observations = self._load_list_data("variety_observations")
+                learned_rows = self._load_list_data("learned_variety_extra_tokens")
+                whitelist = [str(w).strip() for w in (self.get_data("variety_token_whitelist") or []) if str(w or "").strip()]
+                dismissed = set(str(x) for x in (self.get_data("dismissed_findings") or []))
+
+            active_learned = [
+                str(r.get("token") or "").strip()
+                for r in learned_rows
+                if isinstance(r, dict) and r.get("status") == "applied" and str(r.get("token") or "").strip()
+            ]
+            sub_rows = self._load_active_subscriptions()
+            all_show_titles: List[str] = []
+            seen_st: Set[str] = set()
+
+            def _add_show_title(t: Any) -> None:
+                s_val = str(t or "").strip()
+                if s_val and s_val.lower() not in seen_st:
+                    seen_st.add(s_val.lower())
+                    all_show_titles.append(s_val)
+
+            for s in sub_rows:
+                _add_show_title(s.get("name"))
+                tid_s = extract_tmdb_id_from_record(s)
+                if tid_s is not None:
+                    with self._tmdb_cache_lock:
+                        en_hit = self._tmdb_en_title_cache.get(int(tid_s))
+                    if en_hit is not None and en_hit[1]:
+                        _add_show_title(en_hit[1])
+            for o in observations:
+                _add_show_title(o.get("title"))
+
+            main_files = self._collect_regression_filenames(limit=200)
+
+            # 1) 提炼候选新非正片修饰词（强制对比证据 + 可选大模型归纳且须锚定观测样本）
+            llm_failed = False
+            candidates = extract_candidate_extra_tokens_from_observations(
+                observations,
+                existing_learned=active_learned,
+                min_occurrences=2,
+            )
+            if cfg.enable_llm and len(observations) >= 3 and not self._stop_event.is_set():
+                try:
+                    sys_p, user_p = build_variety_learning_prompt(
+                        observations,
+                        existing_learned=active_learned,
+                        whitelist=whitelist,
+                    )
+                    raw_llm = self._call_llm_sync(sys_p, user_p, cfg)
+                    llm_cands = parse_variety_learning_response(raw_llm)
+                    seen_c = {c.token.lower() for c in candidates}
+                    for lc in llm_cands:
+                        if lc.token.lower() in seen_c:
+                            continue
+                        # 大模型提炼词同样必须真实出现在 >= 2 条观测样本中且存在同集正片对比证据
+                        if not verify_token_grounded_in_observations(
+                            lc.token,
+                            observations,
+                            min_occurrences=2,
+                            require_contrastive=True,
+                        ):
+                            continue
+                        candidates.append(lc)
+                        seen_c.add(lc.token.lower())
+                except Exception as exc:  # noqa: BLE001
+                    llm_failed = True
+                    logger.warning(f"[LibraryGuard] 综艺自学习调用大模型失败: {sanitize_secret_text(str(exc))}")
+
+            newly_learned: List[Dict[str, Any]] = []
+            rejected_notes: List[str] = []
+            working_existing = list(active_learned)
+            for cand in candidates:
+                val = validate_learned_extra_token(
+                    cand.token,
+                    main_filenames=main_files,
+                    show_titles=all_show_titles,
+                    existing_learned=working_existing,
+                    whitelist=whitelist,
+                )
+                if not val.passed:
+                    rejected_notes.append(f"{cand.token}: {val.reason}")
+                    continue
+                rec = {
+                    "id": f"ltok:{_short_id(val.normalized_token.lower())}",
+                    "token": val.normalized_token,
+                    "lang": val.lang,
+                    "reason": cand.reason,
+                    "samples": list(cand.samples[:3]),
+                    "learned_at": _now_str(),
+                    "status": "applied",
+                }
+                newly_learned.append(rec)
+                working_existing.append(val.normalized_token)
+
+            if newly_learned:
+                with self._data_lock:
+                    # 落盘前重读最新白名单与已加白词条，彻底消除与 api_rollback_learned_token 的 TOCTOU 竞态
+                    cur_rows = self._load_list_data("learned_variety_extra_tokens")
+                    live_wl = {
+                        str(w).strip().lower()
+                        for w in (self.get_data("variety_token_whitelist") or [])
+                        if str(w or "").strip()
+                    }
+                    live_wl.update(
+                        str(r.get("token") or "").strip().lower()
+                        for r in cur_rows
+                        if isinstance(r, dict) and r.get("status") == "whitelisted" and str(r.get("token") or "").strip()
+                    )
+                    newly_learned = [r for r in newly_learned if r["token"].lower() not in live_wl]
+                    if newly_learned:
+                        new_tokens_l = {r["token"].lower() for r in newly_learned}
+                        cur_rows = [r for r in cur_rows if str(r.get("token") or "").strip().lower() not in new_tokens_l]
+                        cur_rows = newly_learned + cur_rows
+                        self.save_data("learned_variety_extra_tokens", cur_rows[:80])
+                        self._learned_tokens_cache = None
+
+            # 2) 活跃综艺「已过播出日仍缺集」自诊（观测样本 + MoviePilot 尾部日志）
+            variety_tids: Set[int] = set()
+            v_eps_by_key: Dict[Tuple[int, int], List[TmdbEpisodeInfo]] = {}
+            sub_by_id: Dict[int, Dict[str, Any]] = {}
+            for s in sub_rows:
+                if self._stop_event.is_set():
+                    break
+                sid = int(s.get("id") or 0)
+                if sid > 0:
+                    sub_by_id[sid] = s
+                tid = extract_tmdb_id_from_record(s)
+                season = parse_season_number(s.get("season"))
+                if (
+                    tid is not None
+                    and season is not None
+                    and season >= 1
+                    and not s.get("best_version")
+                    and str(s.get("state") or "").strip().upper() not in ("S", "STOPPED")
+                    and normalize_media_type(s.get("type")) in ("", "tv")
+                ):
+                    if self._is_variety_tmdb_cached(tid, category=str(s.get("media_category") or "")):
+                        variety_tids.add(tid)
+                        if (tid, season) not in v_eps_by_key:
+                            eps = self._get_tmdb_episodes_cached(tid, season)
+                            if eps:
+                                v_eps_by_key[(tid, season)] = eps
+
+            today_local = datetime.now(_resolve_host_tz()).date()
+            overdue_list = find_overdue_variety_subscriptions(
+                sub_rows,
+                variety_tmdb_ids=variety_tids,
+                episodes_by_key=v_eps_by_key,
+                today=today_local,
+            )
+            log_dir = self._resolve_log_dir()
+            diag_records: List[Dict[str, Any]] = []
+            for ov in overdue_list[:5]:
+                if self._stop_event.is_set():
+                    break
+                fid = f"vdiag:{ov.sub_id}:s{ov.season:02d}:{ov.latest_aired_date}"
+                if fid in dismissed:
+                    continue
+                sub_obj = sub_by_id.get(ov.sub_id) or {}
+                sub_ex = str(sub_obj.get("exclude") or "").strip()
+                en_t = self._get_tmdb_en_title_cached(ov.tmdb_id, ov.title)
+                kws = [k for k in (ov.title, en_t) if len(k) >= 2]
+                log_lines = extract_relevant_log_lines(log_dir, keywords=kws, max_lines=20) if log_dir else []
+                show_obs = [o for o in observations if int(o.get("tmdb_id") or 0) == ov.tmdb_id][:12]
+                season_eps = v_eps_by_key.get((ov.tmdb_id, ov.season)) or []
+
+                diag = diagnose_overdue_variety_deterministic(
+                    ov,
+                    sub_exclude=sub_ex,
+                    observations=show_obs,
+                    log_lines=log_lines,
+                    season_episodes=season_eps,
+                )
+                if diag is None and cfg.enable_llm and not llm_failed and (log_lines or show_obs):
+                    try:
+                        sys_p, user_p = build_variety_missing_diag_prompt(
+                            ov,
+                            sub_exclude=sub_ex,
+                            observations=show_obs,
+                            log_lines=log_lines,
+                            season_episodes=season_eps,
+                        )
+                        raw_d = self._call_llm_sync(sys_p, user_p, cfg)
+                        diag = parse_variety_missing_diag_response(
+                            raw_d,
+                            ov,
+                            log_sample_count=len(log_lines),
+                            obs_sample_count=len(show_obs),
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        llm_failed = True
+                        logger.warning(f"[LibraryGuard] 综艺缺集自诊大模型失败 ({ov.title}): {sanitize_secret_text(str(exc))}")
+                if diag is not None:
+                    diag_records.append(
+                        {
+                            "id": fid,
+                            "sub_id": diag.sub_id,
+                            "tmdb_id": diag.tmdb_id,
+                            "title": diag.title,
+                            "season": diag.season,
+                            "root_cause": diag.root_cause,
+                            "summary": diag.summary,
+                            "suggested_whitelist_token": diag.suggested_whitelist_token,
+                            "log_sample_count": diag.log_sample_count,
+                            "obs_sample_count": diag.obs_sample_count,
+                            "detected_at": _now_str(),
+                        }
+                    )
+
+            with self._data_lock:
+                self.save_data("variety_diagnosis_findings", diag_records[:30])
+
+            msg = (
+                f"综艺自学习完成：分析观测样本 {len(observations)} 条，"
+                f"新增通过零误伤回归词条 {len(newly_learned)} 个，"
+                f"检出缺集自诊 {len(diag_records)} 项。"
+            )
+            if cfg.notify and (newly_learned or (trigger == "schedule" and diag_records)):
+                lines = [msg]
+                for nl in newly_learned[:6]:
+                    lines.append(f"- [新词条] {nl['token']}（{nl['reason']}；可在详情页一键撤回并加白）")
+                for dg in diag_records[:6]:
+                    lines.append(f"- [缺集自诊] {dg['title']} S{int(dg.get('season') or 0):02d}：{dg['summary']}")
+                self._send_notify("媒体库守护：综艺自强化报告", "\n".join(lines))
+
+            return {
+                "success": True,
+                "message": msg,
+                "observations_analyzed": len(observations),
+                "newly_learned": newly_learned,
+                "rejected_count": len(rejected_notes),
+                "diagnoses": diag_records,
+            }
+        except Exception as exc:  # noqa: BLE001
+            safe_err = sanitize_secret_text(str(exc))
+            logger.error(f"[LibraryGuard] 综艺自学习执行失败: {safe_err}")
+            return {"success": False, "message": safe_err}
+        finally:
+            self._learn_lock.release()
+
     def _scheduled_audit_job(self) -> Dict[str, Any]:
         if not self.get_state():
             return {"success": False, "message": "插件未启用"}
         cfg = self._snapshot_config()
         if cfg.enable_subscribe_prerule or cfg.enable_variety_guard:
             self.preprovision_all_subscriptions(notify_summary=True)
+        if cfg.enable_variety_learning:
+            self.run_variety_self_learning(trigger="schedule")
         return self.run_health_audit(trigger="schedule")
 
     def _scheduled_strm_job(self) -> Dict[str, Any]:
@@ -3364,6 +4096,24 @@ class LibraryGuard(_PluginBase):
                 "methods": ["POST"],
                 "summary": "撤回指定综艺订阅的非正片排除词（仅管理员）",
                 "description": "将指定综艺订阅的排除词还原为预配前状态",
+            },
+            {
+                "path": "/learn_variety_now",
+                "endpoint": self.api_learn_variety_now,
+                "allow_anonymous": True,
+                "dependencies": admin_dep,
+                "methods": ["POST"],
+                "summary": "立即执行综艺样本自学习与缺集自诊（仅管理员）",
+                "description": "从近期搜索/提交观测样本与日志提炼新非正片词条（经 200 条正片零误伤回归）并诊断缺集综艺",
+            },
+            {
+                "path": "/rollback_learned_token",
+                "endpoint": self.api_rollback_learned_token,
+                "allow_anonymous": True,
+                "dependencies": admin_dep,
+                "methods": ["POST"],
+                "summary": "撤回自学习综艺词条并加入白名单（仅管理员）",
+                "description": "停用指定自学习非正片词条并永久加白，后续不再重复学习",
             },
             {
                 "path": "/apply_rule",
@@ -3516,6 +4266,88 @@ class LibraryGuard(_PluginBase):
                     r["rolled_back_at"] = _now_str()
             self.save_data("sub_variety_ledger", cur)
         return self._api_response(True, f"已还原订阅 #{sid} 的综艺排除词", data={"sub_id": sid})
+
+    def api_learn_variety_now(self) -> Dict[str, Any]:
+        res = self.run_variety_self_learning(trigger="manual")
+        return self._api_response(bool(res.get("success")), str(res.get("message") or ""), data=res)
+
+    def api_rollback_learned_token(
+        self,
+        payload: Optional[Dict[str, Any]] = Body(default=None),
+        token: str = "",
+    ) -> Dict[str, Any]:
+        body = payload if isinstance(payload, dict) else {}
+        tok = str(body.get("token") or token or "").strip()
+        if not tok:
+            return self._api_response(False, "缺少需要撤回的词条名称")
+
+        tok_l = tok.lower()
+        found = False
+        with self._data_lock:
+            rows = self._load_list_data("learned_variety_extra_tokens")
+            for r in rows:
+                if str(r.get("token") or "").strip().lower() == tok_l:
+                    r["status"] = "whitelisted"
+                    r["rolled_back_at"] = _now_str()
+                    found = True
+            if found:
+                self.save_data("learned_variety_extra_tokens", rows)
+            wl = [str(w).strip() for w in (self.get_data("variety_token_whitelist") or []) if str(w or "").strip()]
+            if not any(w.lower() == tok_l for w in wl):
+                wl.append(tok)
+            self.save_data("variety_token_whitelist", wl[-200:])
+            self._learned_tokens_cache = None
+            v_ledger_snap = [
+                dict(x)
+                for x in self._load_list_data("sub_variety_ledger")
+                if isinstance(x, dict) and x.get("status") == "applied"
+            ]
+
+        # 同步重建并 CAS 刷新已托管综艺订阅的 exclude，避免被撤回的词仍残留在存量订阅中
+        refreshed_subs = 0
+        remaining_tokens = self._get_active_learned_tokens()
+        default_ex = self._get_default_subscribe_exclude()
+        updated_sub_map: Dict[int, str] = {}
+        for rec in v_ledger_snap:
+            sid = int(rec.get("sub_id") or 0)
+            old_ex = str(rec.get("applied_exclude") or "").strip()
+            if sid <= 0 or not old_ex:
+                continue
+            cn_t = str(rec.get("title") or "").strip()
+            tid_r = parse_tmdb_id(rec.get("tmdb_id"))
+            en_t = self._get_tmdb_en_title_cached(tid_r, cn_t) if tid_r is not None else ""
+            new_ex = build_variety_exclude_for_show(
+                cn_title=cn_t,
+                en_title=en_t,
+                existing_default_exclude=default_ex,
+                allow_plus=bool(rec.get("allow_plus")),
+                extra_learned_tokens=remaining_tokens,
+            )
+            if new_ex != old_ex and self._update_subscribe_exclude(
+                sid,
+                new_ex,
+                expected_current=old_ex,
+                check_expected=True,
+            ):
+                refreshed_subs += 1
+                updated_sub_map[sid] = new_ex
+
+        if updated_sub_map:
+            with self._data_lock:
+                cur_vl = self._load_list_data("sub_variety_ledger")
+                for r in cur_vl:
+                    sid_r = int(r.get("sub_id") or 0)
+                    if sid_r in updated_sub_map:
+                        r["applied_exclude"] = updated_sub_map[sid_r]
+                        r["updated_at"] = _now_str()
+                self.save_data("sub_variety_ledger", cur_vl)
+
+        extra_note = f"，并同步刷新了 {refreshed_subs} 条托管综艺订阅的排除词" if refreshed_subs else ""
+        return self._api_response(
+            True,
+            f"已撤回自学习词条「{tok}」并加入白名单{extra_note}，后续不再自动学习该词",
+            data={"token": tok, "found": found, "refreshed_subs": refreshed_subs},
+        )
 
     def api_apply_rule(
         self,
@@ -3698,6 +4530,9 @@ class LibraryGuard(_PluginBase):
                     if str(t.get("id") or "") == fid:
                         t["status"] = "dismissed"
                 self.save_data("intercepted_transfers", transfers)
+            v_diags = self._load_list_data("variety_diagnosis_findings")
+            if any(str(d.get("id") or "") == fid for d in v_diags):
+                self.save_data("variety_diagnosis_findings", [d for d in v_diags if str(d.get("id") or "") != fid])
         return self._api_response(True, "已标记为已知悉", data={"id": fid})
 
     # ------------------------------------------------------------------
@@ -3788,6 +4623,11 @@ class LibraryGuard(_PluginBase):
                             {
                                 "component": "VCol",
                                 "props": {"cols": 12, "md": 3},
+                                "content": [{"component": "VSwitch", "props": {"model": "enable_variety_learning", "label": "启用综艺样本学习与缺集自诊"}}],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
                                 "content": [{"component": "VSwitch", "props": {"model": "enable_strm_sync", "label": "启用 .strm 覆盖自动刷新"}}],
                             },
                             {
@@ -3795,6 +4635,11 @@ class LibraryGuard(_PluginBase):
                                 "props": {"cols": 12, "md": 3},
                                 "content": [{"component": "VSwitch", "props": {"model": "enable_llm", "label": "启用大模型工具辅助决策"}}],
                             },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
                             {
                                 "component": "VCol",
                                 "props": {"cols": 12, "md": 3},
@@ -3938,6 +4783,7 @@ class LibraryGuard(_PluginBase):
             "enable_overwrite_guard": True,
             "enable_subscribe_prerule": True,
             "enable_variety_guard": True,
+            "enable_variety_learning": True,
             "auto_pause_mismatch": True,
             "auto_apply_rules": True,
             "auto_retransfer_healed": True,
@@ -3989,6 +4835,8 @@ class LibraryGuard(_PluginBase):
             rule_ledger = self._load_list_data("rule_ledger")
             sub_rule_ledger = self._load_list_data("sub_rule_ledger")
             sub_variety_ledger = self._load_list_data("sub_variety_ledger")
+            learned_tokens_rows = self._load_list_data("learned_variety_extra_tokens")
+            variety_diags = self._load_list_data("variety_diagnosis_findings")
             last_audit = self._load_dict_data("last_audit")
             strm_summary = self._load_dict_data("strm_summary")
             recent_strm = self._load_list_data("recent_strm_refreshes")
@@ -4000,7 +4848,8 @@ class LibraryGuard(_PluginBase):
         sub_findings = list(last_audit.get("subscription_findings") or [])
         active_global_rules = [r for r in rule_ledger if r.get("status") == "applied"]
         active_sub_rules = [r for r in sub_rule_ledger if r.get("status") == "applied"]
-        alert_total = len(open_downloads) + len(open_transfers) + len(cross_findings) + len(sub_findings)
+        active_learned_rows = [r for r in learned_tokens_rows if r.get("status") == "applied"]
+        alert_total = len(open_downloads) + len(open_transfers) + len(cross_findings) + len(sub_findings) + len(variety_diags)
         dv_p5 = last_audit.get("dv_p5") or {}
         p5_count = int(dv_p5.get("p5_count") or 0)
         p5_samples = list(dv_p5.get("samples") or [])
@@ -4056,6 +4905,12 @@ class LibraryGuard(_PluginBase):
             {
                 "component": "VBtn",
                 "props": {"variant": "outlined", "size": "small", "rounded": "lg"},
+                "text": "综艺自学习",
+                "events": {"click": {"api": f"plugin/{plugin_id}/learn_variety_now", "method": "post"}},
+            },
+            {
+                "component": "VBtn",
+                "props": {"variant": "outlined", "size": "small", "rounded": "lg"},
                 "text": "刷新 .strm",
                 "events": {"click": {"api": f"plugin/{plugin_id}/sync_strm_now", "method": "post"}},
             },
@@ -4087,7 +4942,10 @@ class LibraryGuard(_PluginBase):
             tr_rows = []
             for t in intercepted_tr[:15]:
                 tid_str = str(t.get("id") or "")
-                kind_lbl = "覆写保护" if t.get("kind") == "overwrite_guard" else "入库拦截"
+                kind_lbl = {
+                    "overwrite_guard": "覆写保护",
+                    "resource_submit_guard": "提交拦截",
+                }.get(str(t.get("kind") or ""), "入库拦截")
                 st_lbl = {
                     "healed": "已自愈重整",
                     "protected": "已拒绝覆写",
@@ -4534,7 +5392,73 @@ class LibraryGuard(_PluginBase):
                 }
             )
 
-        # 区块 3：健康巡检发现（跨季 + 综艺非正片 + 订阅）
+        if learned_tokens_rows:
+            pages.append(
+                {
+                    "component": "div",
+                    "props": {"class": "text-subtitle-1 font-weight-bold mb-2"},
+                    "text": f"自学习综艺非正片词典（生效 {len(active_learned_rows)} 个）",
+                }
+            )
+            lt_rows = []
+            for r in learned_tokens_rows[:15]:
+                tok = str(r.get("token") or "")
+                is_active = r.get("status") == "applied"
+                sample_preview = str((r.get("samples") or [""])[0] if r.get("samples") else "")[:70]
+                lt_rows.append(
+                    {
+                        "component": "tr",
+                        "content": [
+                            {"component": "td", "text": tok},
+                            {"component": "td", "text": str(r.get("reason") or "-") + (f"（例：{sample_preview}）" if sample_preview else "")},
+                            {"component": "td", "text": "生效中" if is_active else "已加白停用"},
+                            {
+                                "component": "td",
+                                "content": [
+                                    {
+                                        "component": "VBtn",
+                                        "props": {"variant": "text", "size": "x-small", "color": "warning"},
+                                        "text": "撤回并加白",
+                                        "events": {
+                                            "click": {
+                                                "api": f"plugin/{plugin_id}/rollback_learned_token",
+                                                "method": "post",
+                                                "params": {"token": tok},
+                                            }
+                                        },
+                                    }
+                                ]
+                                if is_active
+                                else [{"component": "span", "text": "-"}],
+                            },
+                        ],
+                    }
+                )
+            pages.append(
+                {
+                    "component": "VTable",
+                    "props": {"density": "compact", "class": "mb-4"},
+                    "content": [
+                        {
+                            "component": "thead",
+                            "content": [
+                                {
+                                    "component": "tr",
+                                    "content": [
+                                        {"component": "th", "text": "词条"},
+                                        {"component": "th", "text": "来源说明"},
+                                        {"component": "th", "text": "状态"},
+                                        {"component": "th", "text": "操作"},
+                                    ],
+                                }
+                            ],
+                        },
+                        {"component": "tbody", "content": lt_rows},
+                    ],
+                }
+            )
+
+        # 区块 3：健康巡检发现（跨季 + 综艺非正片 + 综艺自诊 + 订阅）
         combined_findings = (
             [
                 (
@@ -4544,6 +5468,15 @@ class LibraryGuard(_PluginBase):
                     f.get("summary"),
                 )
                 for f in cross_findings[:15]
+            ]
+            + [
+                (
+                    "综艺自诊",
+                    d.get("id"),
+                    f"{d.get('title')} S{int(d.get('season') or 0):02d}",
+                    d.get("summary"),
+                )
+                for d in variety_diags[:10]
             ]
             + [
                 (

@@ -39,6 +39,7 @@ guard_rules = _load_pkg_module("libraryguard_testpkg.guard_rules", _PLUGIN_DIR /
 guard_tools = _load_pkg_module("libraryguard_testpkg.guard_tools", _PLUGIN_DIR / "guard_tools.py")
 llm_reviewer = _load_pkg_module("libraryguard_testpkg.llm_reviewer", _PLUGIN_DIR / "llm_reviewer.py")
 strm_sync = _load_pkg_module("libraryguard_testpkg.strm_sync", _PLUGIN_DIR / "strm_sync.py")
+variety_learning = _load_pkg_module("libraryguard_testpkg.variety_learning", _PLUGIN_DIR / "variety_learning.py")
 
 
 def _load_plugin_class():
@@ -66,17 +67,21 @@ def _load_plugin_class():
     class _FakeEventType(Enum):
         DownloadAdded = "download.added"
         TransferComplete = "transfer.complete"
+        TransferFailed = "transfer.failed"
         SubscribeAdded = "subscribe.added"
 
     class _FakeChainEventType(Enum):
         TransferIntercept = "transfer.intercept"
         TransferOverwriteCheck = "transfer.overwrite.check"
+        ResourceSelection = "resource.selection"
+        ResourceSubmit = "resource.submit"
 
     class _FakeMessageType(Enum):
         Plugin = "Plugin"
 
     class _FakeSystemConfigKey(Enum):
         CustomIdentifiers = "CustomIdentifiers"
+        SubscribeDefaultParams = "SubscribeDefaultParams"
 
     class _FakeEvent:
         def __init__(self, event_data=None):
@@ -736,7 +741,7 @@ def test_plugin_frieren_auto_apply_and_full_fastapi_endpoints():
     )
 
     routes = plugin.get_api()
-    assert len(routes) == 10
+    assert len(routes) == 12
     for r in routes:
         assert r.get("allow_anonymous") is True
         assert r.get("dependencies")
@@ -1959,6 +1964,363 @@ def test_v21_cold_audit_regressions_and_scrapable_plus():
         rb_clr = plugin.api_rollback_variety_exclude(payload={"sub_id": 902})
         assert rb_clr["success"] is True
         mock_upd_cleared.assert_not_called()
+
+
+# ------------------------------------------------------------------
+# 10. v2.2 综艺搜索/日志闭环自强化测试：200 条正片零误伤闸门、选种/提交前钩子与日志缺集自诊
+# ------------------------------------------------------------------
+
+
+def test_v22_variety_learning_gate_forbidden_whitelist_and_zero_regression(tmp_path):
+    # 1) 禁学词、正则元字符、白名单、节目自撞、正片回归碰撞均必须拒收
+    main_files = [
+        "现在就出发.Natural.High.S04E01.2026.2160p.WEB-DL.mkv",
+        "某综艺.名场面.S01E01.2026.2160p.mkv",
+    ]
+    assert not variety_learning.validate_learned_extra_token("2160p", main_filenames=main_files).passed
+    assert not variety_learning.validate_learned_extra_token("加更", main_filenames=main_files).passed
+    assert not variety_learning.validate_learned_extra_token("Plus", main_filenames=main_files).passed
+    assert not variety_learning.validate_learned_extra_token(".*|纯享", main_filenames=main_files).passed
+    assert not variety_learning.validate_learned_extra_token("陪聊版", main_filenames=main_files, whitelist=["陪聊版"]).passed
+    assert not variety_learning.validate_learned_extra_token("名场面", main_filenames=main_files).passed  # 碰撞历史正片
+    assert not variety_learning.validate_learned_extra_token("出发", main_filenames=main_files, show_titles=["现在就出发"]).passed
+
+    # 2) 合法且零误伤的新非正片词条必须通过
+    ok_cn = variety_learning.validate_learned_extra_token("陪聊版", main_filenames=main_files, show_titles=["现在就出发"])
+    assert ok_cn.passed and ok_cn.normalized_token == "陪聊版" and ok_cn.lang == "cn"
+    ok_en = variety_learning.validate_learned_extra_token("Reaction", main_filenames=main_files, show_titles=["现在就出发"])
+    assert ok_en.passed and ok_en.normalized_token == "Reaction" and ok_en.lang == "en"
+
+    # 3) 从观测样本确定性提炼高频修饰词（必须具备同集正片对比证据 + 出现 >= 2 次；无对比的平台/技术标签绝不误学）
+    obs = [
+        {"tmdb_id": 231620, "season": 4, "episodes": [1], "title": "现在就出发", "torrent_title": "现在就出发.S04E01.2026.2160p.AMZN.mkv", "inner_files": []},
+        {"tmdb_id": 231620, "season": 4, "episodes": [1], "title": "现在就出发", "torrent_title": "现在就出发.陪聊版.S04E01.2026.mkv", "inner_files": []},
+        {"tmdb_id": 231620, "season": 4, "episodes": [2], "title": "现在就出发", "torrent_title": "现在就出发.陪聊版.S04E02.2026.mkv", "inner_files": []},
+        {"tmdb_id": 257161, "season": 3, "episodes": [1], "title": "喜人奇妙夜", "torrent_title": "喜人奇妙夜.S03E01.2026.2160p.mkv", "inner_files": []},
+        {"tmdb_id": 257161, "season": 3, "episodes": [1], "title": "喜人奇妙夜", "torrent_title": "喜人奇妙夜.S03E01.Reaction.2026.2160p.mkv", "inner_files": []},
+        {"tmdb_id": 257161, "season": 3, "episodes": [2], "title": "喜人奇妙夜", "torrent_title": "喜人奇妙夜.S03E02.Reaction.2026.2160p.mkv", "inner_files": []},
+        {"tmdb_id": 257161, "season": 3, "episodes": [3], "title": "喜人奇妙夜", "torrent_title": "喜人奇妙夜.单次词版.S03E03.2026.mkv", "inner_files": []},
+        # 仅有 2 条带 【杜比视界】 / AMZN 的正常正片（无对比且在禁学表）绝不可被学出
+        {"tmdb_id": 99999, "season": 1, "episodes": [1], "title": "新综艺", "torrent_title": "新综艺.【杜比视界】.S01E01.AMZN.2026.mkv", "inner_files": []},
+        {"tmdb_id": 99999, "season": 1, "episodes": [2], "title": "新综艺", "torrent_title": "新综艺.【杜比视界】.S01E02.AMZN.2026.mkv", "inner_files": []},
+    ]
+    cands = variety_learning.extract_candidate_extra_tokens_from_observations(obs, min_occurrences=2)
+    cand_tokens = {c.token for c in cands}
+    assert "陪聊版" in cand_tokens and "Reaction" in cand_tokens
+    assert "单次词版" not in cand_tokens and "杜比视界" not in cand_tokens and "AMZN" not in cand_tokens
+    # C1: 拒绝退化标点（ReDoS）与中文序数/分段词
+    assert not variety_learning.validate_learned_extra_token("a._._._._").passed
+    assert not variety_learning.validate_learned_extra_token("第一季").passed
+    assert not variety_learning.validate_learned_extra_token("上集").passed
+
+    # 4) 尾部日志抽取 + 全量敏感凭据脱敏（引号 JSON、带前缀 key、Basic URL、多段 Cookie）
+    log_file = tmp_path / "moviepilot.log"
+    log_file.write_text(
+        "【INFO】2026-12-29 无关日志\n"
+        '【WARNING】2026-12-29 喜人奇妙夜 候选被排除规则过滤 {"tmdb_api_key": "SECRET123456"} https://u:PASS999@pt.example.com\n'
+        "【INFO】2026-12-29 喜人奇妙夜 未匹配到符合条件的资源 Cookie: sid=1; pass=COOKIESECRET777\n",
+        encoding="utf-8",
+    )
+    lines = variety_learning.extract_relevant_log_lines(str(tmp_path), keywords=["喜人奇妙夜"])
+    assert len(lines) == 2
+    assert all("SECRET123456" not in ln and "PASS999" not in ln and "COOKIESECRET777" not in ln for ln in lines)
+
+
+def test_v22_resource_selection_and_resource_submit_guards():
+    mod, PluginCls, FakeEvent, _FakeMSH = _load_plugin_class()
+    plugin = PluginCls()
+    plugin.init_plugin(
+        {
+            "enabled": True,
+            "enable_variety_guard": True,
+            "enable_variety_learning": True,
+            "notify": False,
+        }
+    )
+    # 预先缓存 231620 的 Season 0 可刮削加更，以及 257161 的 Season 0 不可刮削加更
+    s0_scrapable = [
+        guard_rules.TmdbEpisodeInfo(episode_number=206, air_date="2026-12-07", name="第4季 第9期加更"),
+        guard_rules.TmdbEpisodeInfo(episode_number=214, air_date="2026-12-14", name="第4季 第10期加更"),
+        guard_rules.TmdbEpisodeInfo(episode_number=217, air_date="2026-12-19", name="第4季 特别加更"),
+    ]
+    with plugin._tmdb_cache_lock:
+        plugin._tmdb_episodes_cache[(231620, 0)] = (time.monotonic() + 600, s0_scrapable)
+        plugin._tmdb_episodes_cache[(257161, 0)] = (time.monotonic() + 600, [])
+
+    # 1) ResourceSelection：自动订阅过滤不可刮削非正片，保留正片与可刮削加更；手动来源不拦截
+    ctx_main = SimpleNamespace(
+        media_info=SimpleNamespace(type="电视剧", tmdb_id=231620, title="现在就出发", genre_ids=[10764]),
+        meta_info=SimpleNamespace(begin_season=4, begin_episode=9),
+        torrent_info=SimpleNamespace(title="现在就出发.Natural.High.S04E09.2026.2160p-ADWeb", description="正片"),
+    )
+    ctx_pure = SimpleNamespace(
+        media_info=SimpleNamespace(type="电视剧", tmdb_id=231620, title="现在就出发", genre_ids=[10764]),
+        meta_info=SimpleNamespace(begin_season=4, begin_episode=9),
+        torrent_info=SimpleNamespace(title="现在就出发.纯享.Natural.High.S04E09.Pure.2026.2160p-ADWeb", description="纯享"),
+    )
+    ctx_plus_ok = SimpleNamespace(
+        media_info=SimpleNamespace(type="电视剧", tmdb_id=231620, title="现在就出发", genre_ids=[10764]),
+        meta_info=SimpleNamespace(begin_season=4, begin_episode=9),
+        torrent_info=SimpleNamespace(title="现在就出发.加更.Natural.High.S04E09.Plus.2026.2160p-ADWeb", description="加更"),
+    )
+    ctx_plus_no = SimpleNamespace(
+        media_info=SimpleNamespace(type="电视剧", tmdb_id=257161, title="喜人奇妙夜", genre_ids=[10764]),
+        meta_info=SimpleNamespace(begin_season=3, begin_episode=5),
+        torrent_info=SimpleNamespace(title="喜人奇妙夜.加更.S03E05.Plus.2026.2160p-ADWeb", description="加更"),
+    )
+    rs_ev = SimpleNamespace(
+        contexts=[ctx_main, ctx_pure, ctx_plus_ok, ctx_plus_no],
+        origin="Subscribe",
+        updated=False,
+        updated_contexts=None,
+        source="",
+    )
+    with patch.object(plugin, "_submit_bg_task", return_value=True):
+        plugin.handle_resource_selection(FakeEvent(rs_ev))
+    assert rs_ev.updated is True
+    assert rs_ev.updated_contexts == [ctx_main, ctx_plus_ok]
+
+    # 手动来源不剔除
+    rs_manual = SimpleNamespace(contexts=[ctx_pure], origin="Manual", updated=False, updated_contexts=None, source="")
+    with patch.object(plugin, "_submit_bg_task", return_value=True):
+        plugin.handle_resource_selection(FakeEvent(rs_manual))
+    assert rs_manual.updated is False
+
+    # 2) ResourceSubmit：全非正片单种直接取消；含正片的混合整季包放行；user_specified=True 放行
+    sub_all_extra = SimpleNamespace(
+        context=ctx_pure,
+        file_list=["现在就出发.纯享.S04E09.Pure.mkv", "info.nfo"],
+        episodes={9},
+        user_specified=False,
+        cancel=False,
+        source="",
+        reason="",
+        options={},
+    )
+    with patch.object(plugin, "_submit_bg_task", return_value=True):
+        plugin.handle_resource_submit(FakeEvent(sub_all_extra))
+    assert sub_all_extra.cancel is True
+
+    sub_mixed_pack = SimpleNamespace(
+        context=ctx_main,
+        file_list=["现在就出发.S04E09.mkv", "现在就出发.纯享.S04E09.Pure.mkv"],
+        episodes={9},
+        user_specified=False,
+        cancel=False,
+        source="",
+        reason="",
+        options={},
+    )
+    with patch.object(plugin, "_submit_bg_task", return_value=True):
+        plugin.handle_resource_submit(FakeEvent(sub_mixed_pack))
+    assert sub_mixed_pack.cancel is False
+
+    sub_user_forced = SimpleNamespace(
+        context=ctx_pure,
+        file_list=["现在就出发.纯享.S04E09.Pure.mkv"],
+        episodes={9},
+        user_specified=True,
+        cancel=False,
+        source="",
+        reason="",
+        options={},
+    )
+    with patch.object(plugin, "_submit_bg_task", return_value=True):
+        plugin.handle_resource_submit(FakeEvent(sub_user_forced))
+    assert sub_user_forced.cancel is False
+
+
+def test_v22_end_to_end_self_learning_log_diagnosis_and_whitelist_rollback(tmp_path):
+    mod, PluginCls, FakeEvent, _FakeMSH = _load_plugin_class()
+    plugin = PluginCls()
+    plugin.init_plugin(
+        {
+            "enabled": True,
+            "enable_variety_guard": True,
+            "enable_variety_learning": True,
+            "enable_llm": False,
+            "notify": False,
+        }
+    )
+
+    # 写入观测样本（同集 E05 存在干净正片对照 + 陪聊版出现 2 次，且不碰历史正片）
+    plugin._record_variety_observations_batch(
+        [
+            {
+                "source": "resource_selection",
+                "tmdb_id": 257161,
+                "title": "喜人奇妙夜",
+                "season": 3,
+                "episodes": [5],
+                "torrent_title": "喜人奇妙夜.S03E05.2026.2160p-ADWeb",
+                "subtitle": "正片",
+                "release_group": "ADWeb",
+            },
+            {
+                "source": "resource_selection",
+                "tmdb_id": 257161,
+                "title": "喜人奇妙夜",
+                "season": 3,
+                "episodes": [5],
+                "torrent_title": "喜人奇妙夜.陪聊版.S03E05.2026.2160p-ADWeb",
+                "subtitle": "陪聊",
+                "release_group": "ADWeb",
+            },
+            {
+                "source": "resource_selection",
+                "tmdb_id": 257161,
+                "title": "喜人奇妙夜",
+                "season": 3,
+                "episodes": [6],
+                "torrent_title": "喜人奇妙夜.陪聊版.S03E06.2026.2160p-ADWeb",
+                "subtitle": "陪聊",
+                "release_group": "ADWeb",
+            },
+        ]
+    )
+
+    # 写入日志样本触发缺集自诊（订阅已过播出日仍缺集且日志显示被排除词过滤）
+    (tmp_path / "moviepilot.log").write_text(
+        "【WARNING】2026-12-28 喜人奇妙夜 候选被排除规则过滤\n",
+        encoding="utf-8",
+    )
+    sub_v = {
+        "id": 747,
+        "name": "喜人奇妙夜",
+        "type": "电视剧",
+        "season": 3,
+        "state": "R",
+        "best_version": False,
+        "exclude": "纯享|花絮",
+        "media_source": "themoviedb",
+        "media_id": "257161",
+        "total_episode": 10,
+        "lack_episode": 4,
+    }
+    eps_s3 = [
+        guard_rules.TmdbEpisodeInfo(episode_number=i, air_date=f"2026-11-{i:02d}", name=f"第{i}期")
+        for i in range(1, 9)
+    ]
+
+    with (
+        patch.object(plugin, "_load_active_subscriptions", return_value=[sub_v]),
+        patch.object(plugin, "_collect_regression_filenames", return_value=["喜人奇妙夜.S03E01.2026.mkv"]),
+        patch.object(plugin, "_is_variety_tmdb_cached", return_value=True),
+        patch.object(plugin, "_get_tmdb_episodes_cached", return_value=eps_s3),
+        patch.object(plugin, "_get_tmdb_en_title_cached", return_value="Amazing Night"),
+        patch.object(plugin, "_resolve_log_dir", return_value=str(tmp_path)),
+    ):
+        res_learn = plugin.api_learn_variety_now()
+        assert set(res_learn.keys()) == {"success", "message", "data"}
+        assert res_learn["success"] is True
+        assert "陪聊版" in plugin._get_active_learned_tokens()
+        assert len(res_learn["data"]["diagnoses"]) == 1
+        assert res_learn["data"]["diagnoses"][0]["root_cause"] == "exclude_blocked"
+
+        # 学到的新词条立即在整理拦截与详情页生效
+        dec = guard_rules.evaluate_transfer_intercept(
+            src_path="/dl/喜人奇妙夜.陪聊版.S03E05.2026.mkv",
+            meta_season=3,
+            meta_begin_episode=5,
+            meta_end_episode=5,
+            tmdb_seasons=[guard_rules.TmdbSeasonInfo(season_number=3, episode_count=10, air_year=2026)],
+            is_variety=True,
+            show_titles=["喜人奇妙夜"],
+            extra_learned_tokens=plugin._get_active_learned_tokens(),
+        )
+        assert dec.should_cancel and dec.reason_code == "variety_extra_in_main_season"
+        page_json = json.dumps(plugin.get_page(), ensure_ascii=False)
+        assert "陪聊版" in page_json and "综艺自诊" in page_json
+
+        # 模拟一条已把「陪聊版」写入排除词的托管综艺订阅，验证撤回并加白时同步 CAS 刷新订阅 exclude（M2）
+        old_ex = guard_rules.build_variety_exclude_for_show(
+            cn_title="喜人奇妙夜",
+            en_title="Amazing Night",
+            extra_learned_tokens=plugin._get_active_learned_tokens(),
+        )
+        assert "陪聊版" in old_ex
+        plugin.save_data(
+            "sub_variety_ledger",
+            [
+                {
+                    "sub_id": 747,
+                    "title": "喜人奇妙夜",
+                    "season": 3,
+                    "tmdb_id": 257161,
+                    "allow_plus": False,
+                    "applied_exclude": old_ex,
+                    "previous_exclude": "",
+                    "status": "applied",
+                }
+            ],
+        )
+        synced_sub_ex = {}
+
+        def _fake_cas_upd(sid, val, **kw):
+            synced_sub_ex[sid] = val
+            return True
+
+        # 通过 FastAPI TestClient 验证 401/403/200 鉴权、JSON body 与严格三键信封（m6）
+        app = FastAPI()
+        for r in plugin.get_api():
+            app.add_api_route(r["path"], r["endpoint"], methods=r["methods"], dependencies=r.get("dependencies"))
+        client = TestClient(app)
+
+        def _fake_verify_token(request, response, jwt_token=None, api_key=None, api_token=None):
+            if jwt_token == "admin-jwt":
+                return SimpleNamespace(super_user=True, username="admin")
+            if jwt_token == "user-jwt":
+                return SimpleNamespace(super_user=False, username="guest")
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="未认证")
+
+        with (
+            patch.object(mod, "_import_host_security", return_value=_fake_verify_token),
+            patch.object(plugin, "_update_subscribe_exclude", side_effect=_fake_cas_upd),
+            patch.object(plugin, "_get_default_subscribe_exclude", return_value=""),
+        ):
+            assert client.post("/learn_variety_now").status_code == 401
+            assert client.post("/rollback_learned_token", json={"token": "陪聊版"}).status_code == 401
+            assert client.post("/rollback_learned_token", json={"token": "陪聊版"}, headers={"Authorization": "Bearer user-jwt"}).status_code == 403
+
+            admin_headers = {"Authorization": "Bearer admin-jwt"}
+            r_rb = client.post("/rollback_learned_token", json={"token": "陪聊版"}, headers=admin_headers)
+            assert r_rb.status_code == 200
+            res_rb = r_rb.json()
+            assert set(res_rb.keys()) == {"success", "message", "data"}
+            assert res_rb["success"] is True
+            assert res_rb["data"]["refreshed_subs"] == 1
+            assert "陪聊版" not in synced_sub_ex[747]
+            assert "陪聊版" not in plugin._get_active_learned_tokens()
+
+            r_learn2 = client.post("/learn_variety_now", headers=admin_headers)
+            assert r_learn2.status_code == 200
+            res_learn2 = r_learn2.json()
+            assert set(res_learn2.keys()) == {"success", "message", "data"}
+            assert res_learn2["success"] is True
+            assert "陪聊版" not in plugin._get_active_learned_tokens()
+
+        # M3: 验证 ResourceSelection 保留上游插件已过滤的 updated_contexts，不覆盖也不误杀整季混合包
+        ctx_kept_by_upstream = SimpleNamespace(
+            media_info=SimpleNamespace(type="电视剧", tmdb_id=257161, title="喜人奇妙夜", genre_ids=[10764]),
+            meta_info=SimpleNamespace(begin_season=3, begin_episode=None, end_episode=None),
+            torrent_info=SimpleNamespace(title="喜人奇妙夜.S03.全集含花絮.2026.2160p-ADWeb", description="全集"),
+        )
+        ctx_dropped_by_upstream = SimpleNamespace(
+            media_info=SimpleNamespace(type="电视剧", tmdb_id=257161, title="喜人奇妙夜", genre_ids=[10764]),
+            meta_info=SimpleNamespace(begin_season=3, begin_episode=1, end_episode=1),
+            torrent_info=SimpleNamespace(title="喜人奇妙夜.S03E01.2026.2160p-Other", description=""),
+        )
+        rs_chain = SimpleNamespace(
+            contexts=[ctx_kept_by_upstream, ctx_dropped_by_upstream],
+            updated=True,
+            updated_contexts=[ctx_kept_by_upstream],
+            origin="Subscribe|{}",
+            source="UpstreamPlugin",
+        )
+        with patch.object(plugin, "_submit_bg_task", return_value=True):
+            plugin.handle_resource_selection(FakeEvent(rs_chain))
+        assert rs_chain.updated_contexts == [ctx_kept_by_upstream]
+
 
 
 
