@@ -122,13 +122,25 @@ from .transfer_retry import (
     DEFAULT_RETRY_MAX_ATTEMPTS,
     DEFAULT_RETRY_MAX_PER_RUN,
     DEFAULT_RETRY_SETTLE_SECONDS,
+    DEFAULT_STORAGE_BACKOFF_TTL_HOURS,
     LEGACY_ACTIVE_PENDING_STATES,
+    active_backoff_summary,
+    canonicalize_storage_backoff,
+    clear_storage_rate_limit,
+    extract_row_rate_limit_signal,
+    is_rate_limit_error,
     make_src_fingerprint,
     normalize_storage_name,
     parse_history_episode_detail,
     parse_history_season_number,
+    parse_history_timestamp,
     prune_retry_ledger,
+    prune_storage_backoff,
+    reconcile_host_cooldowns,
+    record_storage_rate_limit,
+    resolve_storage_backoff_key,
     select_retry_candidates,
+    storage_backoff_key,
 )
 
 _T = TypeVar("_T")
@@ -429,7 +441,7 @@ class LibraryGuard(_PluginBase):
         "自动重试文件转移阶段的临时失败，自动刷新被覆盖的 .strm 媒体信息，定时巡检跨季与杜比视界 P5。"
     )
     plugin_icon = "Emby_A.png"
-    plugin_version = "2.3.0"
+    plugin_version = "2.3.1"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "libraryguard_"
@@ -3708,6 +3720,7 @@ class LibraryGuard(_PluginBase):
             "src": _field_of(r, "src"),
             "src_storage": _field_of(r, "src_storage"),
             "dest": _field_of(r, "dest"),
+            "dest_storage": _field_of(r, "dest_storage"),
             "date": _field_of(r, "date"),
         }
 
@@ -4357,7 +4370,234 @@ class LibraryGuard(_PluginBase):
             norm = hydrated_by_id.get(hid_int) or cls._normalize_failed_transfer_row(r)
             if not norm.get("status"):
                 out.append(norm)
+        cls._hydrate_task_error_details(out)
         return out
+
+    @staticmethod
+    def _parse_json_dict(raw: Any) -> Dict[str, Any]:
+        if isinstance(raw, dict):
+            return raw
+        if isinstance(raw, str) and raw.strip():
+            try:
+                parsed = json.loads(raw)
+                return parsed if isinstance(parsed, dict) else {}
+            except ValueError:
+                return {}
+        return {}
+
+    @classmethod
+    def _hydrate_task_error_details(cls, rows: List[Dict[str, Any]]) -> None:
+        """批量补全持久任务的真实步骤错误信息与目标存储 ID（兼容缺少新表的旧版宿主）。"""
+        task_ids = sorted(
+            {
+                str(r.get("transfer_task_id") or "").strip()
+                for r in rows
+                if str(r.get("transfer_task_id") or "").strip()
+            }
+        )
+        if not task_ids:
+            return
+        try:
+            from app.db import SessionFactory
+            from app.db.models.transferpending import TransferPending
+        except ImportError:
+            return
+        step_model = None
+        try:
+            from app.db.models.transferexecutionstep import TransferExecutionStep
+
+            step_model = TransferExecutionStep
+        except ImportError:
+            step_model = None
+
+        pending_by_tid: Dict[str, Tuple[str, str]] = {}
+        step_by_tid: Dict[str, Tuple[str, bool, str]] = {}
+        try:
+            with SessionFactory() as db:
+                pending_rows = (
+                    db.query(TransferPending)
+                    .filter(TransferPending.task_id.in_(task_ids))
+                    .all()
+                    or []
+                )
+                for p in pending_rows:
+                    tid = str(getattr(p, "task_id", "") or "").strip()
+                    if not tid:
+                        continue
+                    err = str(getattr(p, "last_error", "") or "").strip()
+                    target_storage = ""
+                    for attr in ("checkpoint_payload", "planning_input"):
+                        payload = cls._parse_json_dict(getattr(p, attr, None))
+                        target_dir = payload.get("target_directory") if isinstance(payload.get("target_directory"), dict) else {}
+                        dest_fi = payload.get("dest_fileitem") if isinstance(payload.get("dest_fileitem"), dict) else {}
+                        cand = str(
+                            payload.get("target_storage")
+                            or payload.get("library_storage")
+                            or payload.get("dest_storage")
+                            or target_dir.get("library_storage")
+                            or dest_fi.get("storage")
+                            or ""
+                        ).strip()
+                        if cand:
+                            target_storage = cand
+                            break
+                    pending_by_tid[tid] = (err, target_storage)
+
+                if step_model is not None:
+                    steps = (
+                        db.query(step_model)
+                        .filter(step_model.task_id.in_(task_ids))
+                        .order_by(step_model.ordinal.desc(), step_model.id.desc())
+                        .all()
+                        or []
+                    )
+                    for st in steps:
+                        tid = str(getattr(st, "task_id", "") or "").strip()
+                        if not tid:
+                            continue
+                        st_err = str(getattr(st, "last_error", "") or "").strip()
+                        st_is_failed = str(getattr(st, "state", "") or "").strip().lower() == "failed"
+                        st_kind = str(getattr(st, "kind", "") or "").strip().lower()
+                        intent = cls._parse_json_dict(getattr(st, "intent_payload", None))
+                        st_target = str(
+                            intent.get("target_storage")
+                            or intent.get("dest_storage")
+                            or (intent.get("storage") if "target" in st_kind else "")
+                            or ""
+                        ).strip()
+                        prev_err, prev_is_failed, prev_target = step_by_tid.get(tid, ("", False, ""))
+                        chosen_err, chosen_is_failed = prev_err, prev_is_failed
+                        if st_err and (not prev_err or (st_is_failed and not prev_is_failed)):
+                            chosen_err, chosen_is_failed = st_err, st_is_failed
+                        chosen_target = prev_target or st_target
+                        step_by_tid[tid] = (chosen_err, chosen_is_failed, chosen_target)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[LibraryGuard] 补全失败任务步骤详情失败（已降级忽略）: {exc}")
+            return
+
+        for row in rows:
+            tid = str(row.get("transfer_task_id") or "").strip()
+            if not tid:
+                continue
+            p_err, p_target = pending_by_tid.get(tid, ("", ""))
+            s_err, _s_failed, s_target = step_by_tid.get(tid, ("", False, ""))
+            errmsg = str(row.get("errmsg") or "").strip()
+            details: List[str] = []
+            for candidate in (s_err, p_err):
+                if candidate and candidate != errmsg and candidate not in details:
+                    details.append(candidate)
+            if details:
+                row["detail_error"] = " | ".join(details)
+            if not str(row.get("dest_storage") or "").strip():
+                resolved_target = s_target or p_target
+                if resolved_target:
+                    row["dest_storage"] = resolved_target
+
+    @staticmethod
+    def _load_host_storage_aliases() -> Dict[str, str]:
+        """优先读取宿主 StorageHelper.get_storage_references() 获取官方类型别名 -> 首实例 ID 映射。"""
+        aliases: Dict[str, str] = {}
+        try:
+            from app.application.storage import StorageHelper
+
+            refs = StorageHelper.get_storage_references() or {}
+            if isinstance(refs, dict):
+                for raw_ref, raw_id in refs.items():
+                    rk = storage_backoff_key(raw_ref)
+                    ik = storage_backoff_key(raw_id)
+                    if rk and ik and rk != ik:
+                        aliases[rk] = ik
+        except Exception:  # noqa: BLE001
+            pass
+        return aliases
+
+    @classmethod
+    def _probe_host_storage_cooldowns(cls) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, str], bool]:
+        """
+        动态探测宿主已加载存储实例的实时限流/风控冷却状态（完全存储无关，不硬编码网盘名）。
+        返回 (cooling_by_key, storage_aliases, probed_ok)。
+        """
+        now_ts = time.time()
+        cooling: Dict[str, Dict[str, Any]] = {}
+        aliases = cls._load_host_storage_aliases()
+        schema_instances: Dict[str, Set[str]] = {}
+        try:
+            from app.application.module import ModuleManager
+        except ImportError:
+            try:
+                from app.core.module import ModuleManager
+            except ImportError:
+                return cooling, aliases, False
+
+        try:
+            fm = ModuleManager().get_running_module("FileManagerModule")
+            if fm is None:
+                return cooling, aliases, False
+            iter_fn = getattr(fm, "_existing_storage_instances", None)
+            if not callable(iter_fn):
+                return cooling, aliases, False
+            raw_instances = list(iter_fn())
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[LibraryGuard] 探测宿主存储冷却状态失败（已忽略）: {exc}")
+            return {}, aliases, False
+
+        for pair in raw_instances:
+            try:
+                storage_schema, inst = pair
+                if inst is None:
+                    continue
+                schema_obj = getattr(storage_schema, "schema", None) or getattr(inst, "schema", None)
+                schema_val = str(getattr(schema_obj, "value", "") or "").strip()
+                bound_id = str(getattr(inst, "bound_storage_id", "") or getattr(inst, "storage", "") or "").strip()
+                canonical = bound_id or schema_val
+                if not canonical:
+                    continue
+                ckey = storage_backoff_key(canonical)
+                if schema_val:
+                    schema_instances.setdefault(storage_backoff_key(schema_val), set()).add(ckey)
+
+                limit_until = 0.0
+                lock = getattr(inst, "_limit_lock", None)
+                try:
+                    if lock is not None and hasattr(lock, "__enter__") and hasattr(lock, "__exit__"):
+                        with lock:
+                            limit_until = float(getattr(inst, "_limit_until", 0.0) or 0.0)
+                    else:
+                        limit_until = float(getattr(inst, "_limit_until", 0.0) or 0.0)
+                except Exception:  # noqa: BLE001
+                    limit_until = 0.0
+
+                active_fallback = False
+                if limit_until <= now_ts:
+                    active_fn = getattr(inst, "_risk_cooldown_active", None)
+                    if callable(active_fn):
+                        try:
+                            active_fallback = bool(active_fn())
+                        except Exception:  # noqa: BLE001
+                            active_fallback = False
+
+                if limit_until > now_ts or active_fallback:
+                    display_name = schema_val or canonical
+                    prev = cooling.get(ckey)
+                    if prev is None or limit_until > float(prev.get("limit_until") or 0.0):
+                        cooling[ckey] = {
+                            "limit_until": limit_until if limit_until > now_ts else 0.0,
+                            "active_fallback": active_fallback and not (limit_until > now_ts),
+                            "storage_id": canonical,
+                            "schema": schema_val,
+                            "display_name": display_name,
+                        }
+            except Exception:  # noqa: BLE001
+                continue
+
+        # 仅在宿主 StorageHelper 不可用时，按已物化单实例兜底补充类型别名
+        if not aliases:
+            for skey, inst_keys in schema_instances.items():
+                if len(inst_keys) == 1:
+                    only_key = next(iter(inst_keys))
+                    if only_key != skey:
+                        aliases[skey] = only_key
+        return cooling, aliases, True
 
     @staticmethod
     def _restore_retry_fileitem(row: Dict[str, Any]) -> Any:
@@ -4504,13 +4744,64 @@ class LibraryGuard(_PluginBase):
             pending_info = self._load_active_pending_transfers()
             if pending_info is None:
                 msg = "待整理队列状态读取失败，为避免重复提交已跳过本轮自动重试"
-                self._set_last_status("warning", msg)
+                if not dry_run:
+                    self._set_last_status("warning", msg)
                 return {"success": False, "message": msg}
             active_task_ids, active_src_fps = pending_info
 
             lookback_hours = DEFAULT_RETRY_LOOKBACK_HOURS
+            now_ts = time.time()
+            host_tz = _resolve_host_tz()
             failed_rows = self._load_recent_failed_transfer_rows(lookback_hours=lookback_hours)
+            with self._data_lock:
+                raw_ledger = self._load_dict_data("transfer_retry_ledger")
+                ledger = prune_retry_ledger(raw_ledger, now_ts=now_ts)
+                raw_backoff = self._load_dict_data("transfer_retry_storage_backoff")
+                storage_backoff = prune_storage_backoff(raw_backoff, now_ts=now_ts)
+                intercepted_items = self._load_list_data("intercepted_transfers")
+
+            # 1) 探测宿主各存储实时风控/限流冷却，合并别名并清理重启后的陈旧 host_limit_until
+            host_cooldowns, storage_aliases, host_probed_ok = self._probe_host_storage_cooldowns()
+            storage_backoff = canonicalize_storage_backoff(storage_backoff, storage_aliases)
+            reconcile_host_cooldowns(storage_backoff, set(host_cooldowns.keys()), probed_ok=host_probed_ok)
+            for ckey, cinfo in host_cooldowns.items():
+                limit_until = float(cinfo.get("limit_until") or 0.0)
+                disp = str(cinfo.get("display_name") or ckey)
+                sig_key = f"host:{int(limit_until // 60)}" if limit_until > now_ts else "host:active"
+                record_storage_rate_limit(
+                    storage_backoff,
+                    ckey,
+                    now_ts=now_ts,
+                    signal_key=sig_key,
+                    host_limit_until=limit_until,
+                    host_live=True,
+                    reason=f"存储 {disp} 正处于宿主风控/限流冷却期",
+                    source="host_cooldown",
+                    display_name=disp,
+                )
+
             if not failed_rows:
+                if not dry_run and storage_backoff:
+                    # 无待重试失败记录时也结合近期成功入库清理已恢复的退避状态，避免详情页残留过期提醒
+                    rec_succ = self._load_recent_transfer_rows(lookback_days=2, max_rows=500)
+                    for srow in rec_succ:
+                        if not srow.get("status"):
+                            continue
+                        s_dest = str(srow.get("dest_storage") or "").strip()
+                        s_ts = parse_history_timestamp(srow.get("date"), tz=host_tz) or 0.0
+                        if not s_dest or s_ts <= 0:
+                            continue
+                        skey = resolve_storage_backoff_key(s_dest, storage_aliases)
+                        if skey in storage_backoff and skey not in host_cooldowns:
+                            last_hit = float((storage_backoff.get(skey) or {}).get("last_hit_ts") or 0.0)
+                            if last_hit > 0 and s_ts > last_hit:
+                                clear_storage_rate_limit(storage_backoff, skey)
+                if not dry_run:
+                    with self._data_lock:
+                        if ledger != raw_ledger:
+                            self.save_data("transfer_retry_ledger", ledger)
+                        if storage_backoff != raw_backoff:
+                            self.save_data("transfer_retry_storage_backoff", storage_backoff)
                 return {
                     "success": True,
                     "message": "检查完成：近期无待重试的整理失败记录",
@@ -4518,18 +4809,13 @@ class LibraryGuard(_PluginBase):
                     "submitted": 0,
                     "failed": 0,
                     "skipped": 0,
+                    "backoff": active_backoff_summary(storage_backoff, now_ts=now_ts),
                 }
 
             success_rows = self._load_recent_transfer_rows(
                 lookback_days=max(7, (lookback_hours // 24) + 2),
                 max_rows=2000,
             )
-            now_ts = time.time()
-            host_tz = _resolve_host_tz()
-            with self._data_lock:
-                raw_ledger = self._load_dict_data("transfer_retry_ledger")
-                ledger = prune_retry_ledger(raw_ledger, now_ts=now_ts)
-                intercepted_items = self._load_list_data("intercepted_transfers")
 
             intercepted_src_fps: Set[str] = set()
             for item in intercepted_items:
@@ -4539,7 +4825,56 @@ class LibraryGuard(_PluginBase):
                 if ip:
                     intercepted_src_fps.add(f"*::{ip}")
 
-            # 手动触发允许立即重试冷却内的候选（仍受最大重试次数上限约束）
+            # 2) 按时间升序扫描近期有效限流/风控失败记录（跳过缺时间、空目标存储、不可重试阶段及陈旧记录）
+            hist_signals: List[Tuple[float, int, str, str, str]] = []
+            for row in failed_rows:
+                sig = extract_row_rate_limit_signal(row, now_ts=now_ts, host_tz=host_tz)
+                if sig is None:
+                    continue
+                eff_ts, raw_dest, sig_key, reason = sig
+                try:
+                    rid = int(row.get("id") or 0)
+                except (TypeError, ValueError):
+                    rid = 0
+                rkey = resolve_storage_backoff_key(raw_dest, storage_aliases)
+                hist_signals.append((eff_ts, rid, rkey, sig_key, reason))
+            hist_signals.sort(key=lambda x: (x[0], x[1]))
+            for eff_ts, _rid, rkey, sig_key, reason in hist_signals:
+                prev_bk = storage_backoff.get(rkey)
+                if isinstance(prev_bk, dict) and eff_ts <= float(prev_bk.get("last_hit_ts") or 0.0):
+                    continue
+                record_storage_rate_limit(
+                    storage_backoff,
+                    rkey,
+                    now_ts=now_ts,
+                    event_ts=eff_ts,
+                    signal_key=sig_key,
+                    reason=reason,
+                    source="error_text",
+                )
+
+            # 3) 若某存储在最近一次限流之后已有真实成功入库且宿主未在冷却中，自动解除其退避
+            latest_success_by_storage: Dict[str, float] = {}
+            for srow in success_rows:
+                if not srow.get("status"):
+                    continue
+                s_dest = str(srow.get("dest_storage") or "").strip()
+                if not s_dest:
+                    continue
+                s_ts = parse_history_timestamp(srow.get("date"), tz=host_tz) or 0.0
+                if s_ts <= 0:
+                    continue
+                skey = resolve_storage_backoff_key(s_dest, storage_aliases)
+                if s_ts > latest_success_by_storage.get(skey, 0.0):
+                    latest_success_by_storage[skey] = s_ts
+            for bkey in list(storage_backoff.keys()):
+                if bkey in host_cooldowns:
+                    continue
+                last_hit = float((storage_backoff.get(bkey) or {}).get("last_hit_ts") or 0.0)
+                if last_hit > 0 and latest_success_by_storage.get(bkey, 0.0) > last_hit:
+                    clear_storage_rate_limit(storage_backoff, bkey)
+
+            # 手动触发允许跳过普通冷却，对非宿主实时冷却的退避存储最多单条试探
             cooldown_min = 0 if trigger == "manual" else DEFAULT_RETRY_COOLDOWN_MINUTES
             settle_sec = 0 if trigger == "manual" else DEFAULT_RETRY_SETTLE_SECONDS
             candidates, skipped = select_retry_candidates(
@@ -4549,6 +4884,10 @@ class LibraryGuard(_PluginBase):
                 active_pending_task_ids=active_task_ids,
                 active_pending_src_fps=active_src_fps,
                 intercepted_src_fps=intercepted_src_fps,
+                storage_backoff=storage_backoff,
+                storage_aliases=storage_aliases,
+                latest_success_by_storage=latest_success_by_storage,
+                allow_rate_limit_probe=(trigger == "manual"),
                 retry_ledger=ledger,
                 host_tz=host_tz,
                 lookback_hours=lookback_hours,
@@ -4557,11 +4896,18 @@ class LibraryGuard(_PluginBase):
                 max_attempts=cfg.transfer_retry_max_attempts,
                 max_per_run=cfg.transfer_retry_max_per_run,
             )
+            active_backoffs = active_backoff_summary(storage_backoff, now_ts=now_ts)
 
             if dry_run:
+                bk_suffix = ""
+                if active_backoffs:
+                    bk_desc = "、".join(
+                        f"{b['display_name']}（剩余约 {b['remaining_minutes']} 分钟）" for b in active_backoffs[:3]
+                    )
+                    bk_suffix = f"；限流冷却中：{bk_desc}"
                 return {
                     "success": True,
-                    "message": f"检查完成：可重试 {len(candidates)} 条，跳过 {len(skipped)} 条",
+                    "message": f"检查完成：可重试 {len(candidates)} 条，跳过 {len(skipped)} 条{bk_suffix}",
                     "checked": len(failed_rows),
                     "eligible": [
                         {
@@ -4571,23 +4917,35 @@ class LibraryGuard(_PluginBase):
                             "episodes": d.episodes,
                             "src_storage": d.src_storage,
                             "dest_storage": d.dest_storage,
+                            "rate_limited": d.rate_limited,
                         }
                         for _, d in candidates
                     ],
                     "skipped": len(skipped),
+                    "backoff": active_backoffs,
                 }
 
             if not candidates:
                 with self._data_lock:
                     if ledger != raw_ledger:
                         self.save_data("transfer_retry_ledger", ledger)
+                    if storage_backoff != raw_backoff:
+                        self.save_data("transfer_retry_storage_backoff", storage_backoff)
+                if active_backoffs:
+                    bk_desc = "、".join(
+                        f"{b['display_name']}（剩余约 {b['remaining_minutes']} 分钟）" for b in active_backoffs[:3]
+                    )
+                    msg = f"检查完成：存储 {bk_desc} 正处于限流/风控冷却中，暂缓自动重试（跳过 {len(skipped)} 条）"
+                else:
+                    msg = f"检查完成：近期 {len(failed_rows)} 条失败记录均无需自动重试（跳过 {len(skipped)} 条）"
                 return {
                     "success": True,
-                    "message": f"检查完成：近期 {len(failed_rows)} 条失败记录均无需自动重试（跳过 {len(skipped)} 条）",
+                    "message": msg,
                     "checked": len(failed_rows),
                     "submitted": 0,
                     "failed": 0,
                     "skipped": len(skipped),
+                    "backoff": active_backoffs,
                 }
 
             submitted = 0
@@ -4595,15 +4953,56 @@ class LibraryGuard(_PluginBase):
             host_skipped = 0
             consecutive_failures = 0
             halted_by_outage = False
+            halted_storages: Set[str] = set()
             now_s = _now_str()
             recent_entries: List[Dict[str, Any]] = []
 
             for row, dec in candidates:
                 if self._stop_event.is_set():
                     break
+                dest_key = resolve_storage_backoff_key(dec.dest_storage, storage_aliases)
+                if dest_key in halted_storages:
+                    host_skipped += 1
+                    continue
+
                 outcome, detail = self._submit_failed_transfer_retry(row)
                 ep_label = f"{dec.seasons}{dec.episodes}" if (dec.seasons or dec.episodes) else ""
                 item_label = f"{dec.title or os.path.basename(dec.src)} {ep_label}".strip()
+
+                # 提交后立即复查宿主是否刚触发风控冷却或返回限流报错（合并新物化存储的别名映射）
+                post_cooldowns, post_aliases, _ = self._probe_host_storage_cooldowns()
+                if post_aliases:
+                    storage_aliases.update(post_aliases)
+                    storage_backoff = canonicalize_storage_backoff(storage_backoff, storage_aliases)
+                    halted_storages = {
+                        resolve_storage_backoff_key(h, storage_aliases) for h in halted_storages
+                    }
+                    dest_key = resolve_storage_backoff_key(dec.dest_storage, storage_aliases)
+                post_host_hit = post_cooldowns.get(dest_key)
+                hit_rate_limit = bool(post_host_hit) or is_rate_limit_error(detail)
+                if hit_rate_limit:
+                    ts_hit = time.time()
+                    host_until = float((post_host_hit or {}).get("limit_until") or 0.0)
+                    disp = str((post_host_hit or {}).get("display_name") or dec.dest_storage or dest_key)
+                    if post_host_hit:
+                        sig_hit = f"host:{int(host_until // 60)}" if host_until > ts_hit else "host:active"
+                    else:
+                        sig_hit = f"submit:{dec.history_id}:{int(ts_hit)}"
+                    record_storage_rate_limit(
+                        storage_backoff,
+                        dest_key,
+                        now_ts=ts_hit,
+                        signal_key=sig_hit,
+                        host_limit_until=host_until,
+                        host_live=bool(post_host_hit),
+                        reason=detail[:140] or f"存储 {disp} 触发限流/风控",
+                        source=("host_cooldown" if post_host_hit else "submit_error"),
+                        display_name=disp,
+                    )
+                    halted_storages.add(dest_key)
+                    logger.warning(
+                        f"[LibraryGuard] 存储 {disp} 触发限流/风控冷却，停止本轮该存储后续重试"
+                    )
 
                 if outcome == "skipped":
                     host_skipped += 1
@@ -4636,7 +5035,7 @@ class LibraryGuard(_PluginBase):
                         "history_id": dec.history_id,
                         "title": item_label,
                         "storage": f"{dec.src_storage}->{dec.dest_storage or '自动'}",
-                        "status": "已重排" if is_ok else "提交失败",
+                        "status": "已重排" if is_ok else ("限流暂停" if hit_rate_limit else "提交失败"),
                         "attempt": f"{prev_att + 1}/{cfg.transfer_retry_max_attempts}",
                         "note": detail[:160],
                     }
@@ -4659,22 +5058,26 @@ class LibraryGuard(_PluginBase):
                         logger.warning("[LibraryGuard] 连续提交重排失败，提前结束本轮整理失败自动重试")
                         break
 
+            pruned_backoff = prune_storage_backoff(storage_backoff, now_ts=time.time())
             with self._data_lock:
                 self.save_data("transfer_retry_ledger", prune_retry_ledger(ledger, now_ts=time.time()))
+                self.save_data("transfer_retry_storage_backoff", pruned_backoff)
                 if recent_entries:
                     hist = self._load_list_data("recent_transfer_retries")
                     self.save_data("recent_transfer_retries", (recent_entries + hist)[:_MAX_RECENT_RETRIES])
 
+            final_backoffs = active_backoff_summary(pruned_backoff, now_ts=time.time())
             total_skipped = len(skipped) + host_skipped
             msg = (
                 f"失败整理重排完成：检查 {len(failed_rows)} 条，已重新排队 {submitted} 条"
                 + (f"，提交失败 {submit_failed} 条" if submit_failed else "")
                 + (f"，跳过 {total_skipped} 条" if total_skipped else "")
-                + ("（连续失败已提前暂停本轮）" if halted_by_outage else "")
+                + ("（检测到限流/风控，已暂停该存储本轮后续重试并拉大间隔）" if halted_storages else "")
+                + ("（连续失败已提前暂停本轮）" if halted_by_outage and not halted_storages else "")
             )
-            if submit_failed > 0:
+            if submit_failed > 0 or halted_storages:
                 self._set_last_status("warning", msg)
-            if cfg.notify and trigger == "schedule" and (submitted > 0 or halted_by_outage):
+            if cfg.notify and trigger == "schedule" and (submitted > 0 or halted_by_outage or halted_storages):
                 lines = [msg]
                 for item in recent_entries[:6]:
                     lines.append(f"- #{item['history_id']} {item['title']}（第 {item['attempt']} 次）：{item['status']}")
@@ -4686,7 +5089,8 @@ class LibraryGuard(_PluginBase):
                 "submitted": submitted,
                 "failed": submit_failed,
                 "skipped": total_skipped,
-                "halted": halted_by_outage,
+                "halted": halted_by_outage or bool(halted_storages),
+                "backoff": final_backoffs,
             }
         except Exception as exc:  # noqa: BLE001
             safe_err = sanitize_secret_text(str(exc))
@@ -5564,7 +5968,30 @@ class LibraryGuard(_PluginBase):
             strm_summary = self._load_dict_data("strm_summary")
             recent_strm = self._load_list_data("recent_strm_refreshes")
             recent_retries = self._load_list_data("recent_transfer_retries")
+            saved_backoff = self._load_dict_data("transfer_retry_storage_backoff")
             last_status = self._load_dict_data("last_status")
+
+        now_page_ts = time.time()
+        page_backoff = prune_storage_backoff(saved_backoff, now_ts=now_page_ts)
+        live_cooldowns, live_aliases, live_probed_ok = self._probe_host_storage_cooldowns()
+        page_backoff = canonicalize_storage_backoff(page_backoff, live_aliases)
+        reconcile_host_cooldowns(page_backoff, set(live_cooldowns.keys()), probed_ok=live_probed_ok)
+        for ckey, cinfo in live_cooldowns.items():
+            limit_until = float(cinfo.get("limit_until") or 0.0)
+            disp = str(cinfo.get("display_name") or ckey)
+            sig_key = f"host:{int(limit_until // 60)}" if limit_until > now_page_ts else "host:active"
+            record_storage_rate_limit(
+                page_backoff,
+                ckey,
+                now_ts=now_page_ts,
+                signal_key=sig_key,
+                host_limit_until=limit_until,
+                host_live=True,
+                reason=f"存储 {disp} 正处于宿主风控/限流冷却期",
+                source="host_cooldown",
+                display_name=disp,
+            )
+        active_backoffs = active_backoff_summary(page_backoff, now_ts=now_page_ts)
 
         open_downloads = [x for x in intercepted_dl if x.get("status") in ("paused", "open")]
         open_transfers = [x for x in intercepted_tr if x.get("status") == "blocked"]
@@ -5615,6 +6042,23 @@ class LibraryGuard(_PluginBase):
                         "density": "compact",
                         "class": "mb-3",
                         "text": f"[{last_status.get('time', '')}] {last_status.get('message', '')}",
+                    },
+                }
+            )
+
+        if active_backoffs:
+            bk_text = "、".join(
+                f"{b['display_name']}（剩余约 {b['remaining_minutes']} 分钟）" for b in active_backoffs[:3]
+            )
+            pages.append(
+                {
+                    "component": "VAlert",
+                    "props": {
+                        "type": "warning",
+                        "variant": "tonal",
+                        "density": "compact",
+                        "class": "mb-3",
+                        "text": f"存储限流/风控冷却中：{bk_text}，冷却期暂缓自动重试，解封后先单条试探。",
                     },
                 }
             )

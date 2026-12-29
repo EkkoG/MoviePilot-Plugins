@@ -3488,6 +3488,810 @@ def test_v230_transfer_retry_audit_hardening(tmp_path):
         assert sdk_loaded[0]["auto_paused"] is True
 
 
+def test_v231_rate_limit_detection_backoff_escalation_and_probe_cap():
+    tr = transfer_retry
+    now_ts = 1_767_000_000.0
+
+    # 1. 限流/风控特征识别：命中真实 115/通用限流，不误判文件名中的 429/Throttle、秒传跳过或普通超时
+    assert tr.is_rate_limit_error("POST 请求 /open/upload/init 出错：已达到当前访问上限，请稍后再试") is True
+    assert tr.is_rate_limit_error("触发限流(429)，全体接口进入风控冷却 3600 秒") is True
+    assert tr.is_rate_limit_error("HTTP 429 Too Many Requests") is True
+    assert tr.is_rate_limit_error("status_code=429") is True
+    assert tr.is_rate_limit_error("API throttle exceeded") is True
+    assert tr.is_rate_limit_error("request throttled by upstream") is True
+    assert tr.is_rate_limit_error("操作过于频繁，请稍后再试") is True
+    assert tr.is_rate_limit_error("/dl/Detective.Conan.429.1080p.mkv 整理失败") is False
+    assert tr.is_rate_limit_error("/dl/Full.Throttle.1995.1080p.mkv 整理失败") is False
+    assert tr.is_rate_limit_error("秒传失败，已跳过上传") is False
+    assert tr.is_rate_limit_error("整理操作多次失败，请稍后重试") is False
+    assert tr.is_rate_limit_error("connection timed out") is False
+
+    # 2. 单条普通临时失败按尝试次数递增冷却（30m -> 60m -> 120m，manual=0 仍为 0）
+    assert tr.compute_item_cooldown_seconds(30, 1) == 1800
+    assert tr.compute_item_cooldown_seconds(30, 2) == 3600
+    assert tr.compute_item_cooldown_seconds(30, 3) == 7200
+    assert tr.compute_item_cooldown_seconds(30, 5) == 7200
+    assert tr.compute_item_cooldown_seconds(0, 2) == 0
+
+    # 3. 存储退避：首次严格对齐 1 小时宿主冷却 + 2 分钟缓冲；同窗口重复探测保持幂等不升级
+    backoff = {}
+    host_until_1 = now_ts + 3600.0
+    e1 = tr.record_storage_rate_limit(
+        backoff,
+        "storage-115-a",
+        now_ts=now_ts,
+        signal_key=f"host:{int(host_until_1 // 60)}",
+        host_limit_until=host_until_1,
+        source="host_cooldown",
+        display_name="u115",
+    )
+    assert e1["level"] == 1
+    assert abs(e1["next_allowed_ts"] - (host_until_1 + tr.DEFAULT_RATE_LIMIT_BUFFER_SECONDS)) < 1.0
+
+    # 30 分钟后仍在同一宿主冷却窗口内再次探测 -> 幂等，不升级到 level 2
+    e1_again = tr.record_storage_rate_limit(
+        backoff,
+        "storage-115-a",
+        now_ts=now_ts + 1800.0,
+        signal_key=f"host:{int(host_until_1 // 60)}",
+        host_limit_until=host_until_1,
+        source="host_cooldown",
+        display_name="u115",
+    )
+    assert e1_again["level"] == 1
+
+    # 4. 冷却期满进入试探期：同存储 3 条候选最多只放 1 条试探，另一个无关存储不受影响
+    after_cd = e1["next_allowed_ts"] + 30.0
+    in_cd, in_probe, host_live, _rem, lvl, _rsn = tr.get_storage_backoff_state(
+        backoff, "storage-115-a", now_ts=after_cd
+    )
+    assert in_cd is False and in_probe is True and host_live is False and lvl == 1
+
+    date_old = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(after_cd - 7200))
+    rows = [
+        {
+            "id": 101,
+            "status": False,
+            "src": "/dl/a1.mkv",
+            "src_storage": "local",
+            "dest_storage": "storage-115-a",
+            "failure_stage": "transfer",
+            "errmsg": "整理操作多次失败，请稍后重试",
+            "date": date_old,
+            "title": "剧A",
+            "seasons": "S01",
+            "episodes": "E01",
+        },
+        {
+            "id": 102,
+            "status": False,
+            "src": "/dl/a2.mkv",
+            "src_storage": "local",
+            "dest_storage": "storage-115-a",
+            "failure_stage": "transfer",
+            "errmsg": "整理操作多次失败，请稍后重试",
+            "date": date_old,
+            "title": "剧A",
+            "seasons": "S01",
+            "episodes": "E02",
+        },
+        {
+            "id": 103,
+            "status": False,
+            "src": "/dl/b1.mkv",
+            "src_storage": "local",
+            "dest_storage": "smb",
+            "failure_stage": "transfer",
+            "errmsg": "网络超时",
+            "date": date_old,
+            "title": "剧B",
+            "seasons": "S01",
+            "episodes": "E01",
+        },
+    ]
+    sel, sk = tr.select_retry_candidates(
+        rows,
+        now_ts=after_cd,
+        success_rows=[],
+        active_pending_task_ids=set(),
+        retry_ledger={},
+        storage_backoff=backoff,
+        local_exists_fn=lambda _p: True,
+    )
+    assert [d.history_id for _, d in sel] == [103, 102]  # smb 放行 + 115 仅试探 1 条
+    assert any(s.history_id == 101 and s.reason_code == "deferred_rate_limit_cap" for s in sk)
+
+    # 5. 解封后试探再次撞上新风控 -> 升级为 level 2（2 小时）-> 再复发升级为 level 3（3 小时）
+    host_until_2 = after_cd + 3600.0
+    e2 = tr.record_storage_rate_limit(
+        backoff,
+        "storage-115-a",
+        now_ts=after_cd,
+        signal_key=f"host:{int(host_until_2 // 60)}",
+        host_limit_until=host_until_2,
+        source="host_cooldown",
+        display_name="u115",
+    )
+    assert e2["level"] == 2
+    assert e2["next_allowed_ts"] >= after_cd + 120 * 60.0 - 1.0
+
+    after_cd2 = e2["next_allowed_ts"] + 30.0
+    e3 = tr.record_storage_rate_limit(
+        backoff,
+        "storage-115-a",
+        now_ts=after_cd2,
+        signal_key="submit:102:3",
+        source="submit_error",
+        reason="HTTP 429 Too Many Requests",
+    )
+    assert e3["level"] == 3
+    assert e3["next_allowed_ts"] >= after_cd2 + 180 * 60.0 - 1.0
+
+    # 6. 宿主实时冷却期内，即使手动触发也不允许盲目提交；仅插件侧升级冷却（宿主已解封）才允许手动试探 1 条
+    sel_manual_blocked, sk_manual_blocked = tr.select_retry_candidates(
+        rows[:2],
+        now_ts=now_ts + 600.0,
+        success_rows=[],
+        active_pending_task_ids=set(),
+        retry_ledger={},
+        storage_backoff={
+            "storage-115-a": {
+                "level": 1,
+                "next_allowed_ts": host_until_1 + 120.0,
+                "probe_until_ts": host_until_1 + 3720.0,
+                "host_limit_until": host_until_1,
+                "last_hit_ts": now_ts,
+                "display_name": "u115",
+            }
+        },
+        allow_rate_limit_probe=True,
+        local_exists_fn=lambda _p: True,
+    )
+    assert sel_manual_blocked == []
+    assert all(s.reason_code == "rate_limit_backoff" for s in sk_manual_blocked)
+
+    sel_manual_probe, sk_manual_probe = tr.select_retry_candidates(
+        rows[:2],
+        now_ts=after_cd2 + 600.0,  # 宿主已无冷却，仅插件侧 level 3 冷却中
+        success_rows=[],
+        active_pending_task_ids=set(),
+        retry_ledger={},
+        storage_backoff=backoff,
+        allow_rate_limit_probe=True,
+        local_exists_fn=lambda _p: True,
+    )
+    assert len(sel_manual_probe) == 1
+    assert any(s.reason_code == "deferred_rate_limit_cap" for s in sk_manual_probe)
+
+
+def test_v231_plugin_host_cooldown_probe_hydration_and_page_alert():
+    import threading
+
+    mod, PluginCls, _FakeEvent, _FakeMSH = _load_plugin_class()
+    plugin = PluginCls()
+    plugin.init_plugin(
+        {
+            "enabled": True,
+            "enable_transfer_retry": True,
+            "transfer_retry_max_attempts": 3,
+            "transfer_retry_max_per_run": 5,
+            "notify": False,
+        }
+    )
+
+    # 1. _probe_host_storage_cooldowns：单实例生成类型别名；多账号同类型不串味
+    now_ts = time.time()
+    inst_115_a = SimpleNamespace(
+        bound_storage_id="storage-115-a",
+        storage="storage-115-a",
+        schema=SimpleNamespace(value="u115"),
+        _limit_lock=threading.Lock(),
+        _limit_until=now_ts + 3500.0,
+    )
+    inst_115_b = SimpleNamespace(
+        bound_storage_id="storage-115-b",
+        storage="storage-115-b",
+        schema=SimpleNamespace(value="u115"),
+        _limit_lock=threading.Lock(),
+        _limit_until=0.0,
+    )
+
+    def _make_fake_mm(instances):
+        fm = SimpleNamespace(_existing_storage_instances=lambda: [(type(x), x) for x in instances])
+        mm_mod = types.ModuleType("app.application.module")
+        mm_mod.ModuleManager = lambda: SimpleNamespace(get_running_module=lambda name: fm if name == "FileManagerModule" else None)
+        return mm_mod
+
+    with patch.dict(sys.modules, {"app.application.module": _make_fake_mm([inst_115_a]), "app.application.storage": None}):
+        cooling_single, aliases_single, ok_single = plugin._probe_host_storage_cooldowns()
+        assert ok_single is True
+        assert "storage-115-a" in cooling_single
+        assert aliases_single == {"u115": "storage-115-a"}
+
+    with patch.dict(sys.modules, {"app.application.module": _make_fake_mm([inst_115_a, inst_115_b]), "app.application.storage": None}):
+        cooling_multi, aliases_multi, ok_multi = plugin._probe_host_storage_cooldowns()
+        assert ok_multi is True
+        assert "storage-115-a" in cooling_multi
+        assert "storage-115-b" not in cooling_multi
+        assert "u115" not in aliases_multi
+
+    # StorageHelper.get_storage_references() 优先用于多账号官方首实例映射，且单个坏实例不中断其他存储探测
+    fake_sh_mod = types.ModuleType("app.application.storage")
+    fake_sh_mod.StorageHelper = SimpleNamespace(
+        get_storage_references=lambda: {"u115": "storage-115-a", "storage-115-a": "storage-115-a", "storage-115-b": "storage-115-b"}
+    )
+    broken_inst = SimpleNamespace(
+        bound_storage_id="storage-broken",
+        schema=SimpleNamespace(value="smb"),
+        _limit_lock="not-a-context-manager",
+        _limit_until="bad-float",
+    )
+    with patch.dict(
+        sys.modules,
+        {"app.application.module": _make_fake_mm([broken_inst, inst_115_b, inst_115_a]), "app.application.storage": fake_sh_mod},
+    ):
+        cooling_sh, aliases_sh, ok_sh = plugin._probe_host_storage_cooldowns()
+        assert ok_sh is True
+        assert "storage-115-a" in cooling_sh
+        assert aliases_sh == {"u115": "storage-115-a"}
+
+    # 2. _hydrate_task_error_details：补全 TransferExecutionStep 的 target_storage 与 failed last_error
+    class _FakeCol:
+        def __init__(self, name):
+            self.name = name
+
+        def in_(self, _vals):
+            return self
+
+        def desc(self):
+            return self
+
+    class _FakeTP:
+        task_id = _FakeCol("task_id")
+
+    class _FakeTES:
+        task_id = _FakeCol("task_id")
+        ordinal = _FakeCol("ordinal")
+        id = _FakeCol("id")
+
+    fake_tp_rows = [
+        SimpleNamespace(
+            task_id="tid-1",
+            last_error="整理操作多次失败，请稍后重试",
+            checkpoint_payload={},
+            planning_input={},
+        )
+    ]
+    fake_tes_rows = [
+        SimpleNamespace(
+            task_id="tid-1",
+            ordinal=2,
+            id=20,
+            state="prepared",
+            last_error="无关步骤提示",
+            intent_payload={"target_storage": "storage-115-a"},
+        ),
+        SimpleNamespace(
+            task_id="tid-1",
+            ordinal=1,
+            id=10,
+            state="failed",
+            last_error="HTTP 429 Too Many Requests: 上传失败",
+            intent_payload={"target_storage": "storage-115-a"},
+        ),
+    ]
+
+    class _FakeQuery:
+        def __init__(self, data):
+            self._data = data
+
+        def filter(self, *_a, **_kw):
+            return self
+
+        def order_by(self, *_a, **_kw):
+            return self
+
+        def all(self):
+            return self._data
+
+    class _FakeSess:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def query(self, model):
+            return _FakeQuery(fake_tp_rows if model is _FakeTP else fake_tes_rows)
+
+    fake_db = types.ModuleType("app.db")
+    fake_db.SessionFactory = _FakeSess
+    fake_tp_mod = types.ModuleType("app.db.models.transferpending")
+    fake_tp_mod.TransferPending = _FakeTP
+    fake_tes_mod = types.ModuleType("app.db.models.transferexecutionstep")
+    fake_tes_mod.TransferExecutionStep = _FakeTES
+
+    row_to_hydrate = [
+        {
+            "id": 22567,
+            "transfer_task_id": "tid-1",
+            "dest_storage": "",
+            "errmsg": "整理操作多次失败，请稍后重试",
+        }
+    ]
+    with patch.dict(
+        sys.modules,
+        {
+            "app.db": fake_db,
+            "app.db.models.transferpending": fake_tp_mod,
+            "app.db.models.transferexecutionstep": fake_tes_mod,
+        },
+    ):
+        plugin._hydrate_task_error_details(row_to_hydrate)
+    assert row_to_hydrate[0]["dest_storage"] == "storage-115-a"
+    assert "429" in row_to_hydrate[0]["detail_error"]
+
+    # 3. run_failed_transfer_retry 端到端：宿主冷却中暂缓提交且不消耗重试次数；dry_run 不写盘；冷却期详情页展示 VAlert；新成功入库后自动解除
+    old_date = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now_ts - 600))
+    failed_sample = [
+        {
+            "id": 22601,
+            "status": False,
+            "src": "/dl/show1.mkv",
+            "src_storage": "local",
+            "dest_storage": "storage-115-a",
+            "failure_stage": "transfer",
+            "errmsg": "整理操作多次失败，请稍后重试",
+            "date": old_date,
+            "title": "测试剧",
+            "seasons": "S01",
+            "episodes": "E01",
+        }
+    ]
+    submit_calls = []
+
+    with (
+        patch.object(plugin, "_load_active_pending_transfers", return_value=(set(), set())),
+        patch.object(plugin, "_load_recent_failed_transfer_rows", return_value=failed_sample),
+        patch.object(plugin, "_load_recent_transfer_rows", return_value=[]),
+        patch.object(
+            plugin,
+            "_probe_host_storage_cooldowns",
+            return_value=(
+                {
+                    "storage-115-a": {
+                        "limit_until": now_ts + 3000.0,
+                        "storage_id": "storage-115-a",
+                        "schema": "u115",
+                        "display_name": "u115",
+                    }
+                },
+                {"u115": "storage-115-a"},
+                True,
+            ),
+        ),
+        patch.object(plugin, "_submit_failed_transfer_retry", side_effect=lambda r: submit_calls.append(r["id"]) or ("submitted", "ok")),
+        patch("os.path.exists", return_value=True),
+    ):
+        r_dry = plugin.run_failed_transfer_retry(dry_run=True, trigger="manual")
+        assert r_dry["success"] is True
+        assert r_dry["eligible"] == []
+        assert len(r_dry["backoff"]) == 1
+        assert plugin.get_data("transfer_retry_storage_backoff") is None
+
+        r_run = plugin.run_failed_transfer_retry(dry_run=False, trigger="schedule")
+        assert r_run["success"] is True
+        assert r_run["submitted"] == 0
+        assert submit_calls == []
+        assert "限流/风控冷却中" in r_run["message"]
+        assert plugin.get_data("transfer_retry_ledger") in (None, {})
+        assert "storage-115-a" in (plugin.get_data("transfer_retry_storage_backoff") or {})
+
+        # 详情页在冷却期内显示 warning VAlert
+        page_cooling = plugin.get_page()
+        alerts = [c for c in page_cooling if c.get("component") == "VAlert" and "限流/风控冷却中" in str((c.get("props") or {}).get("text") or "")]
+        assert len(alerts) == 1
+        assert alerts[0]["props"]["type"] == "warning"
+
+    # 4. 宿主解封且出现更新的真实成功入库后，自动清除退避并在详情页隐藏告警
+    newer_success_date = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now_ts + 120))
+    with (
+        patch.object(plugin, "_load_active_pending_transfers", return_value=(set(), set())),
+        patch.object(plugin, "_load_recent_failed_transfer_rows", return_value=failed_sample),
+        patch.object(
+            plugin,
+            "_load_recent_transfer_rows",
+            return_value=[
+                {
+                    "id": 22699,
+                    "status": True,
+                    "src": "/dl/other.mkv",
+                    "src_storage": "local",
+                    "dest_storage": "storage-115-a",
+                    "date": newer_success_date,
+                }
+            ],
+        ),
+        patch.object(plugin, "_probe_host_storage_cooldowns", return_value=({}, {"u115": "storage-115-a"}, True)),
+        patch.object(plugin, "_submit_failed_transfer_retry", side_effect=lambda r: submit_calls.append(r["id"]) or ("submitted", "ok")),
+        patch("os.path.exists", return_value=True),
+    ):
+        r_recovered = plugin.run_failed_transfer_retry(dry_run=False, trigger="schedule")
+        assert r_recovered["success"] is True
+        assert r_recovered["submitted"] == 1
+        assert submit_calls == [22601]
+        assert plugin.get_data("transfer_retry_storage_backoff") == {}
+
+        page_clean = plugin.get_page()
+        alerts_clean = [c for c in page_clean if c.get("component") == "VAlert" and "限流/风控冷却中" in str((c.get("props") or {}).get("text") or "")]
+        assert alerts_clean == []
+
+
+def test_v231_cold_audit_regressions_recovery_aliases_ordering_and_restart():
+    mod, PluginCls, _FakeEvent, _FakeMSH = _load_plugin_class()
+    plugin = PluginCls()
+    plugin.init_plugin(
+        {
+            "enabled": True,
+            "enable_transfer_retry": True,
+            "transfer_retry_max_attempts": 3,
+            "transfer_retry_max_per_run": 5,
+            "notify": False,
+        }
+    )
+    now_ts = time.time()
+
+    # 1. _normalize_transfer_row 必须保留 dest_storage，保证真实 SDK/ORM 路径下成功入库能自动清除退避
+    snap = SimpleNamespace(
+        id=9001,
+        status=True,
+        type="电视剧",
+        title="测试剧",
+        year="2026",
+        media_source="themoviedb",
+        media_id="12345",
+        tmdbid=12345,
+        seasons="S01",
+        episodes="E01",
+        src="/dl/ep1.mkv",
+        src_storage="local",
+        dest="/media/ep1.mkv",
+        dest_storage="storage-115-a",
+        date="2026-12-29 22:00:00",
+    )
+    norm = plugin._normalize_transfer_row(snap)
+    assert norm["dest_storage"] == "storage-115-a"
+
+    # 2. Step 2 历史限流扫描：按时间升序正确升级、跳过无日期/空 dest_storage/永久错误/不可重试阶段、截断未来时钟偏移，重复扫描幂等不升级
+    t_old = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now_ts - 9000))  # 150m ago
+    t_mid = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now_ts - 1800))  # 30m ago
+    t_future = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now_ts + 7200))
+    failed_mixed = [
+        # 较新的 429 排在前面（模拟 list_transfer_history 降序返回）
+        {
+            "id": 502,
+            "status": False,
+            "src": "/dl/m2.mkv",
+            "src_storage": "local",
+            "dest_storage": "storage-x",
+            "failure_stage": "transfer",
+            "errmsg": "HTTP 429 Too Many Requests",
+            "date": t_mid,
+            "title": "剧M",
+            "seasons": "S01",
+            "episodes": "E02",
+        },
+        {
+            "id": 501,
+            "status": False,
+            "src": "/dl/m1.mkv",
+            "src_storage": "local",
+            "dest_storage": "storage-x",
+            "failure_stage": "transfer",
+            "errmsg": "HTTP 429 Too Many Requests",
+            "date": t_old,
+            "title": "剧M",
+            "seasons": "S01",
+            "episodes": "E01",
+        },
+        # 缺日期：绝不能导致无限升级
+        {
+            "id": 503,
+            "status": False,
+            "src": "/dl/nodate.mkv",
+            "src_storage": "local",
+            "dest_storage": "storage-x",
+            "failure_stage": "transfer",
+            "errmsg": "HTTP 429 Too Many Requests",
+            "date": "",
+        },
+        # 空 dest_storage：绝不能污染出无法清除的 default 桶
+        {
+            "id": 504,
+            "status": False,
+            "src": "/dl/nodest.mkv",
+            "src_storage": "local",
+            "dest_storage": "",
+            "failure_stage": "transfer",
+            "errmsg": "HTTP 429 Too Many Requests",
+            "date": t_mid,
+        },
+        # 不可重试阶段 / 永久错误包含限流词：不应触发存储退避
+        {
+            "id": 505,
+            "status": False,
+            "src": "/dl/perm.mkv",
+            "src_storage": "local",
+            "dest_storage": "storage-perm",
+            "failure_stage": "overwrite",
+            "errmsg": "拒绝画质降级 429 限流",
+            "date": t_mid,
+        },
+        # 未来时钟偏移：last_hit_ts 必须被截断到 <= now_ts
+        {
+            "id": 506,
+            "status": False,
+            "src": "/dl/future.mkv",
+            "src_storage": "local",
+            "dest_storage": "storage-skew",
+            "failure_stage": "transfer",
+            "errmsg": "HTTP 429 Too Many Requests",
+            "date": t_future,
+        },
+    ]
+    with (
+        patch.object(plugin, "_load_active_pending_transfers", return_value=(set(), set())),
+        patch.object(plugin, "_load_recent_failed_transfer_rows", return_value=failed_mixed),
+        patch.object(plugin, "_load_recent_transfer_rows", return_value=[]),
+        patch.object(plugin, "_probe_host_storage_cooldowns", return_value=({}, {}, True)),
+        patch("os.path.exists", return_value=True),
+    ):
+        plugin.run_failed_transfer_retry(dry_run=False, trigger="schedule")
+        bk1 = plugin.get_data("transfer_retry_storage_backoff") or {}
+        assert "default" not in bk1
+        assert "storage-perm" not in bk1
+        assert bk1["storage-x"]["level"] == 2  # 501 (150m ago) -> 502 (30m ago) 按时间升序正确升级到 2 档
+        assert bk1["storage-skew"]["last_hit_ts"] <= time.time() + 1.0
+
+        # 再次扫描同样记录：幂等，level 仍为 2 且不继续升级
+        plugin.run_failed_transfer_retry(dry_run=False, trigger="schedule")
+        bk2 = plugin.get_data("transfer_retry_storage_backoff") or {}
+        assert bk2["storage-x"]["level"] == 2
+
+    # 3. 429 失败记录本身：若同存储在失败后已有更新成功入库，清除退避且不被 elif row_rate_limited 二次误拦
+    t_succ_newer = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now_ts - 300))
+    submitted_rec = []
+    with (
+        patch.object(plugin, "_load_active_pending_transfers", return_value=(set(), set())),
+        patch.object(plugin, "_load_recent_failed_transfer_rows", return_value=[failed_mixed[0]]),
+        patch.object(
+            plugin,
+            "_load_recent_transfer_rows",
+            return_value=[
+                {
+                    "id": 9999,
+                    "status": True,
+                    "src": "/dl/other_ok.mkv",
+                    "src_storage": "local",
+                    "dest_storage": "storage-x",
+                    "date": t_succ_newer,
+                }
+            ],
+        ),
+        patch.object(plugin, "_probe_host_storage_cooldowns", return_value=({}, {}, True)),
+        patch.object(plugin, "_submit_failed_transfer_retry", side_effect=lambda r: submitted_rec.append(r["id"]) or ("submitted", "ok")),
+        patch("os.path.exists", return_value=True),
+    ):
+        r_ok = plugin.run_failed_transfer_retry(dry_run=False, trigger="schedule")
+        assert r_ok["submitted"] == 1
+        assert submitted_rec == [502]
+        assert "storage-x" not in (plugin.get_data("transfer_retry_storage_backoff") or {})
+
+    # 4. 持久化陈旧 host_limit_until（模拟 MoviePilot 重启后内存冷却已归零）时，手动触发可单条试探而不被误锁死；
+    #    同时验证持久化别名键 "u115" 在探测到 "storage-115-a" 后被合并去重，不出现重复告警
+    plugin.save_data(
+        "transfer_retry_storage_backoff",
+        {
+            "u115": {
+                "level": 1,
+                "next_allowed_ts": now_ts + 2400.0,
+                "probe_until_ts": now_ts + 6000.0,
+                "host_limit_until": now_ts + 2280.0,
+                "host_live": True,
+                "last_hit_ts": now_ts - 1200.0,
+                "display_name": "u115",
+            }
+        },
+    )
+    manual_submitted = []
+    two_u115_rows = [
+        {
+            "id": 601,
+            "status": False,
+            "src": "/dl/r1.mkv",
+            "src_storage": "local",
+            "dest_storage": "u115",
+            "failure_stage": "transfer",
+            "errmsg": "整理操作多次失败，请稍后重试",
+            "date": t_mid,
+            "title": "重启测试",
+            "seasons": "S01",
+            "episodes": "E01",
+        },
+        {
+            "id": 602,
+            "status": False,
+            "src": "/dl/r2.mkv",
+            "src_storage": "local",
+            "dest_storage": "storage-115-a",
+            "failure_stage": "transfer",
+            "errmsg": "整理操作多次失败，请稍后重试",
+            "date": t_old,
+            "title": "重启测试",
+            "seasons": "S01",
+            "episodes": "E02",
+        },
+    ]
+    with (
+        patch.object(plugin, "_load_active_pending_transfers", return_value=(set(), set())),
+        patch.object(plugin, "_load_recent_failed_transfer_rows", return_value=two_u115_rows),
+        patch.object(plugin, "_load_recent_transfer_rows", return_value=[]),
+        patch.object(plugin, "_probe_host_storage_cooldowns", return_value=({}, {"u115": "storage-115-a"}, True)),
+        patch.object(plugin, "_submit_failed_transfer_retry", side_effect=lambda r: manual_submitted.append(r["id"]) or ("submitted", "ok")),
+        patch("os.path.exists", return_value=True),
+    ):
+        r_man = plugin.run_failed_transfer_retry(dry_run=False, trigger="manual")
+        assert r_man["submitted"] == 1
+        assert manual_submitted == [601]
+        bk_merged = plugin.get_data("transfer_retry_storage_backoff") or {}
+        assert list(bk_merged.keys()) == ["storage-115-a"]
+        assert bk_merged["storage-115-a"]["host_limit_until"] == 0.0
+        assert bk_merged["storage-115-a"]["host_live"] is False
+
+    # 5. 提交后首次物化存储并触发风控（post_aliases 解析出新映射），立即暂停同存储后续候选
+    plugin.save_data("transfer_retry_storage_backoff", {})
+    plugin.save_data("transfer_retry_ledger", {})
+    post_submits = []
+    probe_seq = [
+        ({}, {}, True),  # 循环前尚未物化
+        (
+            {
+                "storage-115-a": {
+                    "limit_until": now_ts + 3600.0,
+                    "storage_id": "storage-115-a",
+                    "schema": "u115",
+                    "display_name": "u115",
+                }
+            },
+            {"u115": "storage-115-a"},
+            True,
+        ),
+    ]
+    with (
+        patch.object(plugin, "_load_active_pending_transfers", return_value=(set(), set())),
+        patch.object(plugin, "_load_recent_failed_transfer_rows", return_value=two_u115_rows),
+        patch.object(plugin, "_load_recent_transfer_rows", return_value=[]),
+        patch.object(plugin, "_probe_host_storage_cooldowns", side_effect=probe_seq),
+        patch.object(plugin, "_submit_failed_transfer_retry", side_effect=lambda r: post_submits.append(r["id"]) or ("submitted", "ok")),
+        patch("os.path.exists", return_value=True),
+    ):
+        r_post = plugin.run_failed_transfer_retry(dry_run=False, trigger="schedule")
+        assert post_submits == [601]  # 602 被 post_aliases 关联到同一存储并立即停止提交
+        assert r_post["halted"] is True
+
+    # 6. _hydrate_task_error_details 提取嵌套 planning_input.target_directory.library_storage 及 target 步骤 intent_payload.storage
+    class _Col:
+        def in_(self, _v):
+            return self
+
+        def desc(self):
+            return self
+
+    class _TP2:
+        task_id = _Col()
+
+    class _TES2:
+        task_id = _Col()
+        ordinal = _Col()
+        id = _Col()
+
+    tp_nested = [
+        SimpleNamespace(
+            task_id="tid-nested",
+            last_error="",
+            checkpoint_payload={},
+            planning_input={"target_storage": None, "target_directory": {"library_storage": "storage-nested-1"}},
+        )
+    ]
+    tes_target = [
+        SimpleNamespace(
+            task_id="tid-step",
+            ordinal=1,
+            id=1,
+            state="failed",
+            last_error="target step fail",
+            kind="discover_version_targets",
+            intent_payload={"storage": "storage-step-2"},
+        )
+    ]
+
+    class _Q2:
+        def __init__(self, d):
+            self._d = d
+
+        def filter(self, *_a):
+            return self
+
+        def order_by(self, *_a):
+            return self
+
+        def all(self):
+            return self._d
+
+    class _S2:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def query(self, m):
+            return _Q2(tp_nested if m is _TP2 else tes_target)
+
+    fake_db2 = types.ModuleType("app.db")
+    fake_db2.SessionFactory = _S2
+    fake_tp2 = types.ModuleType("app.db.models.transferpending")
+    fake_tp2.TransferPending = _TP2
+    fake_tes2 = types.ModuleType("app.db.models.transferexecutionstep")
+    fake_tes2.TransferExecutionStep = _TES2
+
+    rows_h = [
+        {"id": 701, "transfer_task_id": "tid-nested", "dest_storage": "", "errmsg": "整理操作多次失败"},
+        {"id": 702, "transfer_task_id": "tid-step", "dest_storage": "", "errmsg": "整理操作多次失败"},
+    ]
+    with patch.dict(
+        sys.modules,
+        {"app.db": fake_db2, "app.db.models.transferpending": fake_tp2, "app.db.models.transferexecutionstep": fake_tes2},
+    ):
+        plugin._hydrate_task_error_details(rows_h)
+    assert rows_h[0]["dest_storage"] == "storage-nested-1"
+    assert rows_h[1]["dest_storage"] == "storage-step-2"
+
+    # 7. get_page() 在 ModuleManager 不可导入时安全降级，不崩溃；dry_run 在 pending 失败时不写 last_status；无失败记录时也能清理已恢复退避
+    plugin.save_data("last_status", {})
+    with patch.object(plugin, "_load_active_pending_transfers", return_value=None):
+        r_dry_err = plugin.run_failed_transfer_retry(dry_run=True, trigger="manual")
+        assert r_dry_err["success"] is False
+        assert plugin.get_data("last_status") == {}
+
+    with patch.dict(sys.modules, {"app.application.module": None, "app.core.module": None}):
+        pg = plugin.get_page()
+        assert isinstance(pg, list) and len(pg) >= 1
+
+    with (
+        patch.object(plugin, "_load_active_pending_transfers", return_value=(set(), set())),
+        patch.object(plugin, "_load_recent_failed_transfer_rows", return_value=[]),
+        patch.object(
+            plugin,
+            "_load_recent_transfer_rows",
+            return_value=[
+                {
+                    "id": 9998,
+                    "status": True,
+                    "dest_storage": "storage-115-a",
+                    "date": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now_ts + 60)),
+                }
+            ],
+        ),
+        patch.object(plugin, "_probe_host_storage_cooldowns", return_value=({}, {"u115": "storage-115-a"}, True)),
+    ):
+        r_empty = plugin.run_failed_transfer_retry(dry_run=False, trigger="schedule")
+        assert r_empty["success"] is True
+        assert plugin.get_data("transfer_retry_storage_backoff") == {}
+
+
+
+
 
 
 
