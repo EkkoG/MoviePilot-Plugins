@@ -32,18 +32,18 @@ from .discovery import (
     validate_release_and_quality,
 )
 
-# 单轮淘片内各外部工具硬上限（命中缓存不消耗额度）
-DEFAULT_MAX_SEARCH_CALLS = 10
-DEFAULT_MAX_DETAIL_CALLS = 12
-DEFAULT_MAX_PERSON_CALLS = 6
-DEFAULT_MAX_PT_CHECKS = 6
-DEFAULT_MAX_WEB_SEARCHES = 4
-DEFAULT_MAX_DISCOVER_CALLS = 6
-DEFAULT_MAX_COLLECTION_CALLS = 6
-DEFAULT_MAX_DOUBAN_CALLS = 8
-DEFAULT_MAX_SIMILAR_CALLS = 6
-DEFAULT_MAX_ROUNDS = 6
-DEFAULT_MAX_PARALLEL_CALLS_PER_TURN = 4
+# 单轮淘片内各外部工具上限（命中缓存不消耗额度，充足配额支持大模型多轮深度查证）
+DEFAULT_MAX_SEARCH_CALLS = 18
+DEFAULT_MAX_DETAIL_CALLS = 24
+DEFAULT_MAX_PERSON_CALLS = 12
+DEFAULT_MAX_PT_CHECKS = 12
+DEFAULT_MAX_WEB_SEARCHES = 10
+DEFAULT_MAX_DISCOVER_CALLS = 12
+DEFAULT_MAX_COLLECTION_CALLS = 12
+DEFAULT_MAX_DOUBAN_CALLS = 16
+DEFAULT_MAX_SIMILAR_CALLS = 12
+DEFAULT_MAX_ROUNDS = 10
+DEFAULT_MAX_PARALLEL_CALLS_PER_TURN = 6
 
 _TMDB_MOVIE_GENRE_NAME_TO_ID: Dict[str, str] = {
     "动作": "28", "action": "28",
@@ -1866,14 +1866,14 @@ async def run_tool_assisted_llm(
     extract_text_fn: Optional[Callable[[Any], str]] = None,
     stop_event: Optional[threading.Event] = None,
     max_rounds: int = DEFAULT_MAX_ROUNDS,
-    turn_timeout: float = 60.0,
-    total_timeout: float = 180.0,
+    turn_timeout: float = 90.0,
+    total_timeout: float = 300.0,
     pt_tool_timeout: float = 25.0,
     default_tool_timeout: float = 15.0,
 ) -> ToolLoopResult:
     """
     执行有界多轮只读工具调用循环：
-    - 支持每轮最多 4 个并行只读工具调用（其中 PT 站检索在 runtime 内自动串行防刷站）；
+    - 支持每轮最多 6 个并行只读工具调用（其中 PT 站检索在 runtime 内自动串行防刷站）；
     - 严格保持每个 tool_call_id 对应一条 ToolMessage，且全程使用 bound_llm（避免 Anthropic/Bedrock 缺 tools 报 400）；
     - 若模型或网关不支持 bind_tools，返回 tool_supported=False 由调用方无缝降级；
     - 触及轮数上限或时间预算收紧时，追加收尾提示要求停止调工具并输出最终 JSON。
@@ -1921,9 +1921,10 @@ async def run_tool_assisted_llm(
         if remaining_total <= 5.0:
             break
 
-        # 最后一轮或剩余时间不足 35 秒时，保持 bound_llm（兼容 Anthropic/Bedrock 对历史 tool_use 的协议要求），
-        # 并通过明确提示要求模型直接输出最终 JSON
-        is_final_forced = (round_idx == total_rounds - 1) or (round_idx > 0 and remaining_total < 35.0)
+        # 最后一轮或剩余时间不足一次完整收尾轮时，保持 bound_llm（兼容 Anthropic/Bedrock 对历史 tool_use 的协议要求），
+        # 并通过明确提示要求模型直接输出最终 JSON，确保收尾轮拥有充足推理时间
+        final_reserve = min(max(45.0, turn_timeout), max(45.0, total_timeout * 0.35))
+        is_final_forced = (round_idx == total_rounds - 1) or (round_idx > 0 and remaining_total <= final_reserve)
         if is_final_forced:
             nudge = "工具深查阶段已结束，请不要再调用任何工具，立即严格按约定格式输出最终 JSON 对象。"
             messages.append(HumanMessage(content=nudge) if use_lc_msgs else {"role": "user", "content": nudge})

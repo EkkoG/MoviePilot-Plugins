@@ -1294,9 +1294,9 @@ def test_v140_visual_first_contrast_cards_rings_and_history_strip(tmp_path: Path
     # 5f. Version parity
     pkg_json = json.loads((_PLUGIN_DIR.parents[1] / "package.v3.json").read_text(encoding="utf-8"))
     init_src = (_PLUGIN_DIR / "__init__.py").read_text(encoding="utf-8")
-    assert pkg_json["AnnualReport"]["version"] == "1.5.1"
-    assert 'plugin_version = "1.5.1"' in init_src
-    assert composer.STAGE2_PROMPT_VERSION == "mp_stage2_v2"
+    assert pkg_json["AnnualReport"]["version"] == "1.6.0"
+    assert 'plugin_version = "1.6.0"' in init_src
+    assert composer.STAGE2_PROMPT_VERSION == "mp_stage2_v3"
 
 
 def test_v150_custom_llm_model_thinking_level_and_cache_invalidation(tmp_path: Path):
@@ -1445,6 +1445,171 @@ def test_v150_custom_llm_model_thinking_level_and_cache_invalidation(tmp_path: P
                 sys.modules.pop(k, None)
             else:
                 sys.modules[k] = prev
+
+
+def test_v160_all_tiers_stage1_and_stage3_editorial_self_repair(tmp_path: Path):
+    snap = _sample_main_snapshot()
+    report = analyzer_main.analyze_snapshot(snap, year=2026, min_user_minutes=5.0)
+    all_s, _ = analyzer_main.extract_sessions(snap, analyzer_main.CatalogIndex(snap))
+    s_cur = [s for s in all_s if s["year"] == 2026]
+
+    # 确认样本用户属于轻量档位（ticket/postcard，过去会跳过第一阶段工具调研）
+    for uname, udata in report["users"].items():
+        assert composer._classify_tier("main", "user", udata) in ("ticket", "postcard")
+
+    stage1_targets = []
+    stage3_called = []
+
+    class _Fake3StageLLM:
+        def bind_tools(self, _tools):
+            return self
+
+        async def ainvoke(self, messages):
+            sys_txt = str(getattr(messages[0], "content", ""))
+            user_txt = str(getattr(messages[1], "content", ""))
+            if "第一阶段" in sys_txt:
+                stage1_targets.append(user_txt[:60])
+                return SimpleNamespace(content=json.dumps({
+                    "theme_mood": "midnight_gold",
+                    "persona_title": "深夜独行客",
+                    "editorial_angle": "聚焦五月高光夜。",
+                    "discovered_stories": ["五月十七日一口气刷完星际穿越。"],
+                    "featured_dates": ["2026-05-17"],
+                    "featured_works": ["星际穿越"],
+                    "chapter_plan": [{"kicker": "一", "focus": "夜", "widgets": ["diary_timeline"]}],
+                }, ensure_ascii=False), tool_calls=[])
+            if "第三阶段" in sys_txt:
+                stage3_called.append(True)
+                return SimpleNamespace(content=json.dumps({
+                    "theme_mood": "cinema_amber",
+                    "persona_title": f"深夜观影人{len(stage3_called)}",
+                    "hero_headline": "二零二六观影记录",
+                    "hero_deck": "真实记录全年最沉浸的夜晚。",
+                    "sections": [{
+                        "kicker": "第一章",
+                        "title": "五月十七日高光夜",
+                        "lead": "",
+                        "blocks": [
+                            {"widget": "diary_timeline", "date": "2026-05-17", "title": "高光夜实录"},
+                            {"widget": "curated_gallery", "title": "年度片单", "items": [{"ref": "星际穿越", "note": "科幻经典"}]},
+                            {"widget": "leaderboard", "caption": "成员概览", "user_notes": {"alice": "重度影迷"}},
+                        ],
+                    }],
+                    "closing_kicker": "2027 观影签",
+                    "closing_letter": "来年继续看真正想看的好片。",
+                }, ensure_ascii=False), tool_calls=[])
+            # 第二阶段故意输出违禁套话 + 幻觉日期 + 幻觉作品，触发第三阶段自动返修
+            return SimpleNamespace(content=json.dumps({
+                "theme_mood": "cinema_amber",
+                "persona_title": "光影之旅主理人",
+                "hero_headline": "视觉盛宴大盘点",
+                "hero_deck": "这是一场不容错过的光影之旅。",
+                "sections": [{
+                    "kicker": "第一章",
+                    "title": "搬运与消化",
+                    "lead": "",
+                    "blocks": [
+                        {"widget": "diary_timeline", "date": "2026-01-02", "title": "编造的日期"},
+                        {"widget": "curated_gallery", "title": "片单", "items": [{"ref": "不存在的电影XYZ", "note": "瞎编"}]},
+                    ],
+                }],
+                "closing_kicker": "签",
+                "closing_letter": "继续下单好片。",
+            }, ensure_ascii=False), tool_calls=[])
+
+    async def _factory():
+        async def _close(_m):
+            return None
+        return _Fake3StageLLM(), (lambda c: str(c or "")), _close
+
+    cache_dir = tmp_path / "llm_v160"
+    cache_dir.mkdir()
+    st = composer.compose_report_with_host_llm(
+        report=report,
+        sessions_cur=s_cur,
+        sessions_prev=[],
+        snapshot=snap,
+        kind="main",
+        cache_dir=cache_dir,
+        llm_runner=composer.HostLLMRunner(llm_factory=_factory),
+    )
+
+    # 1. 所有轻量用户 + 全局均执行了第一阶段深挖
+    assert st["stage1_generated"] == len(report["users"]) + 1
+    assert len(stage1_targets) == len(report["users"]) + 1
+    # 2. 第三阶段大模型质量审校成功触发并修复全部问题（清除了套话与幻觉日期/作品）
+    assert st["stage3_repaired"] == len(report["users"]) + 1
+    assert len(stage3_called) == len(report["users"]) + 1
+    g_sb = report["global"]["storyboard"]
+    assert "光影之旅" not in g_sb["hero_deck"]
+    assert "视觉盛宴" not in g_sb["hero_headline"]
+    assert any(b.get("widget") == "diary_timeline" and b["diary"]["date"] == "2026-05-17" for s in g_sb["sections"] for b in s["blocks"])
+
+    # 3. 冷审回归：畸形 blocks/items 不崩溃、Stage 3 异常绝不销毁已通过的 Stage 1/2 且不触发熔断器、
+    #    绝不接受引入新幻觉日期的返修、单字符用户名不误判、ticket 档位不误报缺 mp_user_closure
+    tb_alice = composer.ReportToolbox(
+        kind="main", scope="user", scope_user="alice", year=2026,
+        report=report, sessions_cur=s_cur, sessions_prev=[], snapshot=snap,
+    )
+    malformed_sb = {
+        "theme_mood": "midnight_gold",
+        "persona_title": "深夜独行",
+        "hero_headline": "测试",
+        "hero_deck": "测试摘要",
+        "sections": [
+            {"kicker": "一", "title": "畸形块", "lead": "", "blocks": "not_a_list"},
+            {"kicker": "二", "title": "畸形项", "lead": "", "blocks": [{"widget": "curated_gallery", "items": {"ref": "星际穿越"}}]},
+        ],
+        "closing_kicker": "签",
+        "closing_letter": "好",
+    }
+    issues_mal, counts_mal = composer._audit_storyboard_issues(
+        malformed_sb, tb_alice, {"mp_profile": {"has_data": True, "linked": False}}, "main", "user", tier="ticket"
+    )
+    assert issues_mal == [] and sum(counts_mal.values()) == 0
+    # hydrate_storyboard 也能安全消化畸形 blocks/items
+    hyd_mal = composer.hydrate_storyboard(malformed_sb, tb_alice, {}, kind="main", scope="user")
+    assert hyd_mal["hero_headline"] == "测试"
+
+    # Stage 3 返修异常时不计入 runner._consecutive_errors 且保留 Stage 2 蓝图
+    class _FakeS3CrashLLM:
+        def bind_tools(self, _tools):
+            return self
+
+        async def ainvoke(self, messages):
+            sys_txt = str(getattr(messages[0], "content", ""))
+            if "第一阶段" in sys_txt:
+                return SimpleNamespace(content=json.dumps({
+                    "theme_mood": "midnight_gold", "persona_title": "夜行者", "editorial_angle": "主线",
+                    "discovered_stories": ["故事"], "featured_dates": ["2026-05-17"],
+                    "featured_works": ["星际穿越"], "chapter_plan": [],
+                }, ensure_ascii=False), tool_calls=[])
+            if "第三阶段" in sys_txt:
+                raise RuntimeError("Stage 3 transient timeout")
+            return SimpleNamespace(content=json.dumps({
+                "theme_mood": "midnight_gold", "persona_title": "光影之旅行者",
+                "hero_headline": "测试年鉴", "hero_deck": "保留第二阶段成果。",
+                "sections": [{"kicker": "一", "title": "章", "lead": "", "blocks": []}],
+                "closing_kicker": "签", "closing_letter": "好",
+            }, ensure_ascii=False), tool_calls=[])
+
+    async def _factory_crash():
+        async def _close(_m):
+            return None
+        return _FakeS3CrashLLM(), (lambda c: str(c or "")), _close
+
+    runner_c = composer.HostLLMRunner(llm_factory=_factory_crash)
+    cache_c = tmp_path / "llm_s3_crash"
+    cache_c.mkdir()
+    st_c = composer.compose_report_with_host_llm(
+        report=analyzer_main.analyze_snapshot(snap, year=2026, min_user_minutes=5.0),
+        sessions_cur=s_cur, sessions_prev=[], snapshot=snap, kind="main",
+        cache_dir=cache_c, llm_runner=runner_c,
+    )
+    assert runner_c.aborted is False
+    assert st_c["generated"] == len(report["users"]) + 1 and st_c["fallback"] == 0
+
+
 
 
 

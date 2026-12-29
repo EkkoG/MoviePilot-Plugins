@@ -28,14 +28,18 @@ from .classifier import (
     ClassifyResult,
     GuardConfig,
     MediaItemBrief,
+    TmdbEnrichment,
     build_classification_prompt,
     build_compact_prompt_item,
+    build_deep_verify_prompt,
     fetch_tmdb_enrichment,
     filter_unreviewed_items,
+    has_mature_risk_signals,
     make_item_key,
     normalize_import_ledger_entry,
     normalize_media_type,
     parse_classification_response,
+    parse_deep_verify_response,
     parse_item_key,
     parse_tmdb_id,
     sanitize_secret_text,
@@ -291,12 +295,15 @@ def _run_coro_sync(coro: Coroutine[Any, Any, _T], *, timeout: float = 90.0) -> _
 
 
 def _resolve_tmdb_proxies() -> Optional[Dict[str, str]]:
-    """读取 MoviePilot 配置的代理设置（settings.PROXY / PROXY_HOST）供外网 TMDB 请求复用。"""
+    """读取 MoviePilot 配置的代理设置（settings.PROXY / PROXY_HOST）供外网 TMDB/检索请求复用。"""
     raw = getattr(settings, "PROXY", None)
     if isinstance(raw, dict):
         cleaned = {str(k): str(v).strip() for k, v in raw.items() if str(v or "").strip()}
         if cleaned:
             return cleaned
+    elif isinstance(raw, str) and raw.strip():
+        p = raw.strip()
+        return {"http": p, "https": p}
     proxy_host = str(getattr(settings, "PROXY_HOST", "") or "").strip()
     if proxy_host:
         return {"http": proxy_host, "https": proxy_host}
@@ -310,7 +317,7 @@ class MatureTagGuard(_PluginBase):
         "情色/血腥限制级标签，仅锁 Tags 单字段并支持白名单防重标。"
     )
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.1.1"
+    plugin_version = "1.2.0"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "maturetagguard_"
@@ -334,12 +341,15 @@ class MatureTagGuard(_PluginBase):
         self._notify: bool = True
         self._notify_borderline: bool = False
         self._transfer_delay_seconds: int = 90
-        self._batch_size: int = 20
-        self._max_items_per_run: int = 60
+        self._batch_size: int = 8
+        self._max_items_per_run: int = 100
         self._excluded_libraries: str = ""
         self._custom_benchmark_note: str = ""
         self._llm_model: str = ""
         self._llm_thinking_level: str = "auto"
+        self._enable_deep_verify: bool = True
+        self._enable_web_search: bool = True
+        self._last_batch_unverified_keys: Set[str] = set()
 
     def init_plugin(self, config: Optional[dict] = None) -> None:
         self._stop_event.clear()
@@ -356,12 +366,14 @@ class MatureTagGuard(_PluginBase):
             self._notify = bool(config.get("notify", True))
             self._notify_borderline = bool(config.get("notify_borderline", False))
             self._transfer_delay_seconds = _safe_int(config.get("transfer_delay_seconds"), 90, 0, 1800)
-            self._batch_size = _safe_int(config.get("batch_size"), 20, 5, 40)
-            self._max_items_per_run = _safe_int(config.get("max_items_per_run"), 60, 10, 300)
+            self._batch_size = _safe_int(config.get("batch_size"), 8, 1, 30)
+            self._max_items_per_run = _safe_int(config.get("max_items_per_run"), 100, 10, 300)
             self._excluded_libraries = str(config.get("excluded_libraries") or "").strip()
             self._custom_benchmark_note = str(config.get("custom_benchmark_note") or "").strip()
             self._llm_model = _normalize_llm_model(config.get("llm_model"))
             self._llm_thinking_level = _normalize_thinking_level(config.get("llm_thinking_level"))
+            self._enable_deep_verify = bool(config.get("enable_deep_verify", True))
+            self._enable_web_search = bool(config.get("enable_web_search", True))
 
     def _snapshot_config(self) -> GuardConfig:
         with self._config_lock:
@@ -381,6 +393,8 @@ class MatureTagGuard(_PluginBase):
                 custom_benchmark_note=self._custom_benchmark_note,
                 llm_model=self._llm_model,
                 llm_thinking_level=self._llm_thinking_level,
+                enable_deep_verify=self._enable_deep_verify,
+                enable_web_search=self._enable_web_search,
             )
 
     def get_state(self) -> bool:
@@ -499,18 +513,99 @@ class MatureTagGuard(_PluginBase):
         finally:
             await LLMHelper.close_llm(llm)
 
+    @staticmethod
+    def _search_parents_guide_web(item: MediaItemBrief) -> List[Dict[str, str]]:
+        """联网检索单部作品的家长分级指南摘录（只读、异常安全、绝不阻塞主流程）。"""
+        base_title = (item.original_title or item.title or "").strip()
+        if not base_title:
+            return []
+        yr = str(item.year) if item.year else ""
+        query = f"{base_title} {yr} IMDb parents guide nudity violence".strip()
+        try:
+            from ddgs import DDGS
+
+            proxies = _resolve_tmdb_proxies() or {}
+            proxy_url = proxies.get("https") or proxies.get("http") or None
+            ddgs_kwargs: Dict[str, Any] = {"timeout": 10}
+            if proxy_url:
+                ddgs_kwargs["proxy"] = proxy_url
+            with DDGS(**ddgs_kwargs) as ddgs:
+                rows = list(ddgs.text(query, max_results=4, backend="auto") or [])
+            out: List[Dict[str, str]] = []
+            for row in rows[:4]:
+                if not isinstance(row, dict):
+                    continue
+                t = " ".join(
+                    "".join(" " if ord(ch) < 32 or ord(ch) == 127 else ch for ch in str(row.get("title") or "")).split()
+                )[:100]
+                s = " ".join(
+                    "".join(
+                        " " if ord(ch) < 32 or ord(ch) == 127 else ch
+                        for ch in str(row.get("body") or row.get("snippet") or "")
+                    ).split()
+                )[:260]
+                if t or s:
+                    out.append({"title": t, "snippet": s})
+            return out
+        except Exception:  # noqa: BLE001
+            return []
+
+    def _deep_verify_item(
+        self,
+        item: MediaItemBrief,
+        enrichment: Optional[TmdbEnrichment],
+        initial_verdict: Optional[ClassifyResult],
+        cfg: GuardConfig,
+    ) -> Tuple[Optional[ClassifyResult], bool]:
+        """对单部边界项或高风险信号未打标项执行单部独立大模型二次深审。"""
+        if self._stop_event.is_set():
+            raise InterruptedError("收到停止信号，中止二次深审")
+        web_snippets: List[Dict[str, str]] = (
+            self._search_parents_guide_web(item) if cfg.enable_web_search else []
+        )
+        if self._stop_event.is_set():
+            raise InterruptedError("收到停止信号，中止二次深审")
+        deep_payload = build_compact_prompt_item(item, enrichment, deep=True)
+        sys_p, user_p = build_deep_verify_prompt(
+            deep_payload,
+            initial_verdict=initial_verdict,
+            web_snippets=web_snippets,
+            erotic_tag=cfg.erotic_tag,
+            gore_tag=cfg.gore_tag,
+            custom_note=cfg.custom_benchmark_note,
+        )
+        raw_reply = _run_coro_sync(
+            self._invoke_host_llm(
+                sys_p,
+                user_p,
+                timeout=90.0,
+                model=cfg.llm_model or None,
+                thinking_level=cfg.llm_thinking_level,
+            ),
+            timeout=100.0,
+        )
+        return parse_deep_verify_response(
+            raw_reply,
+            item_key=item.item_key,
+            erotic_tag=cfg.erotic_tag,
+            gore_tag=cfg.gore_tag,
+        )
+
     def _classify_batch(
         self,
         items: Sequence[MediaItemBrief],
         cfg: GuardConfig,
     ) -> List[ClassifyResult]:
+        self._last_batch_unverified_keys = set()
         if not items:
             return []
         tmdb_key = str(getattr(settings, "TMDB_API_KEY", "") or "").strip()
+        llm_key = str(_get_host_llm_setting("LLM_API_KEY", "") or "").strip()
         tmdb_domain = str(getattr(settings, "TMDB_API_DOMAIN", "api.themoviedb.org") or "api.themoviedb.org").strip()
 
         payloads: List[Dict[str, Any]] = []
         valid_keys: List[str] = []
+        enrichments_by_key: Dict[str, Optional[TmdbEnrichment]] = {}
         tmdb_session: Optional[requests.Session] = None
         if tmdb_key:
             tmdb_session = requests.Session()
@@ -530,6 +625,7 @@ class MatureTagGuard(_PluginBase):
                         api_domain=tmdb_domain,
                         session=tmdb_session,
                     )
+                enrichments_by_key[it.item_key] = enrichment
                 payloads.append(build_compact_prompt_item(it, enrichment))
                 valid_keys.append(it.item_key)
         finally:
@@ -555,12 +651,58 @@ class MatureTagGuard(_PluginBase):
             ),
             timeout=100.0,
         )
-        return parse_classification_response(
+        pass1_results = parse_classification_response(
             raw_reply,
             valid_keys=valid_keys,
             erotic_tag=cfg.erotic_tag,
             gore_tag=cfg.gore_tag,
         )
+
+        if not cfg.enable_deep_verify:
+            return pass1_results
+
+        res_by_key: Dict[str, ClassifyResult] = {r.item_key: r for r in pass1_results}
+        unverified_high_risk: Set[str] = set()
+        deep_errors = 0
+        for it in items:
+            if self._stop_event.is_set():
+                raise InterruptedError("收到停止信号，中止二次深审")
+            k = it.item_key
+            cur = res_by_key.get(k)
+            enr = enrichments_by_key.get(k)
+            is_high_risk_missed = cur is None and has_mature_risk_signals(it, enr)
+            needs_deep = (cur is not None and cur.confidence == "borderline") or is_high_risk_missed
+            if not needs_deep:
+                continue
+            if deep_errors >= 2:
+                # 二次深审已因连续异常暂停：高风险未打标片绝不永久落账为 clean，留待下次重试
+                if is_high_risk_missed:
+                    unverified_high_risk.add(k)
+                continue
+            try:
+                deep_res, parsed_ok = self._deep_verify_item(it, enr, cur, cfg)
+                if parsed_ok:
+                    deep_errors = 0
+                    if deep_res is not None:
+                        res_by_key[k] = deep_res
+                    else:
+                        res_by_key.pop(k, None)
+                else:
+                    deep_errors += 1
+                    logger.warning(f"[MatureTagGuard] 单部二次深审返回无法解析，暂不落账放行 ({it.title})")
+                    if is_high_risk_missed:
+                        unverified_high_risk.add(k)
+            except InterruptedError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                deep_errors += 1
+                safe_err = sanitize_secret_text(str(exc), [tmdb_key, llm_key])
+                logger.warning(f"[MatureTagGuard] 单部二次深审失败，保留初审或延后复核 ({it.title}): {safe_err}")
+                if is_high_risk_missed:
+                    unverified_high_risk.add(k)
+
+        self._last_batch_unverified_keys = unverified_high_risk
+        return [res_by_key[it.item_key] for it in items if it.item_key in res_by_key]
 
     # ------------------------------------------------------------------
     # 入库事件监听 + 定时兜底巡检
@@ -826,6 +968,7 @@ class MatureTagGuard(_PluginBase):
         newly_tagged: List[Dict[str, Any]] = []
         newly_borderline: List[Dict[str, Any]] = []
         clean_count = 0
+        deferred_unverified_count = 0
         llm_failed = False
         now_s = _now_str()
 
@@ -833,17 +976,22 @@ class MatureTagGuard(_PluginBase):
         for batch in batches:
             if self._stop_event.is_set():
                 break
+            self._last_batch_unverified_keys = set()
             try:
                 results = self._classify_batch(batch, cfg)
             except InterruptedError:
                 break
             except Exception as exc:  # noqa: BLE001
                 llm_failed = True
-                safe_err = sanitize_secret_text(str(exc), [str(getattr(settings, "TMDB_API_KEY", "") or "")])
+                safe_err = sanitize_secret_text(
+                    str(exc),
+                    [str(getattr(settings, "TMDB_API_KEY", "") or ""), str(_get_host_llm_setting("LLM_API_KEY", "") or "")],
+                )
                 logger.error(f"[MatureTagGuard] 宿主大模型调用失败，中止后续批次: {safe_err}")
                 self._set_last_status("error", f"大模型调用失败：{safe_err}")
                 break
 
+            batch_unverified = set(self._last_batch_unverified_keys)
             res_by_key = {r.item_key: r for r in results}
 
             # 复检并发人工操作（防止等待大模型期间管理员手动加入白名单/打标被覆盖）
@@ -917,6 +1065,10 @@ class MatureTagGuard(_PluginBase):
                     if not dry_run:
                         batch_ledger_updates[key] = rec
                         committed_keys.add(key)
+                elif key in batch_unverified:
+                    # 二次深审失败或被跳过的高风险片：绝不落账为 clean，留待下次巡检重试
+                    deferred_unverified_count += 1
+                    continue
                 else:
                     clean_count += 1
                     if not dry_run:
@@ -979,12 +1131,13 @@ class MatureTagGuard(_PluginBase):
             msg = (
                 f"{trigger_cn}完成：新审 {len(to_process)} 部，已打标 {len(newly_tagged)} 部，"
                 f"边界待核 {len(newly_borderline)} 部，放行 {clean_count} 部"
+                + (f"，另有 {deferred_unverified_count} 部高风险片二次深审未完成已留待重试" if deferred_unverified_count else "")
                 + (f"，修复失落标签 {repaired_count} 部" if repaired_count else "")
                 + (f"，尚余 {remaining} 部待下次继续" if remaining else "")
                 + "。"
             )
             if not llm_failed:
-                self._set_last_status("info", msg)
+                self._set_last_status("warning" if deferred_unverified_count else "info", msg)
 
             if cfg.notify and (newly_tagged or (cfg.notify_borderline and newly_borderline)):
                 self._send_notify(newly_tagged, newly_borderline)
@@ -1461,7 +1614,7 @@ class MatureTagGuard(_PluginBase):
                                 "content": [
                                     {
                                         "component": "VTextField",
-                                        "props": {"model": "batch_size", "label": "单批审核部数（5-40）", "type": "number"},
+                                        "props": {"model": "batch_size", "label": "单批审核部数（1-30）", "type": "number"},
                                     }
                                 ],
                             },
@@ -1531,6 +1684,37 @@ class MatureTagGuard(_PluginBase):
                         "content": [
                             {
                                 "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "enable_deep_verify",
+                                            "label": "疑难片单部二次深审（降低漏检与边界误判）",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "enable_web_search",
+                                            "label": "二次深审时联网查询分级参考",
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
                                 "props": {"cols": 12},
                                 "content": [
                                     {
@@ -1560,11 +1744,13 @@ class MatureTagGuard(_PluginBase):
             "notify": True,
             "notify_borderline": False,
             "transfer_delay_seconds": 90,
-            "batch_size": 20,
-            "max_items_per_run": 60,
+            "batch_size": 8,
+            "max_items_per_run": 100,
             "excluded_libraries": "",
             "llm_model": "",
             "llm_thinking_level": "auto",
+            "enable_deep_verify": True,
+            "enable_web_search": True,
             "custom_benchmark_note": "",
         }
         return form, defaults

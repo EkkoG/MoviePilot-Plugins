@@ -220,10 +220,10 @@ def test_compact_prompt_prioritizes_maturity_keywords():
         tmdb_id=1399,
         official_rating="TV-MA",
         genres=["剧情", "奇幻"],
-        overview="a" * 150,
+        overview="a" * 400,
     )
     enrich = classifier.TmdbEnrichment(
-        keywords=[f"benign_{i}" for i in range(25)] + ["female nudity", "gore", "torture"],
+        keywords=[f"benign_{i}" for i in range(40)] + ["female nudity", "gore", "torture"],
         certs={"US": ["TV-MA"]},
         origin_country=["US"],
         original_language="en",
@@ -231,8 +231,12 @@ def test_compact_prompt_prioritizes_maturity_keywords():
     compact = classifier.build_compact_prompt_item(brief, enrich)
     assert compact["key"] == "tv:1399"
     assert compact["keywords"][:3] == ["female nudity", "gore", "torture"]
-    assert len(compact["keywords"]) == 18
-    assert compact["overview"].endswith("…")
+    assert len(compact["keywords"]) == 30
+    assert compact["overview"].endswith("…") and len(compact["overview"]) == 321
+
+    deep = classifier.build_compact_prompt_item(brief, enrich, deep=True)
+    assert len(deep["keywords"]) == 43
+    assert len(deep["overview"]) == 400 and not deep["overview"].endswith("…")
 
 
 def test_parse_classification_response_strict_and_fail_closed():
@@ -793,5 +797,140 @@ def test_v110_custom_llm_model_and_thinking_level():
                 sys.modules.pop(k, None)
             else:
                 sys.modules[k] = prev
+
+
+def test_v120_deep_verify_borderline_and_high_risk_recall():
+    # 1. has_mature_risk_signals 精准识别高风险信号，不误触发合家欢 PG 片
+    safe_family = classifier.MediaItemBrief(
+        emby_id="1", media_type="movie", title="寻梦环游记", year=2017, tmdb_id=354912,
+        official_rating="PG", genres=["动画", "家庭"],
+    )
+    assert classifier.has_mature_risk_signals(safe_family, classifier.TmdbEnrichment(keywords=["music", "family"])) is False
+
+    r_rated = classifier.MediaItemBrief(
+        emby_id="2", media_type="movie", title="某R级片", year=2022, tmdb_id=1002,
+        official_rating="R", genres=["剧情"],
+    )
+    assert classifier.has_mature_risk_signals(r_rated, None) is True
+
+    unrated_horror = classifier.MediaItemBrief(
+        emby_id="3", media_type="movie", title="某港台恐怖片", year=1998, tmdb_id=1003,
+        official_rating="", genres=["恐怖"],
+    )
+    assert classifier.has_mature_risk_signals(unrated_horror, None) is True
+
+    kw_risk = classifier.MediaItemBrief(
+        emby_id="4", media_type="movie", title="老片", year=1985, tmdb_id=1004,
+        official_rating="PG-13", genres=["爱情"],
+    )
+    assert classifier.has_mature_risk_signals(kw_risk, classifier.TmdbEnrichment(keywords=["female nudity"])) is True
+
+    # 2. parse_deep_verify_response 区分 clean / confirmed / borderline / 解析失败
+    res_c, ok_c = classifier.parse_deep_verify_response('{"verdict": "clean", "tags": [], "reason": "仅粗口无露点"}', item_key="movie:1")
+    assert res_c is None and ok_c is True
+    res_ok, ok_ok = classifier.parse_deep_verify_response(
+        '{"verdict": "confirmed", "tags": ["限制级-情色"], "reason": "明确正面露点"}', item_key="movie:1"
+    )
+    assert ok_ok is True and res_ok is not None and res_ok.confidence == "confirmed" and res_ok.tags == ["限制级-情色"]
+    res_bad, ok_bad = classifier.parse_deep_verify_response("NOT JSON", item_key="movie:1")
+    assert res_bad is None and ok_bad is False
+
+    # 3. _classify_batch 二次深审：
+    #    - borderline 片经二次深审升级为 confirmed
+    #    - 批量漏检的高风险 R 级片经二次深审兜底抓回 confirmed
+    #    - 普通 PG 合家欢片不触发多余二次深审
+    mod, PluginCls, _FakeEvent, _FakeMSH = _load_plugin_class()
+    p = PluginCls()
+    p.init_plugin({"enabled": True, "enable_deep_verify": True, "enable_web_search": True})
+    cfg = p._snapshot_config()
+    assert cfg.batch_size == 8 and cfg.enable_deep_verify is True and cfg.enable_web_search is True
+
+    it_safe = classifier.MediaItemBrief(emby_id="1", media_type="movie", title="寻梦环游记", year=2017, tmdb_id=354912, official_rating="PG", genres=["动画"])
+    it_border = classifier.MediaItemBrief(emby_id="2", media_type="movie", title="寄生虫", year=2019, tmdb_id=496243, official_rating="R", genres=["剧情"])
+    it_missed = classifier.MediaItemBrief(emby_id="3", media_type="movie", title="奥本海默", original_title="Oppenheimer", year=2023, tmdb_id=872585, official_rating="R", genres=["剧情"])
+
+    llm_replies = [
+        # Pass 1 批量初审：把寄生虫判 borderline，漏掉了奥本海默
+        json.dumps({"flagged": [{"key": "movie:496243", "tags": ["限制级-情色"], "confidence": "borderline", "reason": "沙发床戏"}]}, ensure_ascii=False),
+        # Pass 2 针对寄生虫：确认属于边界无需升级，判 clean（仅穿衣亲密）
+        json.dumps({"verdict": "clean", "tags": [], "reason": "无明确露点，属边界以下"}, ensure_ascii=False),
+        # Pass 2 针对漏检的奥本海默：抓回 confirmed 露点！
+        json.dumps({"verdict": "confirmed", "tags": ["限制级-情色"], "reason": "正片包含多处明确正面露点"}, ensure_ascii=False),
+    ]
+    web_called = []
+
+    async def _fake_invoke(sys_p, user_p, **_kw):
+        return llm_replies.pop(0)
+
+    with (
+        patch.object(mod, "fetch_tmdb_enrichment", return_value=classifier.TmdbEnrichment()),
+        patch.object(p, "_search_parents_guide_web", side_effect=lambda it: web_called.append(it.title) or [{"title": "IMDb", "snippet": "nudity"}]),
+        patch.object(p, "_invoke_host_llm", side_effect=_fake_invoke),
+    ):
+        final = p._classify_batch([it_safe, it_border, it_missed], cfg)
+
+    assert web_called == ["寄生虫", "奥本海默"]  # 寻梦环游记未触发二次深审
+    assert len(final) == 1
+    assert final[0].item_key == "movie:872585" and final[0].confidence == "confirmed" and final[0].tags == ["限制级-情色"]
+
+    # 4. 冷审回归：国家前缀分级、非美分级、情色伦理类型识别；词边界不误伤 comic strip/bloodline/murder；
+    #    contradictory clean+tags 判 parsed_ok=False；Bearer/URL 脱敏；
+    #    Pass 2 失败/解析错/连续报错跳过的高风险片绝不落账为 clean！
+    for cert_val in ("US-R", "HK-III", "TW-18+", "TW-限制級", "JP-R18+", "KR-18", "AU-MA15+", "FSK-18", "청소년관람불가", "R15+"):
+        assert classifier.has_mature_risk_signals(
+            classifier.MediaItemBrief(emby_id="x", media_type="movie", title="T", official_rating=cert_val)
+        ) is True, f"应识别高风险分级: {cert_val}"
+
+    assert classifier.has_mature_risk_signals(
+        classifier.MediaItemBrief(emby_id="x", media_type="movie", title="T", genres=["伦理"])
+    ) is True
+
+    benign_kw_item = classifier.MediaItemBrief(emby_id="b", media_type="movie", title="史努比", official_rating="US-PG", genres=["喜剧"])
+    assert classifier.has_mature_risk_signals(
+        benign_kw_item,
+        classifier.TmdbEnrichment(keywords=["comic strip", "bloodline", "drugstore", "murder", "love affair", "sexism"]),
+    ) is False
+
+    bad_clean, bad_clean_ok = classifier.parse_deep_verify_response(
+        '{"verdict": "clean", "tags": ["限制级-情色"], "reason": "矛盾"}', item_key="movie:9"
+    )
+    assert bad_clean is None and bad_clean_ok is False
+
+    red = classifier.sanitize_secret_text("http://u:pwd@1.2.3.4:7890 Authorization: Bearer sk-secret999")
+    assert "pwd" not in red and "sk-secret999" not in red
+
+    # H3: Pass 2 连续异常后，被跳过的第 3 部高风险片不得永久落账为 clean，而普通 PG 片正常落账 clean
+    p2 = PluginCls()
+    p2.init_plugin({"enabled": True, "enable_deep_verify": True, "enable_web_search": False, "notify": False})
+    r1 = classifier.MediaItemBrief(emby_id="11", media_type="movie", title="R片1", year=2024, tmdb_id=2001, official_rating="US-R")
+    r2 = classifier.MediaItemBrief(emby_id="12", media_type="movie", title="R片2", year=2024, tmdb_id=2002, official_rating="HK-III")
+    r3 = classifier.MediaItemBrief(emby_id="13", media_type="movie", title="R片3", year=2024, tmdb_id=2003, official_rating="JP-R18+")
+    safe1 = classifier.MediaItemBrief(emby_id="14", media_type="movie", title="合家欢", year=2024, tmdb_id=2004, official_rating="US-PG")
+
+    call_n = {"n": 0}
+
+    async def _pass1_ok_pass2_bad(sys_p, user_p, **_kw):
+        call_n["n"] += 1
+        if call_n["n"] == 1:
+            return '{"flagged": []}'
+        if call_n["n"] == 2:
+            return "BROKEN JSON"  # parsed_ok=False 必须计入 deep_errors
+        raise RuntimeError("http://a:topsecret@proxy:8080 429")
+
+    fake_client = MagicMock()
+    with (
+        patch.object(mod, "fetch_tmdb_enrichment", return_value=classifier.TmdbEnrichment()),
+        patch.object(p2, "_invoke_host_llm", side_effect=_pass1_ok_pass2_bad),
+    ):
+        summary = p2._review_and_apply_items(fake_client, [r1, r2, r3, safe1], p2._snapshot_config(), dry_run=False, trigger="manual")
+    assert call_n["n"] == 3  # Pass 1 + 2 次 Pass 2 失败后短路，不再调第 3 次 Pass 2
+    ledger2 = p2.get_data("ledger") or {}
+    assert "movie:2004" in ledger2 and ledger2["movie:2004"]["status"] == "clean"
+    assert "movie:2001" not in ledger2
+    assert "movie:2002" not in ledger2
+    assert "movie:2003" not in ledger2
+    assert summary["clean_count"] == 1
+
+
 
 

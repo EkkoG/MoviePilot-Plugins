@@ -434,7 +434,7 @@ class SmartDiscover(_PluginBase):
         "自动发现并订阅库外高分电影、已完结单季短剧、已看剧集下一季和系列续集（支持复用主程序 AI 终选）。"
     )
     plugin_icon = "Youtube_A.png"
-    plugin_version = "1.10.1"
+    plugin_version = "1.11.0"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "smartdiscover_"
@@ -474,7 +474,7 @@ class SmartDiscover(_PluginBase):
         self._subscribe_username: str = "智能淘片"
         self._discovery_tag: str = "智能淘片"
         self._tag_ttl_days: int = 14
-        self._llm_enabled: bool = False
+        self._llm_enabled: bool = True
         self._llm_model: str = ""
         self._llm_thinking_level: str = "auto"
         self._llm_tools_enabled: bool = True
@@ -519,7 +519,7 @@ class SmartDiscover(_PluginBase):
                 config.get("discovery_tag") if config.get("discovery_tag") is not None else "智能淘片"
             ).strip()
             self._tag_ttl_days = _safe_int(config.get("tag_ttl_days"), 14, 0, 90)
-            self._llm_enabled = bool(config.get("llm_enabled", False))
+            self._llm_enabled = bool(config.get("llm_enabled", True))
             self._llm_model = _normalize_llm_model(config.get("llm_model"))
             self._llm_thinking_level = _normalize_thinking_level(config.get("llm_thinking_level"))
             self._llm_tools_enabled = bool(config.get("llm_tools_enabled", True))
@@ -1722,11 +1722,11 @@ class SmartDiscover(_PluginBase):
                 self._invoke_host_llm(
                     sys_prompt,
                     user_prompt,
-                    timeout=60.0,
+                    timeout=120.0,
                     model=eff_cfg.llm_model or None,
                     thinking_level=eff_cfg.llm_thinking_level,
                 ),
-                timeout=65.0,
+                timeout=125.0,
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[SmartDiscover] AI 口味画像提炼失败，本轮熔断降级到规则排序: {exc}")
@@ -1760,9 +1760,9 @@ class SmartDiscover(_PluginBase):
     ) -> Tuple[int, bool]:
         """
         第二阶段 AI 跨圈层主动淘片（支持最多两轮避撞库深挖）：
-        - 第一轮结合 AI 口味圈层、导演缺口与去重库内片单定向提名 16 部；
+        - 第一轮结合 AI 口味圈层、导演缺口与去重库内片单定向提名 20 部；
         - 当轮立即对 TV 提名核验已完结单季短剧门槛（防止连载长剧虚高存活数压制第 2 轮），并按 (mtype, tid) 防别名重复计数；
-        - 若经核验与全库去重后存活不足 4 部，自动把撞库/未达标清单反馈给 AI 发起第二轮冷门补挖；
+        - 若经核验与全库去重后存活不足 max(6, daily_limit*2) 部，自动把撞库/未达标清单反馈给 AI 发起第二轮冷门补挖；
         - 任意一轮 LLM 异常均返回 `llm_failed=True` 熔断后续第三阶段，避免连续挂起。
         """
         if not cfg.llm_enabled or self._stop_event.is_set():
@@ -1774,9 +1774,9 @@ class SmartDiscover(_PluginBase):
         known_sample: List[str] = []
         seen_known: Set[str] = set()
         for t in (
-            list(recent_subscribed[:15])
-            + [s.title for s in library_snap.watched_movies[12:52] if s.title]
-            + [s.title for s in library_snap.watched_series[10:40] if s.title]
+            list(recent_subscribed[:20])
+            + [s.title for s in library_snap.watched_movies[12:72] if s.title]
+            + [s.title for s in library_snap.watched_series[10:55] if s.title]
         ):
             tc = t.strip()
             if tc and tc.casefold() not in seen_known:
@@ -1791,12 +1791,13 @@ class SmartDiscover(_PluginBase):
         collision_feedback: List[str] = []
         seen_prop_keys: Set[Tuple[str, str]] = set()
         seen_verified_ids: Set[Tuple[str, int]] = set()
+        round2_threshold = max(6, cfg.daily_limit * 2)
 
-        for round_num, req_count in ((1, 16), (2, 10)):
+        for round_num, req_count in ((1, 20), (2, 14)):
             if self._stop_event.is_set():
                 break
             if round_num == 2:
-                if total_verified >= 4 or not collision_feedback:
+                if total_verified >= round2_threshold or not collision_feedback:
                     break
                 triggered_round2 = True
 
@@ -1808,7 +1809,7 @@ class SmartDiscover(_PluginBase):
                 calendar=calendar,
                 count=req_count,
                 taste_profile=taste_profile,
-                known_titles_sample=known_sample[:60],
+                known_titles_sample=known_sample[:100],
                 avoid_titles_feedback=collision_feedback if round_num >= 2 else (),
                 round_num=round_num,
             )
@@ -1817,11 +1818,11 @@ class SmartDiscover(_PluginBase):
                     self._invoke_host_llm(
                         sys_prompt,
                         user_prompt,
-                        timeout=60.0,
+                        timeout=120.0,
                         model=cfg.llm_model or None,
                         thinking_level=cfg.llm_thinking_level,
                     ),
-                    timeout=65.0,
+                    timeout=125.0,
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[SmartDiscover] AI 跨圈层荐片第 {round_num} 轮调用失败，熔断后续 AI 阶段: {exc}")
@@ -1932,7 +1933,7 @@ class SmartDiscover(_PluginBase):
                         and not has_excl
                         and rel_d is not None
                         and rel_d <= today
-                        and douban_fallback_lookups < 6
+                        and douban_fallback_lookups < 15
                     ):
                         douban_fallback_lookups += 1
                         db_score = self._lookup_douban_public_rating(cand.title, mtype, cand.year, cand.imdb_id)
@@ -2670,9 +2671,9 @@ class SmartDiscover(_PluginBase):
             if pre_cand is not None:
                 candidates.append(pre_cand)
 
-        # 对其余新发现剧集按预评分排序后拉取完整 TMDB 详情（宽漏斗模式最多 24 次，非 AI 16 次），严格校验已完结单季短剧 + imdb_id 复查
+        # 对其余新发现剧集按预评分排序后拉取完整 TMDB 详情（宽漏斗模式最多 36 次，非 AI 16 次），严格校验已完结单季短剧 + imdb_id 复查
         use_wide_funnel = bool(cfg.llm_enabled and not llm_failed)
-        tv_cap = 24 if use_wide_funnel else 16
+        tv_cap = 36 if use_wide_funnel else 16
         tv_prelim = sorted(
             raw_tv_recs.values(),
             key=lambda c: (-score_candidate(c, library_snap, cfg, today=today, calendar=calendar), -c.vote_count),
@@ -2710,9 +2711,9 @@ class SmartDiscover(_PluginBase):
                 cand.reason = build_default_reason(cand)
 
         if use_wide_funnel:
-            # 宽漏斗模式：保留最多 65 部跨频道高多样候选直通第三阶段 AI 语义排雷与终选；
+            # 宽漏斗模式：保留最多 80 部跨频道高多样候选直通第三阶段 AI 语义排雷与终选；
             # 电影详情复核（adult/imdb_id/poster）后置到 AI 挑出的头部候选上执行，既保宽视野又保速度
-            shortlist = select_diverse_shortlist(candidates, limit=65, max_per_seed=3, min_per_channel=4)
+            shortlist = select_diverse_shortlist(candidates, limit=80, max_per_seed=3, min_per_channel=5)
             return shortlist, top_director_names, calendar, taste_profile, llm_failed
 
         shortlist = select_diverse_shortlist(candidates, limit=18, max_per_seed=2)
@@ -2780,7 +2781,7 @@ class SmartDiscover(_PluginBase):
         runtime: CuratorToolRuntime,
         *,
         stop_event: Optional[threading.Event] = None,
-        total_timeout: float = 180.0,
+        total_timeout: float = 300.0,
         model: Optional[str] = None,
         thinking_level: str = "auto",
     ) -> ToolLoopResult:
@@ -3184,11 +3185,11 @@ class SmartDiscover(_PluginBase):
                         user_prompt_tools,
                         runtime,
                         stop_event=self._stop_event,
-                        total_timeout=180.0,
+                        total_timeout=300.0,
                         model=cfg.llm_model or None,
                         thinking_level=cfg.llm_thinking_level,
                     ),
-                    timeout=190.0,
+                    timeout=315.0,
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[SmartDiscover] AI 工具深查循环异常，回退单轮 AI 终选: {exc}")
@@ -3248,11 +3249,11 @@ class SmartDiscover(_PluginBase):
                     self._invoke_host_llm(
                         sys_prompt,
                         user_prompt,
-                        timeout=90.0,
+                        timeout=120.0,
                         model=cfg.llm_model or None,
                         thinking_level=cfg.llm_thinking_level,
                     ),
-                    timeout=95.0,
+                    timeout=125.0,
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[SmartDiscover] 调用 MoviePilot 主程序 AI 终选失败，已降级为多样性规则排序: {exc}")
@@ -3478,10 +3479,10 @@ class SmartDiscover(_PluginBase):
                     )
                 return {"code": 0, "msg": msg, "added": 0, "items": []}
 
-            # 4. 第三阶段 AI 宽漏斗语义排雷与终选编排（多要 6 个备选席位用于后置 TMDB 详情/已存在替补）
+            # 4. 第三阶段 AI 宽漏斗语义排雷与终选编排（多留 10 个备选席位用于后置 TMDB 详情/已存在替补，确保每条入订均由大模型亲自甄选）
             pick_target = max(cfg.daily_limit, min(4, len(shortlist))) if dry_run else remaining
             use_wide_funnel = bool(cfg.llm_enabled and not llm_failed)
-            curate_target = min(len(shortlist), max(pick_target + 6, 10)) if use_wide_funnel else pick_target
+            curate_target = min(len(shortlist), max(pick_target + 10, 14)) if use_wide_funnel else pick_target
             curated_picks, rejected_keys = self._curate_with_host_llm(
                 shortlist,
                 curate_target,
@@ -4186,7 +4187,7 @@ class SmartDiscover(_PluginBase):
         defaults = {
             "enabled": False,
             "notify": True,
-            "llm_enabled": False,
+            "llm_enabled": True,
             "llm_model": "",
             "llm_thinking_level": "auto",
             "llm_tools_enabled": True,

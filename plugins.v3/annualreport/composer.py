@@ -35,8 +35,14 @@ from .report_tools import ReportToolbox
 
 _T = TypeVar("_T")
 
-STAGE1_PROMPT_VERSION = "mp_stage1_v1"
-STAGE2_PROMPT_VERSION = "mp_stage2_v2"
+STAGE1_PROMPT_VERSION = "mp_stage1_v2"
+STAGE2_PROMPT_VERSION = "mp_stage2_v3"
+
+_BANNED_REPORT_PHRASES: Tuple[str, ...] = (
+    "光影之旅", "视觉盛宴", "心灵栖息地", "时光荏苒",
+    "下单", "采买", "结账", "分账单", "带货", "蹭车", "白嫖",
+    "冷宫", "巨无霸", "强迫症", "搬运", "主理人", "下钻", "续命", "自首", "嘴硬", "吃灰",
+)
 
 VALID_MOODS = ("midnight_gold", "cinema_amber", "noir_rose", "emerald_slate", "violet_dusk")
 
@@ -418,7 +424,7 @@ def _build_lc_deep_tools(toolbox: ReportToolbox) -> List[Any]:
     def _call(name: str, **kwargs: Any) -> str:
         res = toolbox.call_tool(name, kwargs)
         raw = json.dumps(res, ensure_ascii=False, separators=(",", ":"))
-        return raw[:3600]
+        return raw[:4800]
 
     return [
         StructuredTool.from_function(
@@ -628,7 +634,7 @@ class HostLLMRunner:
                             summary_prompt = (
                                 f"{user_prompt}\n\n"
                                 f"已完成以下深挖调研结果（请勿再调用工具，直接输出严格合法 JSON）：\n"
-                                f"{json.dumps(tool_records[:8], ensure_ascii=False)}"
+                                f"{json.dumps(tool_records[:12], ensure_ascii=False)}"
                             )
                             fallback_resp = await asyncio.wait_for(
                                 llm.ainvoke([SystemMessage(content=system_prompt), HumanMessage(content=summary_prompt)]),
@@ -642,7 +648,7 @@ class HostLLMRunner:
                     messages.append(resp)
                     for call_idx, call_obj in enumerate(calls):
                         cid, cname, cargs = call_obj["id"], call_obj["name"], call_obj["args"]
-                        if call_idx >= 4:
+                        if call_idx >= 6:
                             res_obj: Dict[str, Any] = {"status": "skipped", "message": "单轮并行工具数已达上限"}
                         elif cname not in STAGE1_DEEP_TOOLS:
                             res_obj = {"error": f"Tool not allowed in this stage: {cname}"}
@@ -654,7 +660,7 @@ class HostLLMRunner:
                             tool_records.append({"tool": cname, "args": cargs, "result": res_obj})
                         messages.append(
                             ToolMessage(
-                                content=json.dumps(res_obj, ensure_ascii=False, separators=(",", ":"))[:3600],
+                                content=json.dumps(res_obj, ensure_ascii=False, separators=(",", ":"))[:4800],
                                 tool_call_id=cid,
                                 name=cname,
                             )
@@ -682,6 +688,7 @@ class HostLLMRunner:
         user_prompt: str,
         toolbox: Optional[ReportToolbox] = None,
         max_rounds: int = 0,
+        count_errors: bool = True,
     ) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
         with self._lock:
             if self._aborted:
@@ -701,18 +708,20 @@ class HostLLMRunner:
                 timeout=total_budget,
             )
             if parsed is not None:
-                with self._lock:
-                    self._consecutive_errors = 0
+                if count_errors:
+                    with self._lock:
+                        self._consecutive_errors = 0
                 return parsed, records
             try:
                 from app.sdk.logging import logger as _mp_log
                 _mp_log.warning(f"[AnnualReport] 宿主 LLM 返回空或非法 JSON（max_rounds={max_rounds}）")
             except Exception:
                 pass
-            with self._lock:
-                self._consecutive_errors += 1
-                if self._consecutive_errors >= 5:
-                    self._aborted = True
+            if count_errors:
+                with self._lock:
+                    self._consecutive_errors += 1
+                    if self._consecutive_errors >= 5:
+                        self._aborted = True
             return None, records
         except Exception as exc:
             try:
@@ -720,10 +729,11 @@ class HostLLMRunner:
                 _mp_log.warning(f"[AnnualReport] 宿主 LLM 调用异常 ({type(exc).__name__}): {str(exc)[:180]}")
             except Exception:
                 pass
-            with self._lock:
-                self._consecutive_errors += 1
-                if self._consecutive_errors >= 4:
-                    self._aborted = True
+            if count_errors:
+                with self._lock:
+                    self._consecutive_errors += 1
+                    if self._consecutive_errors >= 4:
+                        self._aborted = True
             return None, []
 
 
@@ -765,12 +775,12 @@ def _build_fact_bundle(toolbox: ReportToolbox) -> Dict[str, Any]:
         if mp_prof.get("has_data"):
             bundle["mp_profile"] = mp_prof
     if toolbox.kind == "main":
-        bundle["top_series"] = (toolbox._scope_data.get("top_series") or [])[:6]
-        bundle["top_movies"] = (toolbox._scope_data.get("top_movies") or [])[:6]
+        bundle["top_series"] = (toolbox._scope_data.get("top_series") or [])[:10]
+        bundle["top_movies"] = (toolbox._scope_data.get("top_movies") or [])[:10]
     else:
-        bundle["top_actresses"] = (toolbox._scope_data.get("top_actresses") or [])[:6]
-        bundle["top_works"] = (toolbox._scope_data.get("top_works") or [])[:6]
-        bundle["rewatch_works"] = (toolbox._scope_data.get("rewatch_works") or [])[:4]
+        bundle["top_actresses"] = (toolbox._scope_data.get("top_actresses") or [])[:10]
+        bundle["top_works"] = (toolbox._scope_data.get("top_works") or [])[:10]
+        bundle["rewatch_works"] = (toolbox._scope_data.get("rewatch_works") or [])[:6]
     return bundle
 
 
@@ -821,7 +831,7 @@ def _build_stage1_prompt(kind: str, scope: str, tier: str, year: int) -> str:
 {scope_note}
 
 你的任务（第一阶段 · 挖料与立意）：
-核心事实包（FactBundle）已直接附在用户消息中。请用 1–3 轮只读工具调用集中深挖具体细节：
+核心事实包（FactBundle）已直接附在用户消息中。请用 1–5 轮只读工具调用（按档位自动配额）充分深挖具体细节：
 - 用 `get_day_diary` 核查最沉浸日、最晚熬夜日或并发高光夜（供第二阶段放入 `diary_timeline`）；
 - 用 `get_work_timeline` 核查头号作品或慢热剧的追看起伏；
 - 按需用 `search_sessions` 或 `get_taste_breakdown` 补查细节。
@@ -947,6 +957,149 @@ def _is_valid_storyboard(sb: Any) -> bool:
     return any(isinstance(sec, dict) and (_clean_text(sec.get("title"), 60, append_period=False) or sec.get("blocks")) for sec in sections)
 
 
+def _audit_storyboard_issues(
+    raw_sb: Dict[str, Any],
+    toolbox: ReportToolbox,
+    fact_bundle: Dict[str, Any],
+    kind: str,
+    scope: str,
+    avoid: Sequence[str] = (),
+    tier: str = "flagship",
+) -> Tuple[List[str], Dict[str, int]]:
+    """第三阶段前质检：返回 (可读问题列表, 结构化分项计数)，用于大模型定点返修与严格防回退验收。"""
+    issues: List[str] = []
+    counts: Dict[str, int] = {"hard_refs": 0, "missing_widgets": 0, "title_issues": 0, "banned_hits": 0}
+    persona_title = _clean_text(raw_sb.get("persona_title"), 24, append_period=False)
+    if scope == "user" and persona_title:
+        if persona_title in set(avoid or ()):
+            issues.append(f"称号「{persona_title}」与其他成员重复，请换一个全新且不重复的 4-8 字称号")
+            counts["title_issues"] += 1
+        uname = str(toolbox.scope_user or "").strip()
+        if len(uname) >= 2:
+            if uname.isascii():
+                hit_name = bool(re.search(rf"(?<![A-Za-z0-9]){re.escape(uname)}(?![A-Za-z0-9])", persona_title, re.IGNORECASE))
+            else:
+                hit_name = uname.lower() in persona_title.lower()
+            if hit_name:
+                issues.append("称号中包含了用户名，请改写为不含用户名的纯中文称号")
+                counts["title_issues"] += 1
+
+    text_chunks: List[str] = [
+        persona_title,
+        str(raw_sb.get("hero_headline") or ""),
+        str(raw_sb.get("hero_deck") or ""),
+        str(raw_sb.get("closing_kicker") or ""),
+        str(raw_sb.get("closing_letter") or ""),
+    ]
+    used_widgets: set[str] = set()
+    invalid_dates: List[str] = []
+    invalid_refs: List[str] = []
+
+    raw_sections = raw_sb.get("sections")
+    sections_list = raw_sections if isinstance(raw_sections, list) else []
+    for sec in sections_list:
+        if not isinstance(sec, dict):
+            continue
+        text_chunks.extend([str(sec.get("kicker") or ""), str(sec.get("title") or ""), str(sec.get("lead") or "")])
+        raw_blocks = sec.get("blocks")
+        blocks_list = raw_blocks if isinstance(raw_blocks, list) else []
+        for blk in blocks_list:
+            if not isinstance(blk, dict):
+                continue
+            wtype = str(blk.get("widget") or "").strip()
+            if wtype:
+                used_widgets.add(wtype)
+            text_chunks.extend([
+                str(blk.get("title") or ""),
+                str(blk.get("caption") or ""),
+                str(blk.get("comment") or ""),
+                str(blk.get("tagline") or ""),
+                str(blk.get("hall") or ""),
+                str(blk.get("seat") or ""),
+            ])
+            if wtype == "diary_timeline":
+                dstr = str(blk.get("date") or "").strip()
+                if dstr and not toolbox.resolve_diary_for_render(dstr):
+                    invalid_dates.append(dstr)
+            elif wtype == "curated_gallery":
+                raw_items = blk.get("items")
+                if isinstance(raw_items, list):
+                    for gi in raw_items[:8]:
+                        if not isinstance(gi, dict):
+                            continue
+                        ref = str(gi.get("ref") or gi.get("title") or gi.get("code") or "").strip()
+                        if ref and not toolbox.resolve_work_for_gallery(ref):
+                            invalid_refs.append(ref)
+                        text_chunks.append(str(gi.get("note") or ""))
+            elif wtype == "leaderboard":
+                unotes = blk.get("user_notes")
+                if isinstance(unotes, dict):
+                    text_chunks.extend(str(v or "") for v in unotes.values())
+            elif wtype == "findings_ops":
+                raw_f = blk.get("findings")
+                if isinstance(raw_f, list):
+                    for fi in raw_f[:4]:
+                        if isinstance(fi, dict):
+                            text_chunks.extend([str(fi.get("title") or ""), str(fi.get("body") or "")])
+                raw_s = blk.get("suggestions")
+                if isinstance(raw_s, list):
+                    text_chunks.extend(str(s or "") for s in raw_s[:4])
+            elif wtype in ("contrast_facts", "fun_equivalents", "keyword_trio"):
+                raw_items = blk.get("items")
+                if isinstance(raw_items, list):
+                    for ci in raw_items[:6]:
+                        text_chunks.append(_flatten_to_plain_text(ci))
+
+    if invalid_dates:
+        issues.append(f"diary_timeline 引用了当年无播放记录的日期：{', '.join(invalid_dates[:3])}，请替换为事实包或深挖记录中的真实日期或移除")
+        counts["hard_refs"] += len(invalid_dates)
+    if invalid_refs:
+        issues.append(f"curated_gallery 引用了库内未匹配的作品/番号：{', '.join(invalid_refs[:3])}，请改为事实包中精确存在的作品名或番号")
+        counts["hard_refs"] += len(invalid_refs)
+
+    if scope == "global":
+        if kind == "main" and (fact_bundle.get("mp_ops") or {}).get("has_data") and "mp_ops_pipeline" not in used_widgets:
+            issues.append("全局报告已有 MoviePilot 运维数据但遗漏了 mp_ops_pipeline 模块，请自然编排进章节")
+            counts["missing_widgets"] += 1
+        if kind == "main" and (fact_bundle.get("concurrent_moments") or {}).get("has_data") and "concurrent_gantt" not in used_widgets:
+            issues.append("全局报告已有并发观影数据但遗漏了 concurrent_gantt 模块，请自然编排进章节")
+            counts["missing_widgets"] += 1
+        if "leaderboard" not in used_widgets:
+            issues.append("全局报告遗漏了 leaderboard 成员排行模块，请补全并附每位成员简短 user_notes")
+            counts["missing_widgets"] += 1
+    elif (
+        kind == "main"
+        and tier != "ticket"
+        and (fact_bundle.get("mp_profile") or {}).get("has_data")
+        and (fact_bundle.get("mp_profile") or {}).get("linked")
+        and "mp_user_closure" not in used_widgets
+    ):
+        issues.append("个人报告已有 MoviePilot 点片联动数据但遗漏了 mp_user_closure 模块，请自然编排进章节")
+        counts["missing_widgets"] += 1
+
+    # 剥离已知真实作品名后再检违禁词，防止真实片名碰巧含「自首/强迫症/巨无霸」等词触发误报
+    combined_text = "\n".join(text_chunks)
+    for w_title in (toolbox._work_lookup or {}):
+        if len(w_title) >= 2 and w_title in combined_text:
+            combined_text = combined_text.replace(w_title, "")
+    hit_banned = [w for w in _BANNED_REPORT_PHRASES if w in combined_text]
+    if hit_banned:
+        issues.append(f"文案包含禁用套话/黑话（{'、'.join(hit_banned[:5])}），请改写为平实精准的日常中文")
+        counts["banned_hits"] = len(hit_banned)
+
+    return issues, counts
+
+
+def _build_stage3_repair_prompt(kind: str, scope: str, tier: str, year: int) -> str:
+    base = _build_stage2_prompt(kind, scope, tier, year)
+    return (
+        f"{base}\n\n"
+        "【第三阶段 · 终审返修任务】\n"
+        "你刚才产出的初稿在自动化质检中发现了具体问题（见 audit_issues）。"
+        "请在保留初稿优秀叙事结构的基础上，逐项彻底修复 audit_issues 中列出的全部问题，输出修复后的完整合法 JSON。"
+    )
+
+
 def hydrate_storyboard(
     raw_sb: Dict[str, Any],
     toolbox: ReportToolbox,
@@ -1000,7 +1153,8 @@ def hydrate_storyboard(
         lead = _clean_text(raw_sec.get("lead"), 56)
 
         blocks: List[Dict[str, Any]] = []
-        for raw_blk in (raw_sec.get("blocks") or [])[:5]:
+        raw_blk_list = raw_sec.get("blocks")
+        for raw_blk in (raw_blk_list if isinstance(raw_blk_list, list) else [])[:5]:
             if not isinstance(raw_blk, dict):
                 continue
             wtype = str(raw_blk.get("widget") or "").strip()
@@ -1027,7 +1181,8 @@ def hydrate_storyboard(
                 })
             elif wtype == "fun_equivalents":
                 eq_items = []
-                for it in (raw_blk.get("items") or [])[:3]:
+                raw_eq = raw_blk.get("items")
+                for it in (raw_eq if isinstance(raw_eq, list) else [])[:3]:
                     if not isinstance(it, dict):
                         continue
                     v = _clean_text(it.get("value"), 24, append_period=False)
@@ -1064,7 +1219,8 @@ def hydrate_storyboard(
             elif wtype == "curated_gallery":
                 resolved_items: List[Dict[str, Any]] = []
                 seen_keys: set[str] = set()
-                for gi in (raw_blk.get("items") or [])[:8]:
+                raw_gal = raw_blk.get("items")
+                for gi in (raw_gal if isinstance(raw_gal, list) else [])[:8]:
                     if not isinstance(gi, dict):
                         continue
                     ref = str(gi.get("ref") or gi.get("title") or gi.get("code") or "").strip()
@@ -1418,6 +1574,7 @@ def compose_report_with_host_llm(
         "tool_calls": 0,
         "stage1_generated": 0,
         "stage1_cache_hits": 0,
+        "stage3_repaired": 0,
     }
 
     s1_cache_path = cache_dir / f"stage1_briefs_{kind}.json"
@@ -1471,7 +1628,7 @@ def compose_report_with_host_llm(
             return {
                 "key": target_key, "uname": uname, "tb": tb, "facts": fact_bundle,
                 "tier": tier, "fp1": fp1, "fp2": fp2,
-                "s1_status": "skip", "s2_status": "cache",
+                "s1_status": "skip", "s2_status": "cache", "s3_repaired": False,
                 "brief": s1_cached.get("brief") if isinstance(s1_cached, dict) else None,
                 "tool_records": s2_cached.get("tool_records") or [],
                 "raw_sb": s2_cached["storyboard"],
@@ -1481,42 +1638,42 @@ def compose_report_with_host_llm(
         tool_records: List[Dict[str, Any]] = []
         s1_status = "skip"
 
-        if tier in ("flagship", "standard"):
-            if (
-                not force_refresh
-                and isinstance(s1_cached, dict)
-                and s1_cached.get("hash") == fp1
-                and _is_valid_brief(s1_cached.get("brief"))
-            ):
-                brief = s1_cached["brief"]
-                tool_records = s1_cached.get("tool_records") or []
-                s1_status = "cache"
-            elif not runner.aborted:
-                s1_sys = _build_stage1_prompt(kind, scope, tier, year)
-                max_r = 3 if tier == "flagship" else 2
-                subject = f"片库 `{report['server_name']}` 管理员全局报告" if scope == "global" else f"观众 `{uname}` 的独立报告"
-                s1_user = (
-                    f"请为【{subject}】（档位：{tier}）执行第一阶段【脑洞调研与策展立意】。\n"
-                    f"已使用过的称号（绝不可重复）：{json.dumps(avoid, ensure_ascii=False)}\n\n"
-                    f"确定性核心事实包 FactBundle：\n{json.dumps(compact_facts, ensure_ascii=False)}"
-                )
-                cand_brief, tool_records = runner.run_json_turn(
-                    system_prompt=s1_sys,
-                    user_prompt=s1_user,
-                    toolbox=tb,
-                    max_rounds=max_r,
-                )
-                if _is_valid_brief(cand_brief):
-                    brief = cand_brief
-                    s1_status = "gen"
-                else:
-                    s1_status = "fallback"
+        # 所有档位（含 postcard / ticket 轻量用户）均执行第一阶段工具深挖，不再跳过轻量观众
+        if (
+            not force_refresh
+            and isinstance(s1_cached, dict)
+            and s1_cached.get("hash") == fp1
+            and _is_valid_brief(s1_cached.get("brief"))
+        ):
+            brief = s1_cached["brief"]
+            tool_records = s1_cached.get("tool_records") or []
+            s1_status = "cache"
+        elif not runner.aborted:
+            s1_sys = _build_stage1_prompt(kind, scope, tier, year)
+            max_r = 5 if tier == "flagship" else (4 if tier == "standard" else 2)
+            subject = f"片库 `{report['server_name']}` 管理员全局报告" if scope == "global" else f"观众 `{uname}` 的独立报告"
+            s1_user = (
+                f"请为【{subject}】（档位：{tier}）执行第一阶段【脑洞调研与策展立意】。\n"
+                f"已使用过的称号（绝不可重复）：{json.dumps(avoid, ensure_ascii=False)}\n\n"
+                f"确定性核心事实包 FactBundle：\n{json.dumps(compact_facts, ensure_ascii=False)}"
+            )
+            cand_brief, tool_records = runner.run_json_turn(
+                system_prompt=s1_sys,
+                user_prompt=s1_user,
+                toolbox=tb,
+                max_rounds=max_r,
+            )
+            if _is_valid_brief(cand_brief):
+                brief = cand_brief
+                s1_status = "gen"
+            else:
+                s1_status = "fallback"
 
         if runner.aborted:
             return {
                 "key": target_key, "uname": uname, "tb": tb, "facts": fact_bundle,
                 "tier": tier, "fp1": fp1, "fp2": fp2,
-                "s1_status": s1_status, "s2_status": "fallback",
+                "s1_status": s1_status, "s2_status": "fallback", "s3_repaired": False,
                 "brief": brief, "tool_records": tool_records, "raw_sb": None,
             }
 
@@ -1532,12 +1689,12 @@ def compose_report_with_host_llm(
             s2_payload["stage1_editorial_brief"] = brief
         if tool_records:
             compact_findings = []
-            for r in tool_records[:6]:
+            for r in tool_records[:12]:
                 raw_r = json.dumps(r.get("result"), ensure_ascii=False, separators=(",", ":"))
                 compact_findings.append({
                     "tool": r.get("tool"),
                     "args": r.get("args"),
-                    "result": r.get("result") if len(raw_r) <= 1400 else raw_r[:1400] + "...",
+                    "result": r.get("result") if len(raw_r) <= 2200 else raw_r[:2200] + "...",
                 })
             s2_payload["stage1_deep_dive_findings"] = compact_findings
         s2_user = f"请严格基于以下已锁定的真实数据与策展简报，输出最终的完整报告编排 JSON：\n{json.dumps(s2_payload, ensure_ascii=False)}"
@@ -1548,10 +1705,53 @@ def compose_report_with_host_llm(
             max_rounds=0,
         )
         s2_status = "gen" if _is_valid_storyboard(raw_sb) else "fallback"
+        s3_repaired = False
+        if s2_status == "gen" and isinstance(raw_sb, dict) and not runner.aborted:
+            try:
+                audit_issues, old_counts = _audit_storyboard_issues(
+                    raw_sb, tb, fact_bundle, kind, scope, avoid=avoid, tier=tier
+                )
+                if audit_issues:
+                    s3_sys = _build_stage3_repair_prompt(kind, scope, tier, year)
+                    s3_payload = {
+                        "target": subject,
+                        "tier": tier,
+                        "avoid_titles": avoid,
+                        "audit_issues": audit_issues,
+                        "draft_storyboard": raw_sb,
+                        "fact_bundle": compact_facts,
+                    }
+                    if s2_payload.get("stage1_deep_dive_findings"):
+                        s3_payload["stage1_deep_dive_findings"] = s2_payload["stage1_deep_dive_findings"]
+                    s3_user = f"请逐项修复 audit_issues 后输出完整的最终报告编排 JSON：\n{json.dumps(s3_payload, ensure_ascii=False)}"
+                    revised_sb, _ = runner.run_json_turn(
+                        system_prompt=s3_sys,
+                        user_prompt=s3_user,
+                        toolbox=None,
+                        max_rounds=0,
+                        count_errors=False,
+                    )
+                    if _is_valid_storyboard(revised_sb) and isinstance(revised_sb, dict):
+                        _new_issues, new_counts = _audit_storyboard_issues(
+                            revised_sb, tb, fact_bundle, kind, scope, avoid=avoid, tier=tier
+                        )
+                        old_total = sum(old_counts.values())
+                        new_total = sum(new_counts.values())
+                        # 绝不允许返修引入新的幻觉日期/作品引用，且总违规项必须严格减少
+                        if new_counts["hard_refs"] <= old_counts["hard_refs"] and new_total < old_total:
+                            raw_sb = revised_sb
+                            s3_repaired = True
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    from app.sdk.logging import logger as _mp_log
+                    _mp_log.warning(f"[AnnualReport] 第三阶段审校返修异常，保留第二阶段蓝图 ({type(exc).__name__}): {str(exc)[:140]}")
+                except Exception:
+                    pass
+
         return {
             "key": target_key, "uname": uname, "tb": tb, "facts": fact_bundle,
             "tier": tier, "fp1": fp1, "fp2": fp2,
-            "s1_status": s1_status, "s2_status": s2_status,
+            "s1_status": s1_status, "s2_status": s2_status, "s3_repaired": s3_repaired,
             "brief": brief, "tool_records": tool_records,
             "raw_sb": raw_sb if s2_status == "gen" else None,
         }
@@ -1564,7 +1764,7 @@ def compose_report_with_host_llm(
             return {
                 "key": target_key, "uname": uname, "tb": None, "facts": {},
                 "tier": "fallback", "fp1": "", "fp2": "",
-                "s1_status": "fallback", "s2_status": "fallback",
+                "s1_status": "fallback", "s2_status": "fallback", "s3_repaired": False,
                 "brief": None, "tool_records": [], "raw_sb": None,
             }
 
@@ -1601,6 +1801,8 @@ def compose_report_with_host_llm(
             tool_names = [r["tool"] for r in res["tool_records"] if isinstance(r, dict) and r.get("tool")]
             stats["tool_calls"] += len(tool_names)
 
+            if res.get("s3_repaired"):
+                stats["stage3_repaired"] += 1
             raw_sb = res["raw_sb"]
             if raw_sb and res["tb"] is not None:
                 cand_title = _clean_text(raw_sb.get("persona_title"), 24, append_period=False)
@@ -1658,6 +1860,8 @@ def compose_report_with_host_llm(
         elif g_res["s1_status"] == "cache":
             stats["stage1_cache_hits"] += 1
 
+        if g_res.get("s3_repaired"):
+            stats["stage3_repaired"] += 1
         g_tools = [r["tool"] for r in g_res["tool_records"] if isinstance(r, dict) and r.get("tool")]
         stats["tool_calls"] += len(g_tools)
         if g_res["raw_sb"] and g_res["tb"] is not None:
