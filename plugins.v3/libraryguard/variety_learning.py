@@ -1132,6 +1132,39 @@ def build_variety_missing_diag_prompt(
     return sys_prompt, json.dumps(payload, ensure_ascii=False, indent=2)
 
 
+def parse_variety_missing_diag_response_ex(
+    raw_text: str,
+    overdue: OverdueVarietySub,
+    *,
+    log_sample_count: int = 0,
+    obs_sample_count: int = 0,
+) -> Tuple[Optional[VarietyDiagResult], bool]:
+    """解析缺集自诊结果，并返回 (diag_or_none, parsed_ok) 以区分「明确无资源」与「返回无法解析」。"""
+    obj = _extract_balanced_json_object(raw_text)
+    if obj is None:
+        return None, False
+    root_cause = str(obj.get("root_cause") or "other").strip()[:40]
+    if root_cause == "no_source_yet":
+        return None, True
+    summary = str(obj.get("summary") or "").strip()[:120]
+    if not summary:
+        return None, False
+    return (
+        VarietyDiagResult(
+            sub_id=overdue.sub_id,
+            tmdb_id=overdue.tmdb_id,
+            title=overdue.title,
+            season=overdue.season,
+            root_cause=root_cause,
+            summary=summary,
+            suggested_whitelist_token=str(obj.get("suggested_whitelist_token") or "").strip()[:30],
+            log_sample_count=log_sample_count,
+            obs_sample_count=obs_sample_count,
+        ),
+        True,
+    )
+
+
 def parse_variety_missing_diag_response(
     raw_text: str,
     overdue: OverdueVarietySub,
@@ -1139,23 +1172,88 @@ def parse_variety_missing_diag_response(
     log_sample_count: int = 0,
     obs_sample_count: int = 0,
 ) -> Optional[VarietyDiagResult]:
-    obj = _extract_balanced_json_object(raw_text)
-    if obj is None:
-        return None
-    summary = str(obj.get("summary") or "").strip()[:120]
-    if not summary:
-        return None
-    root_cause = str(obj.get("root_cause") or "other").strip()[:40]
-    if root_cause == "no_source_yet":
-        return None
-    return VarietyDiagResult(
-        sub_id=overdue.sub_id,
-        tmdb_id=overdue.tmdb_id,
-        title=overdue.title,
-        season=overdue.season,
-        root_cause=root_cause,
-        summary=summary,
-        suggested_whitelist_token=str(obj.get("suggested_whitelist_token") or "").strip()[:30],
+    diag, _ok = parse_variety_missing_diag_response_ex(
+        raw_text,
+        overdue,
         log_sample_count=log_sample_count,
         obs_sample_count=obs_sample_count,
     )
+    return diag
+
+
+def build_variety_token_review_prompt(
+    candidates: Sequence[CandidateLearnedToken],
+    *,
+    show_titles: Sequence[str] = (),
+    existing_learned: Sequence[str] = (),
+    whitelist: Sequence[str] = (),
+) -> Tuple[str, str]:
+    """构建候选综艺非正片修饰词的大模型语义终审提示词，杜绝规则聚类误学地区/站点/画质/片名词。"""
+    sys_prompt = (
+        "你是综艺媒体库词典审查助手。下面是一批由统计聚类或初筛提取出的候选修饰词及对应样本标题，"
+        "请你逐词从语义上严格审核：该词是否**确切表示综艺的非正片内容**（如纯享/陪看/反应/衍生/直拍/未播/幕后/特辑/独家彩蛋等）。\n"
+        "严厉拒绝以下误学词：\n"
+        "- 地区、国家、语言、频道、平台或站点分类标签（如 大陆、国产、华语、日韩、欧美、内娱、真人秀、脱口秀、芒果、腾讯等）；\n"
+        "- 画质、帧率、编码、音轨、压制组、字幕组或发布站缩写；\n"
+        "- 节目片名、嘉宾/主持人姓名、期数或分段词（上/中/下）；\n"
+        "- 正片常见修饰词（正片、完整版、会员版、无删减、高能等）。\n"
+        "仅输出合法 JSON，只保留你**明确同意**收入非正片词典的词条：\n"
+        '{"approved_tokens": [{"token": "原词条", "reason": "不超过40字的平实中文依据"}]}'
+    )
+    payload = {
+        "candidates": [
+            {
+                "token": c.token,
+                "lang": c.lang,
+                "initial_reason": c.reason[:80],
+                "sample_titles": list(c.samples[:4]),
+            }
+            for c in candidates[:15]
+        ],
+        "active_show_titles": list(show_titles[:25]),
+        "already_learned": list(existing_learned[:30]),
+        "whitelisted_never_learn": list(whitelist[:30]),
+    }
+    return sys_prompt, json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+def parse_variety_token_review_response(
+    raw_text: str,
+    candidates: Sequence[CandidateLearnedToken],
+) -> Optional[List[CandidateLearnedToken]]:
+    """
+    解析大模型对候选非正片词的语义终审结果。
+    返回 None 表示大模型响应无法解析；返回列表（可为空）表示终审通过的候选词。
+    """
+    obj = _extract_balanced_json_object(raw_text)
+    if obj is None or "approved_tokens" not in obj:
+        return None
+    raw_list = obj.get("approved_tokens")
+    if not isinstance(raw_list, list):
+        return None
+    by_lower: Dict[str, CandidateLearnedToken] = {c.token.lower(): c for c in candidates}
+    approved: List[CandidateLearnedToken] = []
+    seen: Set[str] = set()
+    for item in raw_list[:15]:
+        if isinstance(item, str):
+            tok = item.strip()
+            new_reason = ""
+        elif isinstance(item, dict):
+            tok = str(item.get("token") or "").strip()
+            new_reason = str(item.get("reason") or "").strip()[:80]
+        else:
+            continue
+        key = tok.lower()
+        orig = by_lower.get(key)
+        if orig is None or key in seen:
+            continue
+        seen.add(key)
+        approved.append(
+            CandidateLearnedToken(
+                token=orig.token,
+                lang=orig.lang,
+                reason=new_reason or orig.reason,
+                samples=orig.samples,
+            )
+        )
+    return approved

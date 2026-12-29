@@ -77,6 +77,7 @@ from .guard_tools import GuardToolRuntime, run_tool_assisted_review
 from .variety_learning import (
     build_variety_learning_prompt,
     build_variety_missing_diag_prompt,
+    build_variety_token_review_prompt,
     diagnose_overdue_variety_deterministic,
     extract_candidate_extra_tokens_from_observations,
     extract_relevant_log_lines,
@@ -84,6 +85,8 @@ from .variety_learning import (
     is_video_filename,
     parse_variety_learning_response,
     parse_variety_missing_diag_response,
+    parse_variety_missing_diag_response_ex,
+    parse_variety_token_review_response,
     update_variety_show_profile,
     validate_learned_extra_token,
     verify_token_grounded_in_observations,
@@ -100,12 +103,24 @@ def _register_optional_event(event_type: Any) -> Callable[[Any], Any]:
         return lambda fn: fn
     return eventmanager.register(event_type)
 from .llm_reviewer import (
+    AuditFindingVerdict,
     DownloadVerdict,
+    RuleRollbackVerdict,
+    SubPreRulePlan,
+    VarietyInterceptVerdict,
+    build_audit_finding_verify_prompt,
     build_download_verdict_prompt,
+    build_rule_rollback_review_prompt,
+    build_subscription_prerule_prompt,
     build_transfer_anomaly_prompt,
     build_transfer_intercept_prompt,
+    build_variety_intercept_prompt,
+    parse_audit_finding_verify_response,
     parse_download_verdict_response,
+    parse_rule_rollback_response,
+    parse_subscription_prerule_response,
     parse_transfer_anomaly_response,
+    parse_variety_intercept_response,
 )
 from .strm_sync import (
     EmbyGuardClient,
@@ -166,6 +181,7 @@ _SETTING_MISSING = object()
 _MAX_INTERCEPTED_RECORDS = 100
 _MAX_PENDING_RULES = 50
 _MAX_RULE_HISTORY = 200
+_MAX_REJECTED_MANAGED_RULES = 300
 _MAX_RECENT_STRM = 60
 _MAX_RECENT_RETRIES = 60
 _TRANSFER_STRM_DEBOUNCE_SEC = 90.0
@@ -441,7 +457,7 @@ class LibraryGuard(_PluginBase):
         "自动重试文件转移阶段的临时失败，自动刷新被覆盖的 .strm 媒体信息，定时巡检跨季与杜比视界 P5。"
     )
     plugin_icon = "Emby_A.png"
-    plugin_version = "2.3.1"
+    plugin_version = "2.4.0"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "libraryguard_"
@@ -471,6 +487,7 @@ class LibraryGuard(_PluginBase):
         self._heal_lock = threading.Lock()
         self._self_heal_allowlist: Dict[Tuple[str, int], Tuple[float, str]] = {}
         self._retransferred_paths: Dict[str, float] = {}
+        self._recent_intercepted_paths: Dict[str, float] = {}
         self._intercept_dedup: Dict[str, float] = {}
         self._pending_heal_items: Dict[str, List[Tuple[Any, str]]] = {}
         self._stop_event = threading.Event()
@@ -1252,6 +1269,339 @@ class LibraryGuard(_PluginBase):
                 error=f"宿主 WordsMatcher/MetaInfo 执行失败：{exc}",
             )
 
+    def _simulate_without_rule(self, filename: str, *, remaining_rules: Sequence[str]) -> SimulationResult:
+        """在不包含指定托管规则的环境下模拟 MetaInfo 解析（过滤 @global 并传非空占位，防止 WordsMatcher 回落读取全局规则）。"""
+        words = [
+            str(r).strip()
+            for r in remaining_rules
+            if str(r or "").strip()
+            and not str(r).strip().startswith("#")
+            and str(r).strip().lower() != "@global"
+        ]
+        effective_words = words if words else ["# noop"]
+        try:
+            from app.sdk.meta import MetaInfo as _MetaInfo, WordsMatcher as _WordsMatcher
+
+            MetaInfo, WordsMatcher = _MetaInfo, _WordsMatcher
+        except ImportError:
+            try:
+                from app.domain.meta.words import WordsMatcher as _WordsMatcher
+                from app.domain.metainfo import MetaInfo as _MetaInfo
+
+                MetaInfo, WordsMatcher = _MetaInfo, _WordsMatcher
+            except ImportError:
+                try:
+                    from app.core.meta.words import WordsMatcher as _WordsMatcher
+                    from app.core.metainfo import MetaInfo as _MetaInfo
+
+                    MetaInfo, WordsMatcher = _MetaInfo, _WordsMatcher
+                except ImportError:
+                    return SimulationResult(
+                        prepared_title=filename,
+                        season=None,
+                        begin_episode=None,
+                        end_episode=None,
+                        applied_words=(),
+                    )
+        try:
+            prepared, applied = WordsMatcher().prepare(filename, custom_words=effective_words)
+            meta = MetaInfo(filename, custom_words=effective_words)
+            return SimulationResult(
+                prepared_title=str(prepared or filename),
+                season=getattr(meta, "begin_season", None),
+                begin_episode=getattr(meta, "begin_episode", None),
+                end_episode=getattr(meta, "end_episode", None),
+                applied_words=tuple(getattr(meta, "apply_words", None) or applied or ()),
+            )
+        except Exception as exc:  # noqa: BLE001
+            return SimulationResult(
+                prepared_title=filename,
+                season=None,
+                begin_episode=None,
+                end_episode=None,
+                applied_words=(),
+                error=str(exc),
+            )
+
+    def _load_rejected_managed_rules_unlocked(self) -> Dict[str, Dict[str, Any]]:
+        raw = self._load_dict_data("rejected_managed_rules")
+        return {str(k).strip(): v for k, v in raw.items() if str(k or "").strip() and isinstance(v, dict)}
+
+    def _record_rejected_managed_rules_unlocked(
+        self,
+        rules: Sequence[str],
+        *,
+        by: str,
+        reason: str = "",
+    ) -> None:
+        cleaned = [str(r).strip() for r in rules if str(r or "").strip()]
+        if not cleaned:
+            return
+        cur = self._load_rejected_managed_rules_unlocked()
+        now_s = _now_str()
+        for r in cleaned:
+            cur[r] = {
+                "rejected_at": now_s,
+                "by": str(by or "manual"),
+                "reason": str(reason or "")[:120],
+            }
+        if len(cur) > _MAX_REJECTED_MANAGED_RULES:
+            items = sorted(cur.items(), key=lambda kv: str((kv[1] or {}).get("rejected_at") or ""), reverse=True)
+            cur = dict(items[:_MAX_REJECTED_MANAGED_RULES])
+        self.save_data("rejected_managed_rules", cur)
+
+    def _unreject_managed_rule_unlocked(self, rule: str) -> None:
+        norm = str(rule or "").strip()
+        if not norm:
+            return
+        cur = self._load_rejected_managed_rules_unlocked()
+        if norm in cur:
+            cur.pop(norm, None)
+            self.save_data("rejected_managed_rules", cur)
+
+    def _inspect_managed_rule_impacts(self, text_or_path: str) -> List[Dict[str, Any]]:
+        """
+        检测当前生效的插件托管识别词中，有哪些实际改写了目标文件名/种子名，
+        并生成「带规则 vs 去规则」的客观对照供大模型裁决是否撤回。
+        """
+        raw = str(text_or_path or "").strip()
+        if not raw:
+            return []
+        norm_path = raw.replace("\\", "/").rstrip("/")
+        base_probe = os.path.basename(norm_path).strip() or raw
+        parent_name = os.path.basename(os.path.dirname(norm_path)).strip() if "/" in norm_path else ""
+        # MoviePilot 整理时会同时对父目录与文件名应用 CustomIdentifiers；忽略 downloads/media 等泛化顶级目录名
+        _GENERIC_DIRS = frozenset({"downloads", "download", "dl", "media", "tv", "serials", "movies", "video", "videos", "vol1", "vol2"})
+        probe_candidates: List[str] = [base_probe]
+        if parent_name and parent_name != base_probe and parent_name.lower() not in _GENERIC_DIRS and len(parent_name) >= 3:
+            probe_candidates.append(parent_name)
+
+        active_meta: Dict[str, Dict[str, Any]] = {}
+        with self._rules_lock:
+            existing, _ = self._read_custom_identifiers()
+            with self._data_lock:
+                sub_ledger = self._load_list_data("sub_rule_ledger")
+                rule_ledger = self._load_list_data("rule_ledger")
+
+        existing_non_comment = [
+            str(x).strip()
+            for x in existing
+            if str(x or "").strip()
+            and not str(x).strip().startswith("#")
+            and str(x).strip().lower() != "@global"
+        ]
+        existing_set = set(existing_non_comment)
+        if not existing_set:
+            return []
+
+        for rec in sub_ledger:
+            if not isinstance(rec, dict) or rec.get("status") != "applied":
+                continue
+            for r in rec.get("rules") or ():
+                rt = str(r or "").strip()
+                if rt and rt in existing_set and rt not in active_meta:
+                    active_meta[rt] = {
+                        "source_ledger": "sub_rule",
+                        "sub_id": rec.get("sub_id"),
+                        "title": str(rec.get("title") or ""),
+                    }
+        for rec in rule_ledger:
+            if not isinstance(rec, dict) or rec.get("status") != "applied":
+                continue
+            rt = str(rec.get("rule") or "").strip()
+            if rt and rt in existing_set and rt not in active_meta:
+                active_meta[rt] = {
+                    "source_ledger": "global_rule",
+                    "rule_id": rec.get("id"),
+                    "title": str(rec.get("title") or ""),
+                }
+
+        if not active_meta:
+            return []
+
+        impacts: List[Dict[str, Any]] = []
+        for rule_text, meta in active_meta.items():
+            matched_probe = ""
+            matched_sim: Optional[SimulationResult] = None
+            for cand_probe in probe_candidates:
+                sim = self._simulate_mp_rule(rule_text, cand_probe)
+                if sim.error:
+                    continue
+                if (sim.prepared_title != cand_probe) or bool(sim.applied_words):
+                    matched_probe = cand_probe
+                    matched_sim = sim
+                    break
+            if matched_sim is None:
+                continue
+            remaining = [x for x in existing_non_comment if x != rule_text]
+            without_sim = self._simulate_without_rule(matched_probe, remaining_rules=remaining)
+            impacts.append(
+                {
+                    "rule": rule_text,
+                    "source_ledger": meta["source_ledger"],
+                    "sub_id": meta.get("sub_id"),
+                    "title": meta.get("title", ""),
+                    "before_text": matched_probe,
+                    "after_text": matched_sim.prepared_title,
+                    "with_rule_season": matched_sim.season,
+                    "with_rule_episode": matched_sim.begin_episode,
+                    "without_rule_season": without_sim.season,
+                    "without_rule_episode": without_sim.begin_episode,
+                }
+            )
+            if len(impacts) >= 6:
+                break
+        return impacts
+
+    def _rollback_managed_rules(
+        self,
+        rules_to_remove: Sequence[str],
+        *,
+        by: str = "llm",
+        reason: str = "",
+    ) -> List[str]:
+        """
+        精准撤回指定的插件托管识别词（严格校验归属，绝不删除用户手写识别词），
+        同步更新 sub_rule_ledger / rule_ledger 并写入 rejected_managed_rules 防重写名单。
+        """
+        requested = [str(r).strip() for r in rules_to_remove if str(r or "").strip()]
+        if not requested:
+            return []
+
+        removed: List[str] = []
+        now_s = _now_str()
+        clean_reason = str(reason or "").strip()[:120]
+        with self._rules_lock:
+            existing, is_str_fmt = self._read_custom_identifiers()
+            with self._data_lock:
+                sub_ledger = self._load_list_data("sub_rule_ledger")
+                rule_ledger = self._load_list_data("rule_ledger")
+
+                active_managed: Set[str] = set()
+                for rec in sub_ledger:
+                    if isinstance(rec, dict) and rec.get("status") == "applied":
+                        for r in rec.get("rules") or ():
+                            rt = str(r or "").strip()
+                            if rt:
+                                active_managed.add(rt)
+                for rec in rule_ledger:
+                    if isinstance(rec, dict) and rec.get("status") == "applied":
+                        rt = str(rec.get("rule") or "").strip()
+                        if rt:
+                            active_managed.add(rt)
+
+                validated = [r for r in dict.fromkeys(requested) if r in active_managed]
+                if not validated:
+                    return []
+
+                updated_rules = list(existing)
+                any_removed_from_cfg = False
+                for r in validated:
+                    updated_rules, did_rm = remove_managed_rule_from_list(updated_rules, r)
+                    if did_rm:
+                        any_removed_from_cfg = True
+                    removed.append(r)
+
+                if any_removed_from_cfg:
+                    self._write_custom_identifiers(updated_rules, as_str=is_str_fmt)
+
+                rm_set = set(removed)
+                sub_changed = False
+                for rec in sub_ledger:
+                    if not isinstance(rec, dict) or rec.get("status") != "applied":
+                        continue
+                    cur_rules = [str(x).strip() for x in (rec.get("rules") or ()) if str(x or "").strip()]
+                    hit_here = [x for x in cur_rules if x in rm_set]
+                    if not hit_here:
+                        continue
+                    sub_changed = True
+                    kept_rules = [x for x in cur_rules if x not in rm_set]
+                    prev_rb = [str(x).strip() for x in (rec.get("rolled_back_rules") or ()) if str(x or "").strip()]
+                    for h in hit_here:
+                        if h not in prev_rb:
+                            prev_rb.append(h)
+                    rec["rolled_back_rules"] = prev_rb
+                    rec["rolled_back_by"] = by
+                    rec["rollback_reason"] = clean_reason
+                    rec["rolled_back_at"] = now_s
+                    if kept_rules:
+                        rec["rules"] = kept_rules
+                    else:
+                        rec["status"] = "rolled_back"
+                if sub_changed:
+                    self.save_data("sub_rule_ledger", sub_ledger)
+
+                rl_changed = False
+                for rec in rule_ledger:
+                    if not isinstance(rec, dict) or rec.get("status") != "applied":
+                        continue
+                    if str(rec.get("rule") or "").strip() in rm_set:
+                        rl_changed = True
+                        rec["status"] = "rolled_back"
+                        rec["rolled_back_by"] = by
+                        rec["rollback_reason"] = clean_reason
+                        rec["rolled_back_at"] = now_s
+                if rl_changed:
+                    self.save_data("rule_ledger", rule_ledger)
+
+                self._record_rejected_managed_rules_unlocked(removed, by=by, reason=clean_reason)
+
+        logger.info(f"[LibraryGuard] 已按 {by} 裁决撤回 {len(removed)} 条托管识别词：{removed}")
+        return removed
+
+    def _review_managed_rule_on_anomaly(
+        self,
+        *,
+        event_scene: str,
+        src_path: str,
+        title: str,
+        tmdb_id: Optional[int],
+        error_reason: str,
+        existing_src_hint: str = "",
+        cfg: GuardConfig,
+    ) -> Dict[str, Any]:
+        """在整理失败或跨季覆写冲突时，若文件命中了插件托管识别词，全权交由大模型判断是否撤回该规则。"""
+        if not cfg.enable_llm or self._stop_event.is_set():
+            return {"action": "skip", "reason": "未启用大模型"}
+        impacts = self._inspect_managed_rule_impacts(src_path)
+        if not impacts:
+            return {"action": "no_managed_rule_hit"}
+
+        tmdb_seasons = self._get_tmdb_seasons_cached(tmdb_id) if tmdb_id else []
+        try:
+            sys_p, user_p = build_rule_rollback_review_prompt(
+                event_scene=event_scene,
+                src_path=src_path,
+                title=title,
+                tmdb_id=tmdb_id,
+                error_reason=error_reason,
+                managed_rule_impacts=impacts,
+                tmdb_seasons=tmdb_seasons,
+                existing_src_hint=existing_src_hint,
+            )
+            raw = self._call_llm_sync(sys_p, user_p, cfg, tool_runtime=self._build_tool_runtime())
+            verdict = parse_rule_rollback_response(raw)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[LibraryGuard] 托管识别词反向复核调用大模型失败: {sanitize_secret_text(str(exc))}")
+            return {"action": "error"}
+
+        matched_rule_set = {str(x.get("rule") or "").strip() for x in impacts if x.get("rule")}
+        valid_rb = [r for r in verdict.rollback_rules if r in matched_rule_set]
+        if verdict.should_rollback and verdict.confidence == "high" and valid_rb:
+            removed = self._rollback_managed_rules(valid_rb, by="llm", reason=verdict.reason or error_reason)
+            if removed and cfg.notify:
+                lines = [
+                    f"触发场景：{event_scene}",
+                    f"剧集：{title or '-'}",
+                    f"样本：{os.path.basename(src_path.replace(chr(92), '/'))}",
+                    f"大模型判断：{verdict.reason or '预配识别词误改导致识别/整理异常'}",
+                    f"已自动撤回并加入防重写名单（{len(removed)} 条）：",
+                ]
+                lines.extend(f"- {r}" for r in removed[:4])
+                self._send_notify("媒体库守护：大模型已自动撤回误伤识别词", "\n".join(lines))
+            return {"action": "rolled_back", "removed": removed, "reason": verdict.reason}
+        return {"action": "kept", "reason": verdict.reason}
+
     @staticmethod
     def _read_custom_identifiers() -> Tuple[List[str], bool]:
         oper = _get_system_config_oper()
@@ -1313,6 +1663,11 @@ class LibraryGuard(_PluginBase):
         """运行四层实测校验；在统一锁序（_rules_lock -> _data_lock）下原子更新 CustomIdentifiers 与记录。"""
         reg_files = self._collect_regression_filenames(exclude_tmdb_id=tmdb_id, exclude_title=title, limit=200)
         with self._rules_lock:
+            if source != "manual_confirm":
+                with self._data_lock:
+                    rejected_map = self._load_rejected_managed_rules_unlocked()
+                if str(rule or "").strip() in rejected_map:
+                    return SandboxResult(passed=False, stage_failed="rejected", reason="该规则曾被撤回，已阻止重复写入"), False
             existing, is_str_fmt = self._read_custom_identifiers()
             sb = verify_custom_identifier_rule(
                 rule,
@@ -1326,6 +1681,11 @@ class LibraryGuard(_PluginBase):
                 return sb, False
 
             if auto_apply:
+                if source != "manual_confirm":
+                    with self._data_lock:
+                        rejected_map = self._load_rejected_managed_rules_unlocked()
+                    if sb.normalized_rule in rejected_map:
+                        return SandboxResult(passed=False, stage_failed="rejected", reason="该规则曾被撤回，已阻止重复写入"), False
                 updated, comment = append_managed_rule_to_list(
                     existing,
                     sb.normalized_rule,
@@ -1352,6 +1712,8 @@ class LibraryGuard(_PluginBase):
                 "status": "applied" if auto_apply else "pending",
             }
             with self._data_lock:
+                if source == "manual_confirm":
+                    self._unreject_managed_rule_unlocked(sb.normalized_rule)
                 if auto_apply:
                     ledger = self._load_list_data("rule_ledger")
                     ledger = [r for r in ledger if r.get("id") != rule_id]
@@ -1571,7 +1933,7 @@ class LibraryGuard(_PluginBase):
                     v_ledger.insert(0, v_rec)
                     self.save_data("sub_variety_ledger", v_ledger[:_MAX_RULE_HISTORY])
 
-        # B) 搜索识别词预配（仅在开启 enable_subscribe_prerule 时执行：S02+ 数字续集 / TMDB 独立季名 / 合并季偏移）
+        # B) 搜索识别词预配（开启大模型时由大模型规划要写哪些规则，再逐条过 4 层沙箱；未开启或调用异常时回退模板）
         added: List[str] = []
         if active_cfg.enable_subscribe_prerule:
             cour_est: Optional[CourOffsetEstimate] = None
@@ -1587,23 +1949,142 @@ class LibraryGuard(_PluginBase):
                     )
 
             reg_files = self._collect_regression_filenames(exclude_tmdb_id=tid, exclude_title=cn_title, limit=200)
+            review_key = f"{sub_id}:{season}"
             with self._rules_lock:
-                existing, is_str_fmt = self._read_custom_identifiers()
-                candidate_rules = build_subscription_pre_rules(
+                existing_snap, _ = self._read_custom_identifiers()
+                with self._data_lock:
+                    rejected_snap = set(self._load_rejected_managed_rules_unlocked().keys())
+                    sub_ledger_snap = self._load_list_data("sub_rule_ledger")
+                    reviewed_map = self._load_dict_data("sub_prerule_reviewed")
+
+            # 已处理过（已写入、已撤回或已由大模型明确评审跳过）的同 (sub_id, season) 不在每日巡检中重复调大模型
+            already_in_ledger = any(
+                isinstance(x, dict)
+                and int(x.get("sub_id") or 0) == sub_id
+                and int(x.get("season") or 0) == season
+                for x in sub_ledger_snap
+            )
+            already_reviewed = review_key in reviewed_map
+
+            template_rules = [
+                r
+                for r in build_subscription_pre_rules(
                     cn_title=cn_title,
                     en_title=en_title,
                     target_season=season,
                     season_air_year=season_info.air_year,
                     season_name=season_info.name,
                     cour_estimate=cour_est,
-                    existing_rules=existing,
+                    existing_rules=existing_snap,
                     regression_filenames=reg_files,
                     simulator=self._simulate_mp_rule,
                 )
-                if candidate_rules:
+                if r not in rejected_snap
+            ]
+
+            llm_planned_items: Optional[List[Tuple[str, Sequence[str]]]] = None
+            llm_declined_cleanly = False
+            needs_prerule_review = (
+                (not already_in_ledger)
+                and (not already_reviewed)
+                and (bool(template_rules) or season >= 2 or cour_est is not None)
+            )
+            if active_cfg.enable_llm and needs_prerule_review and not self._stop_event.is_set():
+                try:
+                    sys_p, user_p = build_subscription_prerule_prompt(
+                        cn_title=cn_title,
+                        en_title=en_title,
+                        tmdb_id=int(tid),
+                        target_season=season,
+                        tmdb_seasons=seasons,
+                        cour_estimate=cour_est,
+                        template_candidates=template_rules,
+                        existing_rules=existing_snap,
+                        rejected_rules=sorted(rejected_snap),
+                    )
+                    raw_plan = self._call_llm_sync(sys_p, user_p, active_cfg, tool_runtime=self._build_tool_runtime())
+                    plan = parse_subscription_prerule_response(raw_plan)
+                    if plan.parsed_ok:
+                        llm_planned_items = [(item.rule, item.positive_samples) for item in plan.rules]
+                        if not llm_planned_items:
+                            llm_declined_cleanly = True
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"[LibraryGuard] 订阅预配调用大模型失败，回退规则模板: {sanitize_secret_text(str(exc))}")
+
+            if llm_declined_cleanly:
+                with self._data_lock:
+                    cur_rev = self._load_dict_data("sub_prerule_reviewed")
+                    cur_rev[review_key] = _now_str()
+                    if len(cur_rev) > _MAX_RULE_HISTORY:
+                        cur_rev = dict(sorted(cur_rev.items(), key=lambda kv: str(kv[1]), reverse=True)[:_MAX_RULE_HISTORY])
+                    self.save_data("sub_prerule_reviewed", cur_rev)
+
+            # 同剧其他季合成负样本：防止大模型自拟规则跨季误伤同一部剧的其他季
+            same_show_other_season_files: List[str] = []
+            for other_s in seasons:
+                if other_s.season_number <= 0 or other_s.season_number == season:
+                    continue
+                oy = other_s.air_year or 2000
+                if cn_title:
+                    same_show_other_season_files.append(f"{cn_title}.S{other_s.season_number:02d}E01.{oy}.2160p.mkv")
+                if en_title and en_title != cn_title:
+                    same_show_other_season_files.append(f"{en_title}.S{other_s.season_number:02d}E01.{oy}.2160p.mkv")
+            # 同剧其他季合成负样本必须前置，避免被 verify_custom_identifier_rule 的 [:200] 切片截断
+            reg_files_for_llm = same_show_other_season_files + list(reg_files)
+            expected_year = season_info.air_year or (cour_est.cour_year if cour_est else None)
+
+            with self._rules_lock:
+                existing, is_str_fmt = self._read_custom_identifiers()
+                with self._data_lock:
+                    rejected_live = set(self._load_rejected_managed_rules_unlocked().keys())
+
+                final_rules: List[str] = []
+                if already_in_ledger and active_cfg.enable_llm:
+                    # 已有该 (sub_id, season) 记录且启用大模型时不重复机械重写（含已撤回订阅）
+                    final_rules = []
+                elif llm_planned_items is not None:
+                    template_set = set(template_rules)
+                    for r_txt, p_samples in llm_planned_items:
+                        if not r_txt or r_txt in rejected_live or r_txt in final_rules:
+                            continue
+                        if r_txt in template_set:
+                            # 模板规则已通过 build_subscription_pre_rules 四层校验，再核验当前不重复即可
+                            if r_txt not in existing:
+                                final_rules.append(r_txt)
+                            continue
+                        # 大模型自拟规则：强制年份锁定 + 严禁无 TMDB 精确依据的集数偏移 + 完整四层校验（含同剧他季负样本）
+                        lhs = r_txt.split("=>", 1)[0]
+                        if expected_year is not None and str(expected_year) not in lhs:
+                            continue
+                        has_offset_op = ">>" in r_txt
+                        if has_offset_op:
+                            if cour_est is None or cour_est.confidence != "exact" or cour_est.offset <= 0:
+                                continue
+                            exp_off = cour_est.offset
+                        else:
+                            exp_off = 0
+                        pos_tuples: List[Tuple[str, Optional[int], Optional[int]]] = []
+                        for ps in p_samples[:2]:
+                            pos_tuples.append((ps, season, None))
+                        if not pos_tuples:
+                            continue
+                        sb = verify_custom_identifier_rule(
+                            r_txt,
+                            positive_samples=pos_tuples,
+                            expected_offset=exp_off,
+                            existing_rules=list(existing) + final_rules,
+                            regression_filenames=reg_files_for_llm,
+                            simulator=self._simulate_mp_rule,
+                        )
+                        if sb.passed and sb.normalized_rule not in rejected_live:
+                            final_rules.append(sb.normalized_rule)
+                elif not already_reviewed:
+                    final_rules = [r for r in template_rules if r not in rejected_live]
+
+                if final_rules:
                     updated = list(existing)
                     prefix = f"{MANAGED_SUB_COMMENT_PREFIX} #{sub_id}]"
-                    for r in candidate_rules:
+                    for r in final_rules:
                         updated, comment = append_managed_rule_to_list(
                             updated,
                             r,
@@ -1635,6 +2116,7 @@ class LibraryGuard(_PluginBase):
                                 "rules": merged_rules,
                                 "updated_at": _now_str(),
                                 "status": "applied",
+                                "planned_by": "llm" if llm_planned_items is not None else "template",
                             }
                             ledger = [x for x in ledger if int(x.get("sub_id") or 0) != sub_id]
                             ledger.insert(0, rec)
@@ -1735,17 +2217,41 @@ class LibraryGuard(_PluginBase):
                 if hit is None or now >= hit[0]:
                     continue
                 allowed_rc = hit[1]
-                # 绝不盲目绕过集数越界与综艺内容/集数/分段拦截（保证 epformat 或识别词未生效时仍保持阻断）
+                # 综艺大模型精确放行绝不豁免跨季同路径覆写检查
+                if reason_code == "cross_year_same_season" and allowed_rc.startswith("llm_variety_"):
+                    continue
+                # 绝不盲目绕过集数越界与常规综艺拦截；仅当大模型明确放行且精确匹配单文件路径时放行
                 if reason_code == "episode_out_of_range" and allowed_rc != "episode_out_of_range":
                     continue
-                if reason_code in (
-                    "variety_extra_in_main_season",
-                    "variety_date_episode_mismatch",
-                    "variety_part_split_mismatch",
-                ):
+                if reason_code == "variety_extra_in_main_season":
+                    if path_cand == norm and allowed_rc in ("llm_variety_allow", "llm_variety_ep"):
+                        return True
+                    continue
+                if reason_code in ("variety_date_episode_mismatch", "variety_part_split_mismatch"):
+                    if path_cand == norm and allowed_rc == "llm_variety_allow":
+                        return True
                     continue
                 return True
         return False
+
+    def _mark_recently_intercepted(self, src_path: str) -> None:
+        norm = str(src_path or "").replace("\\", "/").rstrip("/")
+        if not norm:
+            return
+        now = time.monotonic()
+        with self._heal_lock:
+            for k in [k for k, exp in self._recent_intercepted_paths.items() if exp <= now]:
+                self._recent_intercepted_paths.pop(k, None)
+            self._recent_intercepted_paths[norm] = now + _INTERCEPT_DEDUP_TTL
+
+    def _is_recently_intercepted(self, src_path: str) -> bool:
+        norm = str(src_path or "").replace("\\", "/").rstrip("/")
+        if not norm:
+            return False
+        now = time.monotonic()
+        with self._heal_lock:
+            exp = self._recent_intercepted_paths.get(norm)
+            return exp is not None and now < exp
 
     def _mark_path_retransferred(self, src_path: str) -> None:
         norm = str(src_path or "").replace("\\", "/").rstrip("/")
@@ -1918,6 +2424,7 @@ class LibraryGuard(_PluginBase):
         data.cancel = True
         data.source = self.__class__.__name__
         data.reason = decision.summary
+        self._mark_recently_intercepted(src_path)
 
         # 若该文件刚执行过自愈重整仍触发拦截（例如新写入识别词或 epformat 未生效），保持阻断且不再循环调用自愈
         if self._is_path_retransferred(src_path):
@@ -2018,9 +2525,9 @@ class LibraryGuard(_PluginBase):
                 if (extra_tag_main in ("加更", "Plus") and cfg.auto_retransfer_healed)
                 else []
             )
+            routed_cnt = 0
             if s0_eps and has_scrapable_variety_plus_specials(s0_eps, season_number=meta_season) and meta_season and meta_season > 0:
                 seen_paths_v1: Set[str] = set()
-                routed_cnt = 0
                 blocked_cnt = 0
                 batch_v1 = self._drain_heal_items(dedup_key)
                 if not batch_v1 and fileitem is not None:
@@ -2094,8 +2601,109 @@ class LibraryGuard(_PluginBase):
                 else:
                     healed_msg = f"已拦截综艺非正片混入正片季（同批次 {batch_total} 个未匹配到唯一 Season 0 词条，本地文件未删除）"
             else:
-                batch_total = max(1, len(self._drain_heal_items(dedup_key)))
+                batch_v1_rem = self._drain_heal_items(dedup_key)
+                if not batch_v1_rem and fileitem is not None:
+                    batch_v1_rem = [(fileitem, src_path)]
+                batch_total = max(1, len(batch_v1_rem))
                 healed_msg = f"已拦截综艺非正片混入正片季（同批次 {batch_total} 个文件未写入正片目录，本地文件未删除）"
+
+            # 仅当规则完全未能改道任何文件（routed_cnt == 0）时，交由大模型结合 TMDB 正片与 Season 0 列表最终裁决
+            if routed_cnt == 0 and heal_status != "healed" and cfg.enable_llm and not self._stop_event.is_set():
+                try:
+                    s0_all = s0_eps or self._get_tmdb_episodes_cached(tmdb_id, 0)
+                    sys_v, user_v = build_variety_intercept_prompt(
+                        src_path=src_path,
+                        title=title,
+                        tmdb_id=tmdb_id,
+                        meta_season=meta_season,
+                        meta_begin_episode=meta_begin_episode,
+                        intercept_reason=intercept_reason,
+                        reason_code=reason_code,
+                        season_episodes=season_episodes,
+                        s0_episodes=s0_all,
+                    )
+                    v_res = parse_variety_intercept_response(
+                        self._call_llm_sync(sys_v, user_v, cfg, tool_runtime=self._build_tool_runtime())
+                    )
+                    if v_res.confidence == "high" and cfg.auto_retransfer_healed and fileitem is not None:
+                        s0_ep_nums = {e.episode_number for e in s0_all}
+                        if (
+                            v_res.verdict == "route_season0"
+                            and v_res.target_episode is not None
+                            and bool(s0_ep_nums)
+                            and v_res.target_episode in s0_ep_nums
+                        ):
+                            ok_llm, det_llm = self._trigger_safe_retransfer(
+                                fileitem=fileitem,
+                                src_path=src_path,
+                                tmdb_id=tmdb_id,
+                                target_season=0,
+                                allow_season=0,
+                                target_episode=v_res.target_episode,
+                                target_part="",
+                                target_storage=target_storage,
+                                transfer_type=safe_mode,
+                                reason_code="llm_variety_s0",
+                            )
+                            if ok_llm:
+                                heal_status = "healed"
+                                healed_msg = f"大模型核验为可刮削特别篇/加更，已改道入库至 S00E{v_res.target_episode:02d}（{v_res.reason or safe_mode}）"
+                            else:
+                                healed_msg = f"大模型建议改道 S00E{v_res.target_episode:02d} 但重整失败：{det_llm}"
+                        elif (
+                            v_res.verdict == "allow_main_season"
+                            and v_res.target_season is not None
+                            and v_res.target_season in valid_seasons
+                        ):
+                            ok_llm, det_llm = self._trigger_safe_retransfer(
+                                fileitem=fileitem,
+                                src_path=src_path,
+                                tmdb_id=tmdb_id,
+                                target_season=v_res.target_season,
+                                allow_season=v_res.target_season,
+                                target_episode=v_res.target_episode,
+                                target_part=v_res.target_part,
+                                target_storage=target_storage,
+                                transfer_type=safe_mode,
+                                reason_code="llm_variety_allow",
+                            )
+                            if ok_llm:
+                                heal_status = "healed"
+                                healed_msg = f"大模型核验为正片（非误入衍生），已放行并重整入库至第 {v_res.target_season} 季（{v_res.reason or safe_mode}）"
+                            else:
+                                healed_msg = f"大模型判定为正片但重整失败：{det_llm}"
+                        elif (
+                            v_res.verdict == "retransfer_episode"
+                            and v_res.target_season is not None
+                            and v_res.target_season in valid_seasons
+                            and v_res.target_episode is not None
+                        ):
+                            ok_llm, det_llm = self._trigger_safe_retransfer(
+                                fileitem=fileitem,
+                                src_path=src_path,
+                                tmdb_id=tmdb_id,
+                                target_season=v_res.target_season,
+                                allow_season=v_res.target_season,
+                                target_episode=v_res.target_episode,
+                                target_part=v_res.target_part,
+                                target_storage=target_storage,
+                                transfer_type=safe_mode,
+                                reason_code="llm_variety_ep",
+                            )
+                            if ok_llm:
+                                heal_status = "healed"
+                                healed_msg = (
+                                    f"大模型已对齐为 S{v_res.target_season:02d}E{v_res.target_episode:02d}"
+                                    f"{(' ' + v_res.target_part) if v_res.target_part else ''} 并重整入库（{v_res.reason or safe_mode}）"
+                                )
+                            else:
+                                healed_msg = f"大模型建议按集重整但提交失败：{det_llm}"
+                    elif v_res.verdict == "keep_blocked" and v_res.reason:
+                        healed_msg = f"大模型确认属非正片，保持拦截未写入正片目录（{v_res.reason}）"
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"[LibraryGuard] 综艺非正片拦截大模型复核失败: {sanitize_secret_text(str(exc))}")
+                finally:
+                    self._try_finish_heal_batch(dedup_key, release_dedup=(heal_status == "healed"))
 
             with self._data_lock:
                 cur = self._load_list_data("intercepted_transfers")
@@ -2212,6 +2820,53 @@ class LibraryGuard(_PluginBase):
                 healed_msg = f"已按 TMDB 综艺策略自动修正集号/分段并重整 {ok_cnt}/{batch_total} 个文件（{safe_mode}，未删源文件）"
             else:
                 healed_msg = f"尝试按 TMDB 综艺策略重整失败：{last_err or '未匹配到明确目标集号'}"
+                if cfg.enable_llm and fileitem is not None and not self._stop_event.is_set():
+                    try:
+                        sys_v2, user_v2 = build_variety_intercept_prompt(
+                            src_path=src_path,
+                            title=title,
+                            tmdb_id=tmdb_id,
+                            meta_season=meta_season,
+                            meta_begin_episode=meta_begin_episode,
+                            intercept_reason=intercept_reason,
+                            reason_code=reason_code,
+                            season_episodes=season_episodes,
+                            s0_episodes=self._get_tmdb_episodes_cached(tmdb_id, 0),
+                        )
+                        v2_res = parse_variety_intercept_response(
+                            self._call_llm_sync(sys_v2, user_v2, cfg, tool_runtime=self._build_tool_runtime())
+                        )
+                        v2_can_run = (
+                            v2_res.confidence == "high"
+                            and v2_res.target_season is not None
+                            and v2_res.target_season in valid_seasons
+                            and (
+                                (v2_res.verdict == "retransfer_episode" and v2_res.target_episode is not None)
+                                or v2_res.verdict == "allow_main_season"
+                            )
+                        )
+                        if v2_can_run:
+                            v2_rc = "llm_variety_allow" if v2_res.verdict == "allow_main_season" else "llm_variety_ep"
+                            ok_v2, det_v2 = self._trigger_safe_retransfer(
+                                fileitem=fileitem,
+                                src_path=src_path,
+                                tmdb_id=tmdb_id,
+                                target_season=v2_res.target_season,
+                                allow_season=v2_res.target_season,
+                                target_episode=v2_res.target_episode,
+                                target_part=v2_res.target_part,
+                                target_storage=target_storage,
+                                transfer_type=safe_mode,
+                                reason_code=v2_rc,
+                            )
+                            if ok_v2:
+                                heal_status = "healed"
+                                healed_msg = f"大模型已解析综艺集号/分段并重整入库（{v2_res.reason or safe_mode}）"
+                                self._try_finish_heal_batch(dedup_key, release_dedup=True)
+                            else:
+                                healed_msg = f"大模型解析完成但重整失败：{det_v2}"
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(f"[LibraryGuard] 综艺日期/分段拦截大模型复核失败: {sanitize_secret_text(str(exc))}")
 
             with self._data_lock:
                 cur = self._load_list_data("intercepted_transfers")
@@ -2248,8 +2903,10 @@ class LibraryGuard(_PluginBase):
             if pilot is not None:
                 variety_hint = {"pilot_offset": pilot[0], "note": pilot[1]}
 
+        managed_rule_impacts: List[Dict[str, Any]] = []
         verdict = DownloadVerdict(verdict="uncertain", confidence="low", reason=intercept_reason)
         if cfg.enable_llm:
+            managed_rule_impacts = self._inspect_managed_rule_impacts(src_path)
             try:
                 sys_p, user_p = build_transfer_intercept_prompt(
                     src_path=src_path,
@@ -2262,6 +2919,7 @@ class LibraryGuard(_PluginBase):
                     cour_estimate=cour_est,
                     is_variety=is_variety,
                     variety_hint=variety_hint,
+                    managed_rule_impacts=managed_rule_impacts,
                 )
                 raw = self._call_llm_sync(sys_p, user_p, cfg, tool_runtime=self._build_tool_runtime())
                 verdict = parse_download_verdict_response(raw)
@@ -2323,8 +2981,48 @@ class LibraryGuard(_PluginBase):
 
             return ok_total, max(1, attempted_total), last_error
 
-        # 路径 1：单集/少数文件拼写错标（如 S05E11 / S05E13）-> 批量按正确季号重整，不污染全局识别词
+        # 路径 0：大模型判定插件托管识别词误伤 -> 精准撤回肇事规则并加入防重写名单，按撤回后的正确季号安全重整
+        matched_rule_set = {str(x.get("rule") or "").strip() for x in managed_rule_impacts if x.get("rule")}
+        valid_rb_rules = [r for r in verdict.rollback_rules if r in matched_rule_set]
         if (
+            verdict.verdict == "rollback_managed_rule"
+            and verdict.confidence == "high"
+            and valid_rb_rules
+        ):
+            removed_rules = self._rollback_managed_rules(
+                valid_rb_rules,
+                by="llm",
+                reason=verdict.reason or intercept_reason,
+            )
+            if removed_rules:
+                heal_status = "rule_rolled_back"
+                healed_msg = (
+                    f"大模型判定预配识别词误伤，已自动撤回 {len(removed_rules)} 条并加入防重写名单"
+                    + (f"（{verdict.reason}）" if verdict.reason else "")
+                )
+                re_season = verdict.target_season
+                if re_season is None:
+                    for imp in managed_rule_impacts:
+                        if imp.get("rule") in removed_rules and isinstance(imp.get("without_rule_season"), int):
+                            re_season = int(imp["without_rule_season"])
+                            break
+                if cfg.auto_retransfer_healed and re_season is not None and re_season in valid_seasons:
+                    ok_cnt, batch_total, last_err = _retransfer_batch_until_empty(
+                        manual_season=None,
+                        allow_season=re_season,
+                    )
+                    if ok_cnt > 0:
+                        heal_status = "healed"
+                        healed_msg += f"；已重新整理 {ok_cnt}/{batch_total} 个文件（{safe_mode}）"
+                    else:
+                        healed_msg += f"；自动重整未触发：{last_err}"
+                else:
+                    batch_total = max(1, len(self._drain_heal_items(dedup_key)))
+            else:
+                batch_total = max(1, len(self._drain_heal_items(dedup_key)))
+
+        # 路径 1：单集/少数文件拼写错标（如 S05E11 / S05E13）-> 批量按正确季号重整，不污染全局识别词
+        elif (
             verdict.verdict == "single_file_retransfer"
             and verdict.confidence == "high"
             and verdict.target_season is not None
@@ -2581,7 +3279,9 @@ class LibraryGuard(_PluginBase):
         if not decision.reject_overwrite:
             return
         # 自愈放行清单只可豁免跨年错季覆写，绝不允许绕过画质降级或综艺非正片/分段覆盖保护
-        if decision.reason_code == "cross_year_same_season" and self._is_self_heal_allowed(src_path, meta_season):
+        if decision.reason_code == "cross_year_same_season" and self._is_self_heal_allowed(
+            src_path, meta_season, reason_code="cross_year_same_season"
+        ):
             return
 
         data.overwrite = False
@@ -2621,6 +3321,21 @@ class LibraryGuard(_PluginBase):
                 f"原库源片：{os.path.basename(existing_src.replace(chr(92), '/'))}\n"
                 f"被拦新片：{os.path.basename(src_path.replace(chr(92), '/'))}\n"
                 f"库内原文件未受影响，本地种子文件未删除。",
+            )
+
+        # 跨季同季覆写冲突时，异步核查是否为插件托管识别词误改导致，全权交由大模型裁决是否撤回
+        if decision.reason_code == "cross_year_same_season" and cfg.enable_llm:
+            self._submit_bg_task(
+                f"rb_ow:{_short_id(src_dir)}:{tid or 0}",
+                lambda: self._review_managed_rule_on_anomaly(
+                    event_scene="跨季同路径覆写冲突",
+                    src_path=src_path,
+                    title=title,
+                    tmdb_id=tid,
+                    error_reason=decision.summary,
+                    existing_src_hint=existing_src,
+                    cfg=cfg,
+                ),
             )
 
     # ------------------------------------------------------------------
@@ -2870,9 +3585,9 @@ class LibraryGuard(_PluginBase):
 
     @_register_optional_event(_EVENT_TRANSFER_FAILED)
     def handle_transfer_failed(self, event: Event) -> None:
-        """记录整理失败的综艺视频文件样本，供缺集自诊与自学习分析。"""
+        """监听整理失败：采集综艺样本，并在开启大模型时异步复核是否由插件托管识别词误改导致失败。"""
         cfg = self._snapshot_config()
-        if not cfg.enabled or not cfg.enable_variety_learning or self._stop_event.is_set():
+        if not cfg.enabled or self._stop_event.is_set():
             return
         if not event or not event.event_data:
             return
@@ -2894,15 +3609,44 @@ class LibraryGuard(_PluginBase):
                 "media_id": _field_of(mediainfo, "media_id"),
             }
         )
-        if not self._is_variety_fast_no_io(tid, mediainfo=mediainfo):
-            return
         title = str(_field_of(mediainfo, "title") or _field_of(meta, "name") or "").strip()
         fail_msg = str(
             _field_of(transferinfo, "message")
             or _field_of(data, "message")
             or _field_of(data, "errmsg")
             or ""
-        ).strip()[:120]
+        ).strip()[:160]
+
+        # 1) 托管识别词反向矫正：排除明显的网络/存储上传重试报错与本插件刚发出的整理拦截（防双触发与逐集刷屏）
+        is_self_intercepted = self._is_recently_intercepted(src_path) or any(
+            kw in fail_msg for kw in ("媒体库守护", "拒绝画质降级", "禁止覆写", "非正片", "准备归入第", "超出 TMDB")
+        )
+        is_pure_io_err = (
+            is_rate_limit_error(fail_msg)
+            or "整理操作多次失败" in fail_msg
+            or ("上传" in fail_msg and "失败" in fail_msg)
+        )
+        if cfg.enable_transfer_guard and cfg.enable_llm and not is_self_intercepted and not is_pure_io_err:
+            src_dir = os.path.dirname(src_path.replace("\\", "/")) or src_path
+            rb_dedup_key = f"rb_tf:{_short_id(src_dir)}:{tid or 0}"
+            if self._claim_intercept_dedup(rb_dedup_key):
+                self._submit_bg_task(
+                    rb_dedup_key,
+                    lambda: self._review_managed_rule_on_anomaly(
+                        event_scene="整理失败",
+                        src_path=src_path,
+                        title=title,
+                        tmdb_id=tid,
+                        error_reason=fail_msg or "整理失败",
+                        cfg=cfg,
+                    ),
+                )
+
+        # 2) 综艺缺集自诊与自学习样本采集
+        if not cfg.enable_variety_learning:
+            return
+        if not self._is_variety_fast_no_io(tid, mediainfo=mediainfo):
+            return
         obs = [
             {
                 "source": "transfer_failed",
@@ -2911,7 +3655,7 @@ class LibraryGuard(_PluginBase):
                 "season": parse_season_number(_field_of(meta, "begin_season")),
                 "episodes": [],
                 "torrent_title": base,
-                "subtitle": fail_msg,
+                "subtitle": fail_msg[:120],
                 "inner_files": [base],
                 "release_group": extract_release_group(base),
                 "matched_known_extra": "",
@@ -3073,10 +3817,44 @@ class LibraryGuard(_PluginBase):
                     torrent_year=torrent_year,
                 )
 
-        verdict = self._resolve_download_verdict(candidate, signals, tmdb_seasons, cour_est, active_cfg)
+        managed_rule_impacts: List[Dict[str, Any]] = (
+            self._inspect_managed_rule_impacts(candidate.torrent_title) if active_cfg.enable_llm else []
+        )
+        verdict = self._resolve_download_verdict(
+            candidate,
+            signals,
+            tmdb_seasons,
+            cour_est,
+            active_cfg,
+            managed_rule_impacts=managed_rule_impacts,
+        )
 
         if verdict.verdict == "ok":
             return {"action": "ok", "verdict": verdict.verdict, "reason": verdict.reason}
+
+        matched_dl_rules = {str(x.get("rule") or "").strip() for x in managed_rule_impacts if x.get("rule")}
+        valid_dl_rb = [r for r in verdict.rollback_rules if r in matched_dl_rules]
+        if (
+            verdict.verdict == "rollback_managed_rule"
+            and verdict.confidence == "high"
+            and valid_dl_rb
+        ):
+            removed_dl = self._rollback_managed_rules(
+                valid_dl_rb,
+                by="llm",
+                reason=verdict.reason or "; ".join(s.summary for s in signals),
+            )
+            if removed_dl:
+                if active_cfg.notify:
+                    lines = [
+                        f"剧集：{candidate.media_title or candidate.torrent_title}",
+                        f"种子：{candidate.torrent_title}",
+                        f"大模型判断：{verdict.reason or '预配识别词误改导致下载识别异常'}",
+                        f"已自动撤回并加入防重写名单（{len(removed_dl)} 条）：",
+                    ]
+                    lines.extend(f"- {r}" for r in removed_dl[:4])
+                    self._send_notify("媒体库守护：大模型已自动撤回误伤识别词", "\n".join(lines))
+                return {"action": "rule_rolled_back", "removed": removed_dl, "reason": verdict.reason}
 
         if verdict.verdict in ("offset_rule", "season_rewrite_rule") and verdict.confidence in ("high", "medium"):
             target_season = verdict.target_season
@@ -3220,19 +3998,19 @@ class LibraryGuard(_PluginBase):
         tmdb_seasons: Sequence[TmdbSeasonInfo],
         cour_est: Optional[CourOffsetEstimate],
         cfg: GuardConfig,
+        *,
+        managed_rule_impacts: Optional[Sequence[Dict[str, Any]]] = None,
     ) -> DownloadVerdict:
-        # 综艺非正片主标题强命中时无需消耗大模型，确定性判定为 wrong_match；仅副标题提及则交由大模型/提醒复核
-        for s in signals:
-            if s.code == "variety_non_main_content" and not s.details.get("subtitle_only"):
-                return DownloadVerdict(
-                    verdict="wrong_match",
-                    confidence="high",
-                    reason=s.summary,
-                )
-
+        # 开启大模型时不再因“省调用”跳过综艺非正片核验，全部交由大模型结合只读工具裁决防误杀
         if cfg.enable_llm:
             try:
-                sys_p, user_p = build_download_verdict_prompt(candidate, signals, tmdb_seasons, cour_est)
+                sys_p, user_p = build_download_verdict_prompt(
+                    candidate,
+                    signals,
+                    tmdb_seasons,
+                    cour_est,
+                    managed_rule_impacts=managed_rule_impacts,
+                )
                 runtime = self._build_tool_runtime(
                     download_hash=candidate.download_hash,
                     downloader=candidate.downloader,
@@ -3241,6 +4019,15 @@ class LibraryGuard(_PluginBase):
                 return parse_download_verdict_response(raw)
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[LibraryGuard] 下载预检调用大模型失败，回退规则判断: {sanitize_secret_text(str(exc))}")
+
+        # 仅在未开启大模型或大模型调用异常时使用规则兜底
+        for s in signals:
+            if s.code == "variety_non_main_content" and not s.details.get("subtitle_only"):
+                return DownloadVerdict(
+                    verdict="wrong_match",
+                    confidence="high",
+                    reason=s.summary,
+                )
 
         if cour_est is not None and cour_est.confidence == "exact":
             return DownloadVerdict(
@@ -3555,13 +4342,19 @@ class LibraryGuard(_PluginBase):
                 enable_variety_audit=cfg.enable_variety_guard,
                 extra_learned_tokens=self._get_active_learned_tokens() if cfg.enable_variety_guard else (),
             )
+            with self._data_lock:
+                dismissed_early = set(str(x) for x in (self.get_data("dismissed_findings") or []))
+
             cross_records: List[Dict[str, Any]] = []
+            audit_llm_failed = False
             for f in raw_cross_findings:
                 if self._stop_event.is_set():
                     break
+                if f.finding_id in dismissed_early:
+                    continue
                 ai_note = ""
                 is_confirmed = True
-                if cfg.enable_llm and f.kind == "multi_year_same_season" and f.tmdb_id in tmdb_seasons_map:
+                if cfg.enable_llm and not audit_llm_failed and f.kind == "multi_year_same_season" and f.tmdb_id in tmdb_seasons_map:
                     try:
                         sys_p, user_p = build_transfer_anomaly_prompt(
                             title=f.title,
@@ -3574,11 +4367,38 @@ class LibraryGuard(_PluginBase):
                         v = parse_transfer_anomaly_response(
                             self._call_llm_sync(sys_p, user_p, cfg, tool_runtime=self._build_tool_runtime())
                         )
-                        ai_note = v.reason
-                        if not v.is_real_misroute and v.confidence == "high":
-                            is_confirmed = False
+                        if v.parsed_ok:
+                            if not v.is_real_misroute and v.confidence == "high":
+                                is_confirmed = False
+                            elif v.is_real_misroute and v.reason:
+                                ai_note = v.reason
                     except Exception as exc:  # noqa: BLE001
+                        audit_llm_failed = True
                         logger.warning(f"[LibraryGuard] 跨季异常大模型复核失败 ({f.title}): {sanitize_secret_text(str(exc))}")
+                elif cfg.enable_llm and not audit_llm_failed and f.kind == "variety_extra_in_main_season":
+                    try:
+                        v_eps = self._get_tmdb_episodes_cached(f.tmdb_id, f.season) if (f.tmdb_id and f.season is not None) else []
+                        sys_p, user_p = build_audit_finding_verify_prompt(
+                            kind=f.kind,
+                            title=f.title,
+                            tmdb_id=f.tmdb_id,
+                            season=f.season,
+                            summary=f.summary,
+                            sample_paths=f.sample_paths,
+                            tmdb_seasons=tmdb_seasons_map.get(f.tmdb_id, ()),
+                            season_episodes=v_eps,
+                        )
+                        av = parse_audit_finding_verify_response(
+                            self._call_llm_sync(sys_p, user_p, cfg, tool_runtime=self._build_tool_runtime())
+                        )
+                        if av.parsed_ok:
+                            if not av.is_real_issue and av.confidence == "high":
+                                is_confirmed = False
+                            elif av.is_real_issue and av.reason:
+                                ai_note = av.reason
+                    except Exception as exc:  # noqa: BLE001
+                        audit_llm_failed = True
+                        logger.warning(f"[LibraryGuard] 存量综艺非正片巡检大模型复核失败 ({f.title}): {sanitize_secret_text(str(exc))}")
                 if not is_confirmed:
                     continue
                 cross_records.append(
@@ -3984,6 +4804,26 @@ class LibraryGuard(_PluginBase):
                     llm_failed = True
                     logger.warning(f"[LibraryGuard] 综艺自学习调用大模型失败: {sanitize_secret_text(str(exc))}")
 
+            # 1b) 开启大模型时，所有候选词（含规则聚类词与大模型初提词）均必须过「大模型语义终审」，失败/异常时宁漏勿错不入库
+            if cfg.enable_llm and candidates and not self._stop_event.is_set():
+                if llm_failed:
+                    candidates = []
+                else:
+                    try:
+                        sys_rev, user_rev = build_variety_token_review_prompt(
+                            candidates,
+                            show_titles=all_show_titles,
+                            existing_learned=active_learned,
+                            whitelist=whitelist,
+                        )
+                        raw_rev = self._call_llm_sync(sys_rev, user_rev, cfg)
+                        approved_cands = parse_variety_token_review_response(raw_rev, candidates)
+                        candidates = approved_cands if approved_cands is not None else []
+                    except Exception as exc:  # noqa: BLE001
+                        llm_failed = True
+                        candidates = []
+                        logger.warning(f"[LibraryGuard] 综艺候选词大模型语义终审失败（本轮不写入未审词条）: {sanitize_secret_text(str(exc))}")
+
             newly_learned: List[Dict[str, Any]] = []
             rejected_notes: List[str] = []
             working_existing = list(active_learned)
@@ -4082,14 +4922,9 @@ class LibraryGuard(_PluginBase):
                 show_obs = [o for o in observations if int(o.get("tmdb_id") or 0) == ov.tmdb_id][:12]
                 season_eps = v_eps_by_key.get((ov.tmdb_id, ov.season)) or []
 
-                diag = diagnose_overdue_variety_deterministic(
-                    ov,
-                    sub_exclude=sub_ex,
-                    observations=show_obs,
-                    log_lines=log_lines,
-                    season_episodes=season_eps,
-                )
-                if diag is None and cfg.enable_llm and not llm_failed and (log_lines or show_obs):
+                diag: Optional[Any] = None
+                llm_diag_decided = False
+                if cfg.enable_llm and not llm_failed and (log_lines or show_obs):
                     try:
                         sys_p, user_p = build_variety_missing_diag_prompt(
                             ov,
@@ -4099,15 +4934,24 @@ class LibraryGuard(_PluginBase):
                             season_episodes=season_eps,
                         )
                         raw_d = self._call_llm_sync(sys_p, user_p, cfg)
-                        diag = parse_variety_missing_diag_response(
+                        diag, parsed_ok = parse_variety_missing_diag_response_ex(
                             raw_d,
                             ov,
                             log_sample_count=len(log_lines),
                             obs_sample_count=len(show_obs),
                         )
+                        llm_diag_decided = parsed_ok
                     except Exception as exc:  # noqa: BLE001
                         llm_failed = True
                         logger.warning(f"[LibraryGuard] 综艺缺集自诊大模型失败 ({ov.title}): {sanitize_secret_text(str(exc))}")
+                if not llm_diag_decided:
+                    diag = diagnose_overdue_variety_deterministic(
+                        ov,
+                        sub_exclude=sub_ex,
+                        observations=show_obs,
+                        log_lines=log_lines,
+                        season_episodes=season_eps,
+                    )
                 if diag is not None:
                     diag_records.append(
                         {
@@ -5276,6 +6120,8 @@ class LibraryGuard(_PluginBase):
                     target = next((r for r in ledger if int(r.get("sub_id") or 0) == sid), None)
                 if target is None:
                     return self._api_response(False, f"未找到订阅 #{sid} 的预配识别词记录")
+                if target.get("status") != "applied":
+                    return self._api_response(True, f"订阅 #{sid} 的预配识别词已撤回，无需重复操作", data={"sub_id": sid, "removed": 0})
 
                 recorded_rules = [str(x).strip() for x in (target.get("rules") or []) if str(x or "").strip()]
                 existing, is_str_fmt = self._read_custom_identifiers()
@@ -5293,8 +6139,14 @@ class LibraryGuard(_PluginBase):
                     for r in cur_ledger:
                         if int(r.get("sub_id") or 0) == sid:
                             r["status"] = "rolled_back"
+                            r["rolled_back_by"] = "manual"
                             r["rolled_back_at"] = _now_str()
                     self.save_data("sub_rule_ledger", cur_ledger)
+                    self._record_rejected_managed_rules_unlocked(
+                        recorded_rules,
+                        by="manual",
+                        reason=f"用户手动撤回订阅 #{sid} 预配识别词",
+                    )
         except Exception as exc:  # noqa: BLE001
             return self._api_response(False, f"撤回订阅 #{sid} 预配识别词失败：{sanitize_secret_text(str(exc))}")
 
@@ -5500,6 +6352,8 @@ class LibraryGuard(_PluginBase):
                     target = next((r for r in ledger if str(r.get("id") or "") == rid), None)
                 if target is None:
                     return self._api_response(False, "未找到对应的已写入规则记录")
+                if target.get("status") != "applied":
+                    return self._api_response(True, "该识别词记录已撤回，无需重复操作", data={"id": rid, "removed": False})
 
                 rule_text = str(target.get("rule") or "").strip()
                 existing, is_str_fmt = self._read_custom_identifiers()
@@ -5512,8 +6366,15 @@ class LibraryGuard(_PluginBase):
                     for r in cur_ledger:
                         if str(r.get("id") or "") == rid:
                             r["status"] = "rolled_back"
+                            r["rolled_back_by"] = "manual"
                             r["rolled_back_at"] = _now_str()
                     self.save_data("rule_ledger", cur_ledger)
+                    if rule_text:
+                        self._record_rejected_managed_rules_unlocked(
+                            [rule_text],
+                            by="manual",
+                            reason="用户手动撤回托管识别词",
+                        )
         except Exception as exc:  # noqa: BLE001
             return self._api_response(False, f"撤回识别词失败：{sanitize_secret_text(str(exc))}")
 
@@ -6301,13 +7162,18 @@ class LibraryGuard(_PluginBase):
                 sid = int(r.get("sub_id") or 0)
                 is_active = r.get("status") == "applied"
                 rules_txt = " ; ".join(r.get("rules") or [])
+                rb_count = len(r.get("rolled_back_rules") or [])
+                if is_active:
+                    st_text = f"生效中（大模型已撤回 {rb_count} 条）" if (rb_count and r.get("rolled_back_by") == "llm") else "生效中"
+                else:
+                    st_text = "大模型已撤回" if r.get("rolled_back_by") == "llm" else "已撤回"
                 sr_rows.append(
                     {
                         "component": "tr",
                         "content": [
                             {"component": "td", "text": f"{r.get('title') or '-'} S{int(r.get('season') or 0):02d} (#{sid})"},
                             {"component": "td", "text": rules_txt[:140]},
-                            {"component": "td", "text": "生效中" if is_active else "已撤回"},
+                            {"component": "td", "text": st_text},
                             {
                                 "component": "td",
                                 "content": [
@@ -6446,7 +7312,14 @@ class LibraryGuard(_PluginBase):
                         "content": [
                             {"component": "td", "text": str(r.get("title") or "-")},
                             {"component": "td", "text": str(r.get("rule") or "")},
-                            {"component": "td", "text": "生效中" if is_active else "已撤回"},
+                            {
+                                "component": "td",
+                                "text": (
+                                    "生效中"
+                                    if is_active
+                                    else ("大模型已撤回" if r.get("rolled_back_by") == "llm" else "已撤回")
+                                ),
+                            },
                             {
                                 "component": "td",
                                 "content": [

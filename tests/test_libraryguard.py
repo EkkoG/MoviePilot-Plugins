@@ -4290,6 +4290,797 @@ def test_v231_cold_audit_regressions_recovery_aliases_ordering_and_restart():
         assert plugin.get_data("transfer_retry_storage_backoff") == {}
 
 
+def test_v240_llm_parsers_and_managed_rule_rollback_and_blocklist():
+    # 1. 新增大模型响应解析器全覆盖
+    dv = llm_reviewer.parse_download_verdict_response(
+        '{"verdict": "rollback_managed_rule", "confidence": "high", "target_season": 1, '
+        '"rollback_rules": ["虎啸龙吟(?=.*2017) => 大军师司马懿.S02"], "reason": "误伤同年份第一季"}'
+    )
+    assert dv.verdict == "rollback_managed_rule" and dv.confidence == "high"
+    assert dv.rollback_rules == ("虎啸龙吟(?=.*2017) => 大军师司马懿.S02",)
+    assert dv.target_season == 1
+
+    rv = llm_reviewer.parse_rule_rollback_response(
+        '{"should_rollback": true, "confidence": "high", "rollback_rules": ["R1"], "target_season": 1, "reason": "改坏了"}'
+    )
+    assert rv.should_rollback is True and rv.rollback_rules == ("R1",)
+
+    sp = llm_reviewer.parse_subscription_prerule_response(
+        '{"rules": [{"rule": "测试剧2(?=.*2026) => 测试剧.S02", "positive_samples": ["测试剧2.2026.E01.mkv"], "reason": "数字续集"}], "skip_reason": ""}'
+    )
+    assert len(sp.rules) == 1 and sp.rules[0].positive_samples == ("测试剧2.2026.E01.mkv",)
+
+    vv = llm_reviewer.parse_variety_intercept_response(
+        '{"verdict": "route_season0", "confidence": "high", "target_season": 0, "target_episode": 7, "target_part": "Part2", "reason": "对应特别篇"}'
+    )
+    assert vv.verdict == "route_season0" and vv.target_season == 0 and vv.target_episode == 7 and vv.target_part == "Part2"
+
+    av = llm_reviewer.parse_audit_finding_verify_response('{"is_real_issue": false, "confidence": "high", "reason": "正片标题碰巧含关键词"}')
+    assert av.is_real_issue is False and av.confidence == "high"
+
+    # 2. 精准手术式撤回托管识别词（4 条中只撤 1 条，其余 3 条保持生效；绝不删用户手写规则；写入永久防重写名单）
+    mod, PluginCls, _FakeEvent, _FakeMSH = _load_plugin_class()
+    plugin = PluginCls()
+    plugin.init_plugin({"enabled": True, "enable_llm": True, "enable_transfer_guard": True, "notify": False})
+
+    user_rule = "UserHandWritten => KeepMe"
+    bad_rule = r"大军师司马懿[\s._-]*2(?![0-9A-Za-z]|\.[01](?![0-9]))(?![.\s_-]*S\d)(?=.*2017) => 大军师司马懿.S02"
+    good_rule = r"虎啸龙吟(?!.*S\d{1,2})(?=.*2017) => 大军师司马懿.S02"
+    custom_store = [user_rule, f"# [LibraryGuard:sub #790] 大军师司马懿 S02 (2026-12-30)", bad_rule, good_rule]
+
+    plugin.save_data(
+        "sub_rule_ledger",
+        [
+            {
+                "sub_id": 790,
+                "title": "大军师司马懿",
+                "season": 2,
+                "tmdb_id": 72311,
+                "rules": [bad_rule, good_rule],
+                "status": "applied",
+            }
+        ],
+    )
+
+    with (
+        patch.object(plugin, "_read_custom_identifiers", side_effect=lambda: (list(custom_store), False)),
+        patch.object(plugin, "_write_custom_identifiers", side_effect=lambda rules, as_str=False: (custom_store.clear(), custom_store.extend(rules))),
+    ):
+        # 试图撤回用户手写规则 + 坏托管规则 -> 只能撤回 bad_rule，user_rule 和 good_rule 完好无损
+        removed = plugin._rollback_managed_rules([user_rule, bad_rule], by="llm", reason="误伤同年份剧集")
+        assert removed == [bad_rule]
+        assert user_rule in custom_store
+        assert good_rule in custom_store
+        assert bad_rule not in custom_store
+
+        sub_ledger = plugin.get_data("sub_rule_ledger") or []
+        assert sub_ledger[0]["status"] == "applied"
+        assert sub_ledger[0]["rules"] == [good_rule]
+        assert sub_ledger[0]["rolled_back_rules"] == [bad_rule]
+        assert sub_ledger[0]["rolled_back_by"] == "llm"
+
+        rejected = plugin.get_data("rejected_managed_rules") or {}
+        assert bad_rule in rejected and rejected[bad_rule]["by"] == "llm"
+
+        # 永久防重写：_validate_and_commit_rule 自动写入被拒；手动确认（manual_confirm）可解除
+        sb_rej, app_rej = plugin._validate_and_commit_rule(
+            rule=bad_rule,
+            title="大军师司马懿",
+            tmdb_id=72311,
+            positive_samples=[("大军师司马懿2.2017.E01.mkv", 2, 1)],
+            expected_offset=None,
+            reason="retry",
+            auto_apply=True,
+            source="download_guard",
+        )
+        assert sb_rej.passed is False and sb_rej.stage_failed == "rejected" and app_rej is False
+
+    # 3. 详情页展示“生效中（大模型已撤回 1 条）”
+    page_ui = json.dumps(plugin.get_page(), ensure_ascii=False)
+    assert "大模型已撤回 1 条" in page_ui
+
+
+def test_v240_llm_first_prerule_intercept_rollback_and_variety_audit():
+    mod, PluginCls, FakeEvent, _FakeMSH = _load_plugin_class()
+    plugin = PluginCls()
+    plugin.init_plugin(
+        {
+            "enabled": True,
+            "enable_llm": True,
+            "enable_subscribe_prerule": True,
+            "enable_transfer_guard": True,
+            "enable_variety_guard": True,
+            "enable_variety_learning": True,
+            "auto_retransfer_healed": True,
+            "auto_apply_rules": True,
+            "notify": False,
+        }
+    )
+
+    # 1. 模块 A：订阅预配交由大模型裁决（大模型舍弃冗余英文词，仅保留中文独立季名规则）
+    seasons_sima = [
+        guard_rules.TmdbSeasonInfo(season_number=1, episode_count=42, air_year=2017, name="军师联盟"),
+        guard_rules.TmdbSeasonInfo(season_number=2, episode_count=44, air_year=2017, name="虎啸龙吟"),
+    ]
+    custom_store: list[str] = []
+    sub_sima = {
+        "id": 790,
+        "name": "大军师司马懿",
+        "type": "电视剧",
+        "season": 2,
+        "state": "R",
+        "media_source": "themoviedb",
+        "media_id": "72311",
+    }
+    chosen_rule = r"虎啸龙吟(?!.*S\d{1,2})(?=.*2017) => 大军师司马懿.S02"
+    llm_plan_json = json.dumps(
+        {
+            "rules": [
+                {
+                    "rule": chosen_rule,
+                    "positive_samples": ["虎啸龙吟.2017.E01.2160p.mkv"],
+                    "reason": "只保留中文独立季名规则，避免同年两季撞车与冗长英文词",
+                }
+            ],
+            "skip_reason": "",
+        },
+        ensure_ascii=False,
+    )
+    with (
+        patch.object(plugin, "_get_tmdb_seasons_cached", return_value=seasons_sima),
+        patch.object(plugin, "_fetch_tmdb_tv_info", return_value={"name": "大军师司马懿", "original_name": "Sima Yi: Growling Tiger, Roaring Dragon", "genres": []}),
+        patch.object(plugin, "_collect_regression_filenames", return_value=[]),
+        patch.object(plugin, "_read_custom_identifiers", side_effect=lambda: (list(custom_store), False)),
+        patch.object(plugin, "_write_custom_identifiers", side_effect=lambda rules, as_str=False: (custom_store.clear(), custom_store.extend(rules))),
+        patch.object(plugin, "_call_llm_sync", return_value=llm_plan_json),
+    ):
+        res_pre = plugin.preprovision_subscription(sub_sima)
+        assert res_pre["updated"] is True
+        assert res_pre["added"] == [chosen_rule]
+
+    # 2. 模块 B：整理拦截时检测到托管词命中，大模型返回 rollback_managed_rule -> 自动撤回并安全重整
+    retransfers = []
+    fi_bad = SimpleNamespace(path="/dl/军师联盟/虎啸龙吟前传.2017.E01.mkv")
+    with (
+        patch.object(plugin, "_read_custom_identifiers", side_effect=lambda: (list(custom_store), False)),
+        patch.object(plugin, "_write_custom_identifiers", side_effect=lambda rules, as_str=False: (custom_store.clear(), custom_store.extend(rules))),
+        patch.object(
+            plugin,
+            "_inspect_managed_rule_impacts",
+            return_value=[
+                {
+                    "rule": chosen_rule,
+                    "source_ledger": "sub_rule",
+                    "sub_id": 790,
+                    "title": "大军师司马懿",
+                    "before_text": "虎啸龙吟前传.2017.E01.mkv",
+                    "after_text": "大军师司马懿.S02.2017.E01.mkv",
+                    "with_rule_season": 2,
+                    "with_rule_episode": 1,
+                    "without_rule_season": 1,
+                    "without_rule_episode": 1,
+                }
+            ],
+        ),
+        patch.object(
+            plugin,
+            "_call_llm_sync",
+            return_value=json.dumps(
+                {
+                    "verdict": "rollback_managed_rule",
+                    "confidence": "high",
+                    "target_season": 1,
+                    "rollback_rules": [chosen_rule],
+                    "reason": "预配规则误把第一季文件改写为 S02",
+                },
+                ensure_ascii=False,
+            ),
+        ),
+        patch.object(plugin, "_trigger_safe_retransfer", side_effect=lambda **kw: retransfers.append(kw) or (True, "ok")),
+    ):
+        res_heal = plugin._heal_intercepted_transfer(
+            rec_id="rb1",
+            dedup_key="ti:72311:/dl/军师联盟:year_mismatch",
+            fileitem=fi_bad,
+            src_path=fi_bad.path,
+            title="大军师司马懿",
+            tmdb_id=72311,
+            meta_season=2,
+            meta_begin_episode=1,
+            intercept_reason="跨季异常",
+            reason_code="year_mismatch",
+            tmdb_seasons=seasons_sima,
+            target_storage="u115",
+            orig_transfer_type="move",
+            cfg=plugin._snapshot_config(),
+        )
+        assert res_heal["heal_status"] == "healed"
+        assert chosen_rule not in custom_store
+        assert chosen_rule in (plugin.get_data("rejected_managed_rules") or {})
+        assert len(retransfers) == 1 and retransfers[0]["allow_season"] == 1
+
+    # 3. 模块 B 综艺 V1：正则未能唯一匹配 Season 0 时，不再直接死拦，改交大模型裁决改道 Season 0
+    s0_eps = [guard_rules.TmdbEpisodeInfo(episode_number=9, air_date="2026-04-20", name="S04 第3期 加更版")]
+    s4_eps = [guard_rules.TmdbEpisodeInfo(episode_number=3, air_date="2026-04-19", name="第3期")]
+    seasons_var = [
+        guard_rules.TmdbSeasonInfo(season_number=0, episode_count=10, air_year=2023, name="特别篇"),
+        guard_rules.TmdbSeasonInfo(season_number=4, episode_count=10, air_year=2026, name="第 4 季"),
+    ]
+    fi_v = SimpleNamespace(path="/dl/show/现在就出发.幕后特辑.20260420.mkv")
+    var_retransfers = []
+    with (
+        patch.object(plugin, "_get_tmdb_episodes_cached", return_value=s0_eps),
+        patch.object(
+            plugin,
+            "_call_llm_sync",
+            return_value='{"verdict": "route_season0", "confidence": "high", "target_season": 0, "target_episode": 9, "reason": "日期与 TMDB 特别篇第9集一致"}',
+        ),
+        patch.object(plugin, "_trigger_safe_retransfer", side_effect=lambda **kw: var_retransfers.append(kw) or (True, "ok")),
+    ):
+        res_v = plugin._heal_intercepted_transfer(
+            rec_id="vllm1",
+            dedup_key="ti:231072:/dl/show:variety_extra_in_main_season",
+            fileitem=fi_v,
+            src_path=fi_v.path,
+            title="现在就出发",
+            tmdb_id=231072,
+            meta_season=4,
+            meta_begin_episode=3,
+            intercept_reason="疑似综艺非正片",
+            reason_code="variety_extra_in_main_season",
+            decision_details={"extra_tag": "特辑"},
+            tmdb_seasons=seasons_var,
+            season_episodes=s4_eps,
+            is_variety=True,
+            target_storage="u115",
+            orig_transfer_type="move",
+            cfg=plugin._snapshot_config(),
+        )
+        assert res_v["heal_status"] == "healed"
+        assert len(var_retransfers) == 1 and var_retransfers[0]["target_season"] == 0 and var_retransfers[0]["target_episode"] == 9
+
+    # 4. 模块 D：开启大模型时不再跳过综艺非正片的大模型核验（可防误杀）
+    cand_var = guard_rules.TorrentCandidate(
+        torrent_title="现在就出发.纯享.S04E03.2026.2160p.mkv",
+        torrent_subtitle="",
+        download_hash="h_var_1",
+        downloader="qb",
+        media_title="现在就出发",
+        tmdb_id=231072,
+        media_type="tv",
+        media_year=2023,
+        meta_season=4,
+        meta_begin_episode=3,
+        meta_end_episode=3,
+        meta_year=2026,
+        is_variety=True,
+    )
+    llm_called_dl = []
+    with (
+        patch.object(plugin, "_get_tmdb_seasons_cached", return_value=seasons_var),
+        patch.object(plugin, "_inspect_managed_rule_impacts", return_value=[]),
+        patch.object(
+            plugin,
+            "_call_llm_sync",
+            side_effect=lambda *a, **kw: llm_called_dl.append(True) or '{"verdict": "ok", "confidence": "high", "reason": "核实为该季第3期正片"}',
+        ),
+    ):
+        res_dl = plugin.inspect_download_candidate(cand_var)
+        assert len(llm_called_dl) == 1
+        assert res_dl["action"] == "ok"
+
+    # 5. 模块 G：综艺自学习候选词必须经大模型语义终审（大模型否决伪词条“内娱”，仅放行真实非正片词“备采版”）
+    obs_samples = [
+        {"tmdb_id": 1, "title": "某综艺", "season": 1, "episodes": [1], "torrent_title": "某综艺.S01E01.正片.mkv", "inner_files": []},
+        {"tmdb_id": 1, "title": "某综艺", "season": 1, "episodes": [1], "torrent_title": "某综艺.S01E01.备采版.mkv", "inner_files": []},
+        {"tmdb_id": 1, "title": "某综艺", "season": 1, "episodes": [2], "torrent_title": "某综艺.S01E02.正片.mkv", "inner_files": []},
+        {"tmdb_id": 1, "title": "某综艺", "season": 1, "episodes": [2], "torrent_title": "某综艺.S01E02.备采版.mkv", "inner_files": []},
+    ]
+    plugin.save_data("variety_observations", obs_samples)
+    fake_cands = [
+        variety_learning.CandidateLearnedToken(token="备采版", lang="cn", reason="聚类", samples=("某综艺.S01E01.备采版.mkv",)),
+        variety_learning.CandidateLearnedToken(token="内娱", lang="cn", reason="聚类", samples=("某综艺.S01E01.内娱.mkv",)),
+    ]
+    llm_seq = [
+        '{"new_extra_tokens": []}',  # 初提炼
+        '{"approved_tokens": [{"token": "备采版", "reason": "明确为嘉宾备采衍生内容"}]}',  # 语义终审拒掉“内娱”
+    ]
+    with (
+        patch.object(plugin, "_load_active_subscriptions", return_value=[]),
+        patch.object(plugin, "_collect_regression_filenames", return_value=[]),
+        patch.object(mod, "extract_candidate_extra_tokens_from_observations", return_value=fake_cands),
+        patch.object(plugin, "_call_llm_sync", side_effect=llm_seq),
+    ):
+        res_learn = plugin.run_variety_self_learning(trigger="manual")
+        assert res_learn["success"] is True
+        learned_toks = [x["token"] for x in (plugin.get_data("learned_variety_extra_tokens") or [])]
+        assert learned_toks == ["备采版"]
+
+    # 6. 模块 F：健康巡检对存量综艺非正片发现接入大模型降噪（高置信误报自动过滤）
+    with (
+        patch.object(
+            plugin,
+            "_load_recent_transfer_rows",
+            return_value=[
+                {
+                    "status": True,
+                    "type": "电视剧",
+                    "tmdb_id": 231072,
+                    "title": "现在就出发",
+                    "seasons": "S04",
+                    "episodes": "E03",
+                    "src": "/dl/现在就出发.纯享.S04E03.mkv",
+                    "dest": "/media/Season 4/现在就出发 - S04E03.mkv",
+                }
+            ],
+        ),
+        patch.object(plugin, "_get_tmdb_seasons_cached", return_value=seasons_var),
+        patch.object(plugin, "_is_variety_tmdb_cached", return_value=True),
+        patch.object(plugin, "_get_tmdb_episodes_cached", return_value=s4_eps),
+        patch.object(plugin, "_load_active_subscriptions", return_value=[]),
+        patch.object(plugin, "_call_llm_sync", return_value='{"is_real_issue": false, "confidence": "high", "reason": "核实为正片并非误入"}'),
+    ):
+        res_audit = plugin.run_health_audit(trigger="manual")
+        assert res_audit["success"] is True
+        assert (plugin.get_data("last_audit") or {}).get("cross_season_findings") == []
+
+    # 7. _review_managed_rule_on_anomaly：未命中托管词零大模型调用；命中且大模型高置信裁决撤回时自动撤回
+    zero_calls = []
+    with (
+        patch.object(plugin, "_inspect_managed_rule_impacts", return_value=[]),
+        patch.object(plugin, "_call_llm_sync", side_effect=lambda *a, **kw: zero_calls.append(True) or ""),
+    ):
+        r_nohit = plugin._review_managed_rule_on_anomaly(
+            event_scene="整理失败",
+            src_path="/dl/normal.mkv",
+            title="正常剧",
+            tmdb_id=1,
+            error_reason="未识别到媒体信息",
+            cfg=plugin._snapshot_config(),
+        )
+        assert r_nohit["action"] == "no_managed_rule_hit"
+        assert zero_calls == []
+
+    anom_rule = "坏规则(?=.*2026) => 错剧.S02"
+    custom_store2 = [anom_rule]
+    plugin.save_data("rule_ledger", [{"id": "r1", "rule": anom_rule, "title": "错剧", "status": "applied"}])
+    with (
+        patch.object(plugin, "_read_custom_identifiers", side_effect=lambda: (list(custom_store2), False)),
+        patch.object(plugin, "_write_custom_identifiers", side_effect=lambda rules, as_str=False: (custom_store2.clear(), custom_store2.extend(rules))),
+        patch.object(plugin, "_get_tmdb_seasons_cached", return_value=seasons_sima),
+        patch.object(
+            plugin,
+            "_inspect_managed_rule_impacts",
+            return_value=[{"rule": anom_rule, "before_text": "a.mkv", "after_text": "b.mkv"}],
+        ),
+        patch.object(
+            plugin,
+            "_call_llm_sync",
+            return_value=json.dumps({"should_rollback": True, "confidence": "high", "rollback_rules": [anom_rule], "reason": "导致未识别"}),
+        ),
+    ):
+        r_rb = plugin._review_managed_rule_on_anomaly(
+            event_scene="整理失败",
+            src_path="/dl/a.mkv",
+            title="错剧",
+            tmdb_id=72311,
+            error_reason="未识别到媒体信息",
+            cfg=plugin._snapshot_config(),
+        )
+        assert r_rb["action"] == "rolled_back"
+        assert r_rb["removed"] == [anom_rule]
+        assert custom_store2 == []
+
+
+def test_v240_cold_audit_regressions():
+    mod, PluginCls, FakeEvent, _FakeMSH = _load_plugin_class()
+    plugin = PluginCls()
+    plugin.init_plugin(
+        {
+            "enabled": True,
+            "enable_llm": True,
+            "enable_subscribe_prerule": True,
+            "enable_transfer_guard": True,
+            "enable_variety_guard": True,
+            "enable_variety_learning": True,
+            "auto_retransfer_healed": True,
+            "auto_apply_rules": True,
+            "notify": False,
+        }
+    )
+
+    # H1-a: _is_self_heal_allowed 精确放行 llm_variety_allow / llm_variety_ep，绝不同目录通配，且绝不豁免 cross_year_same_season
+    p_target = "/dl/show/现在就出发.纯享.S04E03.mkv"
+    p_other = "/dl/show/现在就出发.纯享.S04E04.mkv"
+    plugin._register_self_heal_allow(p_target, 4, reason_code="llm_variety_allow")
+    assert plugin._is_self_heal_allowed(p_target, 4, reason_code="variety_extra_in_main_season") is True
+    assert plugin._is_self_heal_allowed(p_other, 4, reason_code="variety_extra_in_main_season") is False
+    assert plugin._is_self_heal_allowed(p_target, 4, reason_code="variety_date_episode_mismatch") is True
+    assert plugin._is_self_heal_allowed(p_target, 4, reason_code="cross_year_same_season") is False
+
+    plugin._register_self_heal_allow(p_other, 4, reason_code="llm_variety_ep")
+    assert plugin._is_self_heal_allowed(p_other, 4, reason_code="variety_extra_in_main_season") is True
+    assert plugin._is_self_heal_allowed(p_other, 4, reason_code="cross_year_same_season") is False
+
+    # H1-b: V1 s0_episodes 为空时拒绝大模型幻觉 route_season0
+    seasons_var = [
+        guard_rules.TmdbSeasonInfo(season_number=0, episode_count=0, air_year=2023, name="特别篇"),
+        guard_rules.TmdbSeasonInfo(season_number=4, episode_count=10, air_year=2026, name="第 4 季"),
+    ]
+    s4_eps = [guard_rules.TmdbEpisodeInfo(episode_number=3, air_date="2026-04-19", name="第3期")]
+    fi_v1 = SimpleNamespace(path="/dl/show/现在就出发.特辑.20260420.mkv")
+    with (
+        patch.object(plugin, "_get_tmdb_episodes_cached", return_value=[]),
+        patch.object(
+            plugin,
+            "_call_llm_sync",
+            return_value='{"verdict": "route_season0", "confidence": "high", "target_season": 0, "target_episode": 9, "reason": "幻觉"}',
+        ),
+        patch.object(plugin, "_trigger_safe_retransfer") as mock_rt_s0,
+    ):
+        res_v1_empty = plugin._heal_intercepted_transfer(
+            rec_id="v1_empty",
+            dedup_key="ti:231072:/dl/show:variety_extra_in_main_season:empty",
+            fileitem=fi_v1,
+            src_path=fi_v1.path,
+            title="现在就出发",
+            tmdb_id=231072,
+            meta_season=4,
+            meta_begin_episode=3,
+            intercept_reason="疑似综艺非正片",
+            reason_code="variety_extra_in_main_season",
+            decision_details={"extra_tag": "特辑"},
+            tmdb_seasons=seasons_var,
+            season_episodes=s4_eps,
+            is_variety=True,
+            target_storage="u115",
+            orig_transfer_type="move",
+            cfg=plugin._snapshot_config(),
+        )
+        assert res_v1_empty["heal_status"] == "blocked"
+        mock_rt_s0.assert_not_called()
+
+    # H1-c: V2 retransfer_episode 缺 target_episode 时不执行；allow_main_season 传入 llm_variety_allow
+    fi_v2 = SimpleNamespace(path="/dl/show2/某综艺.无日期.mkv")
+    with (
+        patch.object(plugin, "_get_tmdb_episodes_cached", return_value=[]),
+        patch.object(
+            plugin,
+            "_call_llm_sync",
+            return_value='{"verdict": "retransfer_episode", "confidence": "high", "target_season": 4, "reason": "缺集号"}',
+        ),
+        patch.object(plugin, "_trigger_safe_retransfer") as mock_rt_v2_none,
+    ):
+        r_v2_none = plugin._heal_intercepted_transfer(
+            rec_id="v2_none",
+            dedup_key="ti:231072:/dl/show2:variety_date_episode_mismatch:1",
+            fileitem=fi_v2,
+            src_path=fi_v2.path,
+            title="某综艺",
+            tmdb_id=231072,
+            meta_season=4,
+            meta_begin_episode=3,
+            intercept_reason="日期不符",
+            reason_code="variety_date_episode_mismatch",
+            tmdb_seasons=seasons_var,
+            season_episodes=s4_eps,
+            is_variety=True,
+            target_storage="u115",
+            orig_transfer_type="move",
+            cfg=plugin._snapshot_config(),
+        )
+        assert r_v2_none["heal_status"] == "blocked"
+        mock_rt_v2_none.assert_not_called()
+
+    v2_calls = []
+    with (
+        patch.object(plugin, "_get_tmdb_episodes_cached", return_value=[]),
+        patch.object(
+            plugin,
+            "_call_llm_sync",
+            return_value='{"verdict": "allow_main_season", "confidence": "high", "target_season": 4, "reason": "正片无误"}',
+        ),
+        patch.object(plugin, "_trigger_safe_retransfer", side_effect=lambda **kw: v2_calls.append(kw) or (True, "ok")),
+    ):
+        r_v2_ok = plugin._heal_intercepted_transfer(
+            rec_id="v2_ok",
+            dedup_key="ti:231072:/dl/show2:variety_date_episode_mismatch:2",
+            fileitem=fi_v2,
+            src_path=fi_v2.path,
+            title="某综艺",
+            tmdb_id=231072,
+            meta_season=4,
+            meta_begin_episode=3,
+            intercept_reason="日期不符",
+            reason_code="variety_date_episode_mismatch",
+            tmdb_seasons=seasons_var,
+            season_episodes=s4_eps,
+            is_variety=True,
+            target_storage="u115",
+            orig_transfer_type="move",
+            cfg=plugin._snapshot_config(),
+        )
+        assert r_v2_ok["heal_status"] == "healed"
+        assert len(v2_calls) == 1 and v2_calls[0]["reason_code"] == "llm_variety_allow"
+
+    # H2 + L10: 自定义大模型预配规则缺少空气年份锁、擅自注入 EP+10、或撞伤同剧其他季必须被拒；非法 JSON 标记 parsed_ok=False 并回退
+    assert llm_reviewer.parse_subscription_prerule_response("not json").parsed_ok is False
+    seasons_two = [
+        guard_rules.TmdbSeasonInfo(season_number=1, episode_count=20, air_year=2024, name="第 1 季"),
+        guard_rules.TmdbSeasonInfo(season_number=2, episode_count=20, air_year=2026, name="第二季独立副标题"),
+    ]
+    sub_h2 = {
+        "id": 910,
+        "name": "测试剧",
+        "type": "电视剧",
+        "season": 2,
+        "state": "R",
+        "media_source": "themoviedb",
+        "media_id": "99001",
+    }
+    bad_custom_plan = json.dumps(
+        {
+            "rules": [
+                # 无年份锁
+                {"rule": r"测试剧2 => 测试剧.S02", "positive_samples": ["测试剧2.2026.E01.mkv"], "reason": "缺年份锁"},
+                # 擅自注入无 TMDB 依据的 EP+10
+                {"rule": r"测试剧2(?=.*2026) => 测试剧.S02 && << >> EP+10", "positive_samples": ["测试剧2.2026.E01.mkv"], "reason": "幻觉偏移"},
+                # 撞伤同剧第 1 季（匹配“测试剧”本身）
+                {"rule": r"测试剧(?=.*202) => 测试剧.S02", "positive_samples": ["测试剧.2026.E01.mkv"], "reason": "过宽"},
+            ],
+            "skip_reason": "",
+        },
+        ensure_ascii=False,
+    )
+    custom_store_h2: list[str] = []
+    # 故意传入 200 条真实片库回归样本，确保同剧其他季合成负样本前置且不被 [:200] 切片截断
+    dummy_reg_200 = [f"无关剧集_{i}.S01E01.2025.2160p.mkv" for i in range(200)]
+    with (
+        patch.object(plugin, "_get_tmdb_seasons_cached", return_value=seasons_two),
+        patch.object(plugin, "_fetch_tmdb_tv_info", return_value={"name": "测试剧", "genres": []}),
+        patch.object(plugin, "_collect_regression_filenames", return_value=dummy_reg_200),
+        patch.object(plugin, "_read_custom_identifiers", side_effect=lambda: (list(custom_store_h2), False)),
+        patch.object(plugin, "_write_custom_identifiers", side_effect=lambda r, as_str=False: (custom_store_h2.clear(), custom_store_h2.extend(r))),
+        patch.object(plugin, "_call_llm_sync", return_value=bad_custom_plan),
+    ):
+        res_h2 = plugin.preprovision_subscription(sub_h2)
+        assert res_h2["updated"] is False
+        assert custom_store_h2 == []
+
+    # H3: 大模型主动跳过（skip_reason）或已有台账记录后，重复预配不再重复调用大模型
+    llm_pre_calls = []
+    with (
+        patch.object(plugin, "_get_tmdb_seasons_cached", return_value=seasons_two),
+        patch.object(plugin, "_fetch_tmdb_tv_info", return_value={"name": "测试剧", "genres": []}),
+        patch.object(plugin, "_collect_regression_filenames", return_value=[]),
+        patch.object(plugin, "_read_custom_identifiers", return_value=([], False)),
+        patch.object(
+            plugin,
+            "_call_llm_sync",
+            side_effect=lambda *a, **kw: llm_pre_calls.append(True) or '{"rules": [], "skip_reason": "标准命名无需预配"}',
+        ),
+    ):
+        r1 = plugin.preprovision_subscription(sub_h2)
+        r2 = plugin.preprovision_subscription(sub_h2)
+        assert r1["updated"] is False and r2["updated"] is False
+        assert len(llm_pre_calls) == 1
+
+    # H4: handle_transfer_failed 跳过本插件刚刚拦截的路径，以及相同目录 600s 去重
+    p_ic = "/dl/show_ic/S02E01.mkv"
+    plugin._mark_recently_intercepted(p_ic)
+    bg_submits = []
+    ev_tf_self = SimpleNamespace(
+        fileitem=SimpleNamespace(path=p_ic),
+        meta=SimpleNamespace(begin_season=2, name="某剧"),
+        mediainfo=SimpleNamespace(tmdb_id=123, title="某剧"),
+        transferinfo=SimpleNamespace(message="识别失败"),
+    )
+    with patch.object(plugin, "_submit_bg_task", side_effect=lambda k, fn: bg_submits.append(k) or True):
+        plugin.handle_transfer_failed(FakeEvent(ev_tf_self))
+        assert bg_submits == []
+
+        ev_tf_real1 = SimpleNamespace(
+            fileitem=SimpleNamespace(path="/dl/show_real/E01.mkv"),
+            meta=SimpleNamespace(begin_season=2, name="某剧"),
+            mediainfo=SimpleNamespace(tmdb_id=123, title="某剧"),
+            transferinfo=SimpleNamespace(message="未识别到媒体信息"),
+        )
+        ev_tf_real2 = SimpleNamespace(
+            fileitem=SimpleNamespace(path="/dl/show_real/E02.mkv"),
+            meta=SimpleNamespace(begin_season=2, name="某剧"),
+            mediainfo=SimpleNamespace(tmdb_id=123, title="某剧"),
+            transferinfo=SimpleNamespace(message="未识别到媒体信息"),
+        )
+        plugin.handle_transfer_failed(FakeEvent(ev_tf_real1))
+        plugin.handle_transfer_failed(FakeEvent(ev_tf_real2))
+        assert len(bg_submits) == 1
+
+    # H5: parse_variety_missing_diag_response_ex 区分非法 JSON 与合法 no_source_yet
+    overdue_h5 = variety_learning.OverdueVarietySub(
+        sub_id=801,
+        tmdb_id=231072,
+        title="现在就出发",
+        season=4,
+        lack_episode=1,
+        overdue_episodes=(3,),
+        latest_aired_date="2026-04-12",
+    )
+    d_bad, ok_bad = variety_learning.parse_variety_missing_diag_response_ex("not json at all", overdue_h5)
+    assert d_bad is None and ok_bad is False
+    d_good, ok_good = variety_learning.parse_variety_missing_diag_response_ex(
+        '{"root_cause": "no_source_yet", "summary": "确认未播", "suggested_action": "等待"}',
+        overdue_h5,
+    )
+    assert d_good is None and ok_good is True
+
+    # M6: 步骤 1b 大模型终审失败/非法 JSON 时 fail-closed，不放行未审候选词
+    plugin.save_data("learned_variety_extra_tokens", [])
+    plugin.save_data(
+        "variety_observations",
+        [{"tmdb_id": 1, "title": "某综艺", "season": 1, "episodes": [1], "torrent_title": "某综艺.S01E01.未知词.mkv", "inner_files": []}],
+    )
+    fake_cands_m6 = [variety_learning.CandidateLearnedToken(token="未知词", lang="cn", reason="聚类", samples=("a.mkv",))]
+    with (
+        patch.object(plugin, "_load_active_subscriptions", return_value=[]),
+        patch.object(plugin, "_collect_regression_filenames", return_value=[]),
+        patch.object(mod, "extract_candidate_extra_tokens_from_observations", return_value=fake_cands_m6),
+        patch.object(plugin, "_call_llm_sync", side_effect=['{"new_extra_tokens": []}', "BROKEN JSON"]),
+    ):
+        r_m6 = plugin.run_variety_self_learning(trigger="manual")
+        assert r_m6["success"] is True
+        assert (plugin.get_data("learned_variety_extra_tokens") or []) == []
+
+    # M7: V1 批次中已成功改道部分文件（routed_cnt > 0）时，绝不对 src_path 再调大模型兜底
+    s0_m7 = [
+        guard_rules.TmdbEpisodeInfo(episode_number=5, air_date="2026-04-20", name="S04 第1期 加更版"),
+        guard_rules.TmdbEpisodeInfo(episode_number=6, air_date="2026-04-27", name="S04 第2期 加更版"),
+    ]
+    fi_m7_ok = SimpleNamespace(path="/dl/m7/现在就出发.加更.S04E01.20260420.mkv")
+    fi_m7_blk = SimpleNamespace(path="/dl/m7/现在就出发.纯享.S04E01.20260420.mkv")
+    dk_m7 = "ti:231072:/dl/m7:variety_extra_in_main_season"
+    plugin._enqueue_heal_item(dk_m7, fi_m7_ok, fi_m7_ok.path)
+    plugin._enqueue_heal_item(dk_m7, fi_m7_blk, fi_m7_blk.path)
+    with (
+        patch.object(plugin, "_get_tmdb_episodes_cached", return_value=s0_m7),
+        patch.object(plugin, "_trigger_safe_retransfer", return_value=(True, "ok")),
+        patch.object(plugin, "_call_llm_sync") as mock_llm_m7,
+    ):
+        r_m7 = plugin._heal_intercepted_transfer(
+            rec_id="m7_1",
+            dedup_key=dk_m7,
+            fileitem=fi_m7_ok,
+            src_path=fi_m7_ok.path,
+            title="现在就出发",
+            tmdb_id=231072,
+            meta_season=4,
+            meta_begin_episode=1,
+            intercept_reason="疑似综艺非正片",
+            reason_code="variety_extra_in_main_season",
+            decision_details={"extra_tag": "加更"},
+            tmdb_seasons=seasons_var,
+            season_episodes=s4_eps,
+            is_variety=True,
+            target_storage="u115",
+            orig_transfer_type="move",
+            cfg=plugin._snapshot_config(),
+        )
+        assert r_m7["heal_status"] == "blocked"
+        mock_llm_m7.assert_not_called()
+
+    # M8: run_health_audit 跳过已忽略项、非法 JSON 不污染原 summary、首次报错后短路后续调用
+    rows_m8 = [
+        {
+            "status": True,
+            "type": "电视剧",
+            "tmdb_id": 231072,
+            "title": "现在就出发",
+            "seasons": "S04",
+            "episodes": "E03",
+            "src": "/dl/现在就出发.纯享.S04E03.mkv",
+            "dest": "/media/Season 4/现在就出发 - S04E03.mkv",
+        },
+        {
+            "status": True,
+            "type": "电视剧",
+            "tmdb_id": 231073,
+            "title": "喜人奇妙夜",
+            "seasons": "S04",
+            "episodes": "E04",
+            "src": "/dl/喜人奇妙夜.纯享.S04E04.mkv",
+            "dest": "/media/Season 4/喜人奇妙夜 - S04E04.mkv",
+        },
+    ]
+    pre_f = guard_rules.audit_transfer_history_rows(
+        rows_m8,
+        tmdb_seasons_by_id={231072: seasons_var, 231073: seasons_var},
+        variety_tmdb_ids={231072, 231073},
+    )
+    assert len(pre_f) == 2
+    plugin.save_data("dismissed_findings", [pre_f[0].finding_id])
+    m8_calls = []
+    with (
+        patch.object(plugin, "_load_recent_transfer_rows", return_value=rows_m8),
+        patch.object(plugin, "_get_tmdb_seasons_cached", return_value=seasons_var),
+        patch.object(plugin, "_is_variety_tmdb_cached", return_value=True),
+        patch.object(plugin, "_get_tmdb_episodes_cached", return_value=s4_eps),
+        patch.object(plugin, "_load_active_subscriptions", return_value=[]),
+        patch.object(plugin, "_call_llm_sync", side_effect=lambda *a, **kw: m8_calls.append(True) or "BAD JSON"),
+    ):
+        r_m8 = plugin.run_health_audit(trigger="manual")
+        assert r_m8["success"] is True
+        assert len(m8_calls) == 1  # 已忽略项未调大模型
+        cross_m8 = (plugin.get_data("last_audit") or {}).get("cross_season_findings") or []
+        assert len(cross_m8) == 1
+        assert "无法解析" not in cross_m8[0]["summary"]
+
+    # M8-b: 巡检大模型异常后同轮短路，不逐条刷屏失败
+    plugin.save_data("dismissed_findings", [])
+    m8_err_calls = []
+
+    def _boom_llm(*a, **kw):
+        m8_err_calls.append(True)
+        raise RuntimeError("timeout")
+
+    with (
+        patch.object(plugin, "_load_recent_transfer_rows", return_value=rows_m8),
+        patch.object(plugin, "_get_tmdb_seasons_cached", return_value=seasons_var),
+        patch.object(plugin, "_is_variety_tmdb_cached", return_value=True),
+        patch.object(plugin, "_get_tmdb_episodes_cached", return_value=s4_eps),
+        patch.object(plugin, "_load_active_subscriptions", return_value=[]),
+        patch.object(plugin, "_call_llm_sync", side_effect=_boom_llm),
+    ):
+        r_m8_err = plugin.run_health_audit(trigger="manual")
+        assert r_m8_err["success"] is True
+        assert len(m8_err_calls) == 1
+
+    # M9: _inspect_managed_rule_impacts 探测父目录名，且 _simulate_without_rule 剔除 @global
+    dir_rule = r"虎啸龙吟(?=.*2017) => 大军师司马懿.S02"
+    plugin.save_data("sub_rule_ledger", [{"sub_id": 790, "title": "大军师司马懿", "season": 2, "rules": [dir_rule], "status": "applied"}])
+    sim_seen_rules = []
+
+    def _fake_sim_mp(rule_text, probe):
+        if "虎啸龙吟" in probe:
+            return guard_rules.SimulationResult(
+                prepared_title="大军师司马懿.S02.2017",
+                applied_words=(rule_text,),
+                season=2,
+                begin_episode=1,
+                end_episode=1,
+            )
+        return guard_rules.SimulationResult(
+            prepared_title=probe, applied_words=(), season=None, begin_episode=1, end_episode=1
+        )
+
+    def _fake_sim_no_rule(text, *, remaining_rules=()):
+        sim_seen_rules.append(list(remaining_rules))
+        return guard_rules.SimulationResult(
+            prepared_title=text, applied_words=(), season=1, begin_episode=1, end_episode=1
+        )
+
+    with (
+        patch.object(plugin, "_read_custom_identifiers", return_value=(["@global", dir_rule], False)),
+        patch.object(plugin, "_simulate_mp_rule", side_effect=_fake_sim_mp),
+        patch.object(plugin, "_simulate_without_rule", side_effect=_fake_sim_no_rule),
+    ):
+        imps = plugin._inspect_managed_rule_impacts("/dl/虎啸龙吟.2017/E01.mkv")
+        assert len(imps) == 1 and imps[0]["rule"] == dir_rule and "虎啸龙吟.2017" in imps[0]["before_text"]
+        assert sim_seen_rules == [[]]
+
+    # L11: 已撤回的台账记录再次调用撤回接口时幂等返回，不修改全局识别词也不重复写防重写名单
+    plugin.save_data("rejected_managed_rules", {})
+    plugin.save_data("sub_rule_ledger", [{"sub_id": 799, "title": "某剧", "season": 2, "rules": ["R_old"], "status": "rolled_back"}])
+    plugin.save_data("rule_ledger", [{"id": "r_old", "rule": "R_old", "title": "某剧", "status": "rolled_back"}])
+    with patch.object(plugin, "_write_custom_identifiers") as mock_wci:
+        r_rb_sub_dup = plugin.api_rollback_sub_rule(payload={"sub_id": 799, "season": 2})
+        assert r_rb_sub_dup["success"] is True and r_rb_sub_dup["data"]["removed"] == 0
+        r_rb_rule_dup = plugin.api_rollback_rule(payload={"id": "r_old"})
+        assert r_rb_rule_dup["success"] is True and r_rb_rule_dup["data"]["removed"] is False
+        mock_wci.assert_not_called()
+        assert (plugin.get_data("rejected_managed_rules") or {}) == {}
+
+
+
+
 
 
 
