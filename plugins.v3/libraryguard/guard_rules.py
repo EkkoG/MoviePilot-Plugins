@@ -410,6 +410,10 @@ class GuardConfig:
     auto_apply_rules: bool = True
     auto_retransfer_healed: bool = True
     enable_strm_sync: bool = False
+    enable_transfer_retry: bool = True
+    transfer_retry_interval_minutes: int = 30
+    transfer_retry_max_attempts: int = 3
+    transfer_retry_max_per_run: int = 5
     enable_llm: bool = True
     notify: bool = True
     media_server: str = ""

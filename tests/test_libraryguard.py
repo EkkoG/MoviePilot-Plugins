@@ -39,6 +39,7 @@ guard_rules = _load_pkg_module("libraryguard_testpkg.guard_rules", _PLUGIN_DIR /
 guard_tools = _load_pkg_module("libraryguard_testpkg.guard_tools", _PLUGIN_DIR / "guard_tools.py")
 llm_reviewer = _load_pkg_module("libraryguard_testpkg.llm_reviewer", _PLUGIN_DIR / "llm_reviewer.py")
 strm_sync = _load_pkg_module("libraryguard_testpkg.strm_sync", _PLUGIN_DIR / "strm_sync.py")
+transfer_retry = _load_pkg_module("libraryguard_testpkg.transfer_retry", _PLUGIN_DIR / "transfer_retry.py")
 variety_learning = _load_pkg_module("libraryguard_testpkg.variety_learning", _PLUGIN_DIR / "variety_learning.py")
 
 
@@ -741,7 +742,7 @@ def test_plugin_frieren_auto_apply_and_full_fastapi_endpoints():
     )
 
     routes = plugin.get_api()
-    assert len(routes) == 12
+    assert len(routes) == 13
     for r in routes:
         assert r.get("allow_anonymous") is True
         assert r.get("dependencies")
@@ -848,7 +849,7 @@ def test_plugin_ui_semantic_colors_dv_samples_and_services():
     plugin.init_plugin({"enabled": True, "enable_strm_sync": True, "strm_root": "/media/strm"})
 
     services = plugin.get_service()
-    assert len(services) == 2
+    assert len(services) == 3
     assert all(s["trigger"].timezone == "Asia/Shanghai" for s in services)
 
     plugin.save_data(
@@ -2693,6 +2694,800 @@ def test_v224_strm_sync_silent_on_success_and_notify_on_failure(tmp_path):
         assert res_err["success"] is False
         mock_notify_err.assert_called_once()
         assert "刷新失败" in mock_notify_err.call_args[0][0]
+
+
+def test_v230_transfer_retry_classification_storage_agnostic_and_guards():
+    now_ts = transfer_retry.parse_history_timestamp("2026-12-29 21:30:00")
+    assert now_ts is not None
+
+    # 成功历史：包含旧版本洗版前成功记录（E08 旧版 P5）与更新版本的替代成功记录（E17 已覆盖）
+    success_rows = [
+        {
+            "id": 20001,
+            "status": True,
+            "type": "电视剧",
+            "media_source": "themoviedb",
+            "media_id": "279405",
+            "seasons": "S01",
+            "episodes": "E08",
+            "src_storage": "local",
+            "src": "/dl/Show.S01E08.DV.P5.mkv",
+            "date": "2026-12-28 10:00:00",
+        },
+        {
+            "id": 22426,
+            "status": True,
+            "type": "电视剧",
+            "media_source": "themoviedb",
+            "media_id": "254480",
+            "seasons": "S01",
+            "episodes": "E17",
+            "src_storage": "local",
+            "src": "/dl/Fire.S01E17.HDR.mkv",
+            "date": "2026-12-29 11:40:00",
+        },
+        {
+            "id": 22500,
+            "status": True,
+            "type": "电影",
+            "media_source": "themoviedb",
+            "media_id": "999",
+            "seasons": "",
+            "episodes": "",
+            "src_storage": "local",
+            "src": "/dl/Movie.2026.mkv",
+            "date": "2026-12-29 12:00:00",
+        },
+    ]
+    succ_fps, latest_ep = transfer_retry.build_success_index(success_rows)
+
+    def _local_exists(path: str) -> bool:
+        return "missing" not in path
+
+    # 1) 本地存储 -> 本地存储临时传输失败（完全不依赖 115）：即使同集有更旧的洗版前成功记录，仍应允许重试
+    row_local_wash = {
+        "id": 22536,
+        "status": False,
+        "type": "电视剧",
+        "title": "明日乐园",
+        "media_source": "themoviedb",
+        "media_id": "279405",
+        "seasons": "S01",
+        "episodes": "E08",
+        "src_storage": "local",
+        "dest_storage": "local",
+        "src": "/dl/Show.S01E08.4K.SDR.mkv",
+        "errmsg": "整理操作多次失败，请稍后重试",
+        "failure_stage": "transfer",
+        "auto_paused": False,
+        "transfer_task_id": "task-a",
+        "date": "2026-12-29 21:00:00",
+    }
+    d1 = transfer_retry.classify_failed_transfer_for_retry(
+        row_local_wash,
+        now_ts=now_ts,
+        success_src_fps=succ_fps,
+        latest_media_ep=latest_ep,
+        active_pending_task_ids=set(),
+        retry_ledger={},
+        local_exists_fn=_local_exists,
+    )
+    assert d1.eligible is True and d1.reason_code == "eligible"
+
+    # 2) 本地源文件已删除 -> 必须跳过
+    d_missing = transfer_retry.classify_failed_transfer_for_retry(
+        {**row_local_wash, "id": 22537, "src": "/dl/missing.S01E08.mkv"},
+        now_ts=now_ts,
+        success_src_fps=succ_fps,
+        latest_media_ep=latest_ep,
+        active_pending_task_ids=set(),
+        retry_ledger={},
+        local_exists_fn=_local_exists,
+    )
+    assert not d_missing.eligible and d_missing.reason_code == "local_source_missing"
+
+    # 3) 非本地源存储（SMB / Alipan / Alist 等）：绝不误用本地 os.path.exists，应放行给宿主校验
+    d_remote = transfer_retry.classify_failed_transfer_for_retry(
+        {**row_local_wash, "id": 22538, "src_storage": "smb", "dest_storage": "smb", "src": "/smb/missing_on_local.mkv"},
+        now_ts=now_ts,
+        success_src_fps=succ_fps,
+        latest_media_ep=latest_ep,
+        active_pending_task_ids=set(),
+        retry_ledger={},
+        local_exists_fn=lambda _p: False,
+    )
+    assert d_remote.eligible is True
+
+    # 4) 画质降级覆写拦截 / 识别失败 / 磁盘空间不足 -> 严禁重试
+    for bad_patch, expected_code in [
+        ({"failure_stage": "overwrite", "errmsg": "拒绝画质降级覆盖"}, "non_retryable_stage"),
+        ({"failure_stage": "recognize", "errmsg": "未识别媒体"}, "non_retryable_stage"),
+        ({"failure_stage": "transfer", "errmsg": "No space left on device"}, "permanent_or_guarded_error"),
+        ({"failure_stage": "transfer", "errmsg": "Permission denied"}, "permanent_or_guarded_error"),
+        ({"failure_stage": "", "errmsg": "未知业务拒绝"}, "unclassified_non_transient_error"),
+        ({"auto_paused": True}, "auto_paused"),
+        ({"src": "/dl/Show/SPs/NCED01.mkv"}, "extra_or_sample_file"),
+        ({"date": "2026-12-29 21:29:00"}, "settling"),
+        ({"date": "2026-12-20 10:00:00"}, "expired_lookback"),
+    ]:
+        dec = transfer_retry.classify_failed_transfer_for_retry(
+            {**row_local_wash, **bad_patch},
+            now_ts=now_ts,
+            success_src_fps=succ_fps,
+            latest_media_ep=latest_ep,
+            active_pending_task_ids=set(),
+            retry_ledger={},
+            local_exists_fn=_local_exists,
+        )
+        assert not dec.eligible and dec.reason_code == expected_code, f"got {dec}"
+
+    # 5) 旧版无 failure_stage 但明确为网络超时临时错 -> 允许重试
+    d_legacy_ok = transfer_retry.classify_failed_transfer_for_retry(
+        {**row_local_wash, "failure_stage": "", "errmsg": "连接超时 timeout，请稍后重试"},
+        now_ts=now_ts,
+        success_src_fps=succ_fps,
+        latest_media_ep=latest_ep,
+        active_pending_task_ids=set(),
+        retry_ledger={},
+        local_exists_fn=_local_exists,
+    )
+    assert d_legacy_ok.eligible is True
+
+    # 6) 已被更新版本覆盖 / 同源文件已成功 / 在排队或人工复核 -> 跳过
+    d_superseded = transfer_retry.classify_failed_transfer_for_retry(
+        {
+            **row_local_wash,
+            "id": 22179,
+            "media_id": "254480",
+            "episodes": "E17",
+            "date": "2026-12-28 21:17:48",
+        },
+        now_ts=now_ts,
+        success_src_fps=succ_fps,
+        latest_media_ep=latest_ep,
+        active_pending_task_ids=set(),
+        retry_ledger={},
+        local_exists_fn=_local_exists,
+    )
+    assert not d_superseded.eligible and d_superseded.reason_code == "superseded_by_newer_success"
+
+    d_same_src = transfer_retry.classify_failed_transfer_for_retry(
+        {**row_local_wash, "id": 22501, "src": "/dl/Movie.2026.mkv"},
+        now_ts=now_ts,
+        success_src_fps=succ_fps,
+        latest_media_ep=latest_ep,
+        active_pending_task_ids=set(),
+        retry_ledger={},
+        local_exists_fn=_local_exists,
+    )
+    assert not d_same_src.eligible and d_same_src.reason_code == "same_source_succeeded"
+
+    d_pending = transfer_retry.classify_failed_transfer_for_retry(
+        row_local_wash,
+        now_ts=now_ts,
+        success_src_fps=succ_fps,
+        latest_media_ep=latest_ep,
+        active_pending_task_ids={"task-a"},
+        retry_ledger={},
+        local_exists_fn=_local_exists,
+    )
+    assert not d_pending.eligible and d_pending.reason_code == "pending_or_manual_review"
+
+    d_pending_src = transfer_retry.classify_failed_transfer_for_retry(
+        {**row_local_wash, "transfer_task_id": None},
+        now_ts=now_ts,
+        success_src_fps=succ_fps,
+        latest_media_ep=latest_ep,
+        active_pending_task_ids=set(),
+        active_pending_src_fps={transfer_retry.make_src_fingerprint("local", row_local_wash["src"])},
+        retry_ledger={},
+        local_exists_fn=_local_exists,
+    )
+    assert not d_pending_src.eligible and d_pending_src.reason_code == "pending_or_manual_review"
+
+    # 7) 冷却与最大重试次数上限
+    d_cool = transfer_retry.classify_failed_transfer_for_retry(
+        row_local_wash,
+        now_ts=now_ts,
+        success_src_fps=succ_fps,
+        latest_media_ep=latest_ep,
+        active_pending_task_ids=set(),
+        retry_ledger={"id:22536": {"attempts": 1, "last_attempt_ts": now_ts - 600}},
+        local_exists_fn=_local_exists,
+    )
+    assert not d_cool.eligible and d_cool.reason_code == "cooldown"
+
+    d_max = transfer_retry.classify_failed_transfer_for_retry(
+        row_local_wash,
+        now_ts=now_ts,
+        success_src_fps=succ_fps,
+        latest_media_ep=latest_ep,
+        active_pending_task_ids=set(),
+        retry_ledger={"id:22536": {"attempts": 3, "last_attempt_ts": now_ts - 7200}},
+        local_exists_fn=_local_exists,
+    )
+    assert not d_max.eligible and d_max.reason_code == "max_attempts_reached"
+
+
+def test_v230_transfer_retry_plugin_e2e_service_api_and_outage_halt(tmp_path):
+    mod, PluginCls, _FakeEvent, _FakeMSH = _load_plugin_class()
+    plugin = PluginCls()
+    # 明确关闭 .strm / 不配置任何 115 或 Emby 路径，验证纯本地环境下自动重试仍完整工作
+    plugin.init_plugin(
+        {
+            "enabled": True,
+            "enable_strm_sync": False,
+            "strm_root": "",
+            "enable_transfer_retry": True,
+            "transfer_retry_interval_minutes": 20,
+            "transfer_retry_max_attempts": 2,
+            "transfer_retry_max_per_run": 5,
+            "notify": True,
+        }
+    )
+
+    services = plugin.get_service()
+    svc_ids = {s["id"] for s in services}
+    assert "LibraryGuard_transfer_retry" in svc_ids
+    assert "LibraryGuard_strm_sync" not in svc_ids
+
+    f1 = tmp_path / "Show.S01E01.mkv"
+    f2 = tmp_path / "Show.S01E02.mkv"
+    f3 = tmp_path / "Show.S01E03.mkv"
+    for f in (f1, f2, f3):
+        f.write_text("video", encoding="utf-8")
+
+    # 1) 待整理队列查询异常时必须安全中止，不盲目重排
+    with patch.object(plugin, "_load_active_pending_transfers", return_value=None):
+        res_abort = plugin.run_failed_transfer_retry(trigger="schedule")
+        assert res_abort["success"] is False
+
+    # 2) 正常重排：仅提交 transfer 临时失败，跳过 overwrite 拦截，记录账本并通知
+    failed_sample = [
+        {
+            "id": 101,
+            "status": False,
+            "type": "电视剧",
+            "title": "测试剧",
+            "media_source": "themoviedb",
+            "media_id": "1001",
+            "seasons": "S01",
+            "episodes": "E01",
+            "src_storage": "local",
+            "dest_storage": "local",
+            "src": str(f1),
+            "mode": "copy",
+            "errmsg": "整理操作多次失败，请稍后重试",
+            "failure_stage": "transfer",
+            "auto_paused": False,
+            "transfer_task_id": "tk-101",
+            "date": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 600)),
+        },
+        {
+            "id": 102,
+            "status": False,
+            "type": "电视剧",
+            "title": "测试剧",
+            "media_source": "themoviedb",
+            "media_id": "1001",
+            "seasons": "S01",
+            "episodes": "E02",
+            "src_storage": "local",
+            "dest_storage": "local",
+            "src": str(f2),
+            "mode": "copy",
+            "errmsg": "拒绝画质降级覆盖",
+            "failure_stage": "overwrite",
+            "auto_paused": False,
+            "transfer_task_id": "tk-102",
+            "date": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 600)),
+        },
+    ]
+
+    with (
+        patch.object(plugin, "_load_active_pending_transfers", return_value=(set(), set())),
+        patch.object(plugin, "_load_recent_failed_transfer_rows", return_value=failed_sample),
+        patch.object(plugin, "_load_recent_transfer_rows", return_value=[]),
+        patch.object(plugin, "_submit_failed_transfer_retry", return_value=("submitted", "已提交重新整理")) as mock_submit,
+        patch.object(plugin, "_send_notify") as mock_notify,
+    ):
+        res_run = plugin.run_failed_transfer_retry(trigger="schedule")
+        assert res_run["success"] is True
+        assert res_run["submitted"] == 1
+        assert res_run["skipped"] == 1
+        mock_submit.assert_called_once()
+        mock_notify.assert_called_once()
+
+        # 冷却期内再次定时运行不应重复提交
+        res_cool = plugin.run_failed_transfer_retry(trigger="schedule")
+        assert res_cool["submitted"] == 0
+        assert mock_submit.call_count == 1
+
+        # 手动触发（cooldown_minutes=0）在冷却期内应允许立即重试（不超过 max_attempts=2）
+        res_manual = plugin.run_failed_transfer_retry(trigger="manual")
+        assert res_manual["submitted"] == 1
+        assert mock_submit.call_count == 2
+
+    # 验证详情页展示按钮与重排记录表
+    page_json = json.dumps(plugin.get_page(), ensure_ascii=False)
+    assert "重试失败整理" in page_json
+    assert "最近整理失败自动重试" in page_json
+    assert "#101" in page_json
+
+    # 3) 连续 2 条提交失败时提前暂停本轮（防存储故障风暴）
+    outage_rows = [
+        {**failed_sample[0], "id": 201, "src": str(f1)},
+        {**failed_sample[0], "id": 202, "src": str(f2)},
+        {**failed_sample[0], "id": 203, "src": str(f3)},
+    ]
+    plugin.save_data("transfer_retry_ledger", {})
+    with (
+        patch.object(plugin, "_load_active_pending_transfers", return_value=(set(), set())),
+        patch.object(plugin, "_load_recent_failed_transfer_rows", return_value=outage_rows),
+        patch.object(plugin, "_load_recent_transfer_rows", return_value=[]),
+        patch.object(plugin, "_submit_failed_transfer_retry", return_value=("failed", "目标存储离线")) as mock_fail_submit,
+        patch.object(plugin, "_send_notify") as mock_outage_notify,
+    ):
+        res_out = plugin.run_failed_transfer_retry(trigger="schedule")
+        assert res_out["success"] is False
+        assert res_out["halted"] is True
+        assert mock_fail_submit.call_count == 2  # 第 3 条被提前中止
+        mock_outage_notify.assert_called_once()
+
+    # 3b) 宿主返回 skipped 不计入 submitted、不增加尝试次数、不触发连续失败中止
+    plugin.save_data("transfer_retry_ledger", {})
+    with (
+        patch.object(plugin, "_load_active_pending_transfers", return_value=(set(), set())),
+        patch.object(plugin, "_load_recent_failed_transfer_rows", return_value=outage_rows),
+        patch.object(plugin, "_load_recent_transfer_rows", return_value=[]),
+        patch.object(plugin, "_submit_failed_transfer_retry", return_value=("skipped", "文件已整理过")),
+        patch.object(plugin, "_send_notify") as mock_skip_notify,
+    ):
+        res_skip = plugin.run_failed_transfer_retry(trigger="schedule")
+        assert res_skip["success"] is True
+        assert res_skip["submitted"] == 0
+        assert res_skip["failed"] == 0
+        assert res_skip["skipped"] == 3
+        assert res_skip["halted"] is False
+        assert plugin.get_data("transfer_retry_ledger") == {}
+        mock_skip_notify.assert_not_called()
+
+    # 4) FastAPI 鉴权 + JSON body + 严格三键信封校验
+    app = FastAPI()
+    for r in plugin.get_api():
+        app.add_api_route(r["path"], r["endpoint"], methods=r["methods"], dependencies=r.get("dependencies"))
+    client = TestClient(app)
+
+    def _fake_verify_token(request, response, jwt_token=None, api_key=None, api_token=None):
+        if jwt_token == "admin-jwt":
+            return SimpleNamespace(super_user=True, username="admin")
+        if jwt_token == "user-jwt":
+            return SimpleNamespace(super_user=False, username="guest")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="未认证")
+
+    with (
+        patch.object(mod, "_import_host_security", return_value=_fake_verify_token),
+        patch.object(plugin, "_load_active_pending_transfers", return_value=(set(), set())),
+        patch.object(plugin, "_load_recent_failed_transfer_rows", return_value=[]),
+    ):
+        assert client.post("/retry_failed_transfers_now", json={"dry_run": True}).status_code == 401
+        assert client.post("/retry_failed_transfers_now", json={"dry_run": True}, headers={"Authorization": "Bearer user-jwt"}).status_code == 403
+        resp = client.post("/retry_failed_transfers_now", json={"dry_run": True}, headers={"Authorization": "Bearer admin-jwt"})
+        assert resp.status_code == 200
+        body = resp.json()
+        assert set(body.keys()) == {"success", "message", "data"}
+        assert body["success"] is True
+
+
+def test_v230_transfer_retry_audit_hardening(tmp_path):
+    """覆盖冷审查全部边界：持久/非持久非破坏提交、TransferIntercept 防重放、pending 状态兼容、时区/负偏移、音乐/多集、倒序与 N+1。"""
+    from datetime import timezone, timedelta
+
+    mod, PluginCls, _FakeEvent, _FakeMSH = _load_plugin_class()
+    plugin = PluginCls()
+    plugin.init_plugin({"enabled": True, "enable_transfer_retry": True})
+
+    # 1. LibraryGuard 自身的 TransferIntercept 摘要即使被宿主标为 failure_stage="transfer"，也绝不被重试
+    now_ts = time.time()
+    ts_old = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now_ts - 600))
+    intercept_msgs = [
+        "文件被识别为第 3 季，但 TMDB 仅有第 1~2 季",
+        "集数 E15 超出 TMDB 第 1 季总集数（12 集）",
+        "源路径包含第 2 季特征，但系统准备归入第 1 季",
+        "源片年份 2025 与目标第 1 季（2020）不符，更接近 S02(2025)",
+        "综艺日期 2025-04-12 对应 TMDB 第 1 季 E03（原识别为 E05）",
+        "自定义未知插件拒绝原因",
+        "不可重试的业务拒绝",
+    ]
+    for idx, msg in enumerate(intercept_msgs, start=1):
+        dec = transfer_retry.classify_failed_transfer_for_retry(
+            {
+                "id": 9000 + idx,
+                "status": False,
+                "type": "电视剧",
+                "title": "测试剧",
+                "seasons": "S01",
+                "episodes": "E01",
+                "src_storage": "smb",
+                "src": f"/nas/show_{idx}.mkv",
+                "failure_stage": "transfer",
+                "errmsg": msg,
+                "date": ts_old,
+            },
+            now_ts=now_ts,
+            success_src_fps=set(),
+            latest_media_ep={},
+            active_pending_task_ids=set(),
+            retry_ledger={},
+        )
+        assert not dec.eligible, f"不应允许重试拦截消息: {msg}"
+
+    # 1b. 已在 intercepted_transfers 登记的路径，即便报错含临时关键词也不自动重试
+    dec_guard = transfer_retry.classify_failed_transfer_for_retry(
+        {
+            "id": 9100,
+            "status": False,
+            "type": "电视剧",
+            "title": "测试剧",
+            "seasons": "S01",
+            "episodes": "E01",
+            "src_storage": "smb",
+            "src": "/nas/guarded.mkv",
+            "failure_stage": "transfer",
+            "errmsg": "整理操作多次失败，请稍后重试",
+            "date": ts_old,
+        },
+        now_ts=now_ts,
+        success_src_fps=set(),
+        latest_media_ep={},
+        active_pending_task_ids=set(),
+        retry_ledger={},
+        intercepted_src_fps={"*::/nas/guarded.mkv"},
+    )
+    assert not dec_guard.eligible and dec_guard.reason_code == "intercepted_by_guard"
+
+    # 2. ISO-8601 时区偏移解析准确 & 负偏移（未来时间戳）触发 settling 保护
+    tz_p8 = timezone(timedelta(hours=8))
+    ts_utc = transfer_retry.parse_history_timestamp("2026-12-29T00:00:00Z")
+    ts_cst = transfer_retry.parse_history_timestamp("2026-12-29T08:00:00+08:00")
+    ts_naive = transfer_retry.parse_history_timestamp("2026-12-29 08:00:00", tz=tz_p8)
+    assert ts_utc is not None and ts_cst is not None and ts_naive is not None
+    assert abs(ts_utc - ts_cst) < 1e-6
+    assert abs(ts_cst - ts_naive) < 1e-6
+
+    dec_future = transfer_retry.classify_failed_transfer_for_retry(
+        {
+            "id": 9101,
+            "status": False,
+            "type": "电影",
+            "title": "未来时间戳",
+            "src_storage": "smb",
+            "src": "/nas/future.mkv",
+            "failure_stage": "transfer",
+            "errmsg": "连接超时，请稍后重试",
+            "date": "2026-12-29T08:05:00+08:00",
+        },
+        now_ts=ts_cst,
+        success_src_fps=set(),
+        latest_media_ep={},
+        active_pending_task_ids=set(),
+        retry_ledger={},
+        host_tz=tz_p8,
+        settle_seconds=180,
+    )
+    assert not dec_future.eligible and dec_future.reason_code == "settling"
+
+    # 3. 音乐专辑同 media_id 多轨：曲目 2 晚于曲目 1 成功时，曲目 1 绝不被误判 superseded_by_newer_success
+    music_success = [
+        {
+            "id": 9202,
+            "status": True,
+            "type": "音乐",
+            "media_source": "musicbrainz",
+            "media_id": "alb-1",
+            "src_storage": "smb",
+            "src": "/music/album/02.flac",
+            "date": "2026-12-29 08:10:00",
+        }
+    ]
+    m_fps, m_ep = transfer_retry.build_success_index(music_success, host_tz=tz_p8)
+    assert m_ep == {}
+    dec_music = transfer_retry.classify_failed_transfer_for_retry(
+        {
+            "id": 9201,
+            "status": False,
+            "type": "音乐",
+            "title": "测试专辑",
+            "media_source": "musicbrainz",
+            "media_id": "alb-1",
+            "src_storage": "smb",
+            "src": "/music/album/01.flac",
+            "failure_stage": "transfer",
+            "errmsg": "上传文件失败，请稍后重试",
+            "date": "2026-12-29 08:00:00",
+        },
+        now_ts=ts_cst + 3600,
+        success_src_fps=m_fps,
+        latest_media_ep=m_ep,
+        active_pending_task_ids=set(),
+        retry_ledger={},
+        host_tz=tz_p8,
+    )
+    assert dec_music.eligible
+
+    # 4. 多集范围与单集补零归一化：E1 失败被更新的 E01-E02 替代；E01-E02 失败仅 E01 成功时不跳过，E01+E02 均成功才跳过
+    multi_succ = [
+        {
+            "id": 9305,
+            "status": True,
+            "type": "电视剧",
+            "media_source": "themoviedb",
+            "media_id": "5001",
+            "seasons": "S01",
+            "episodes": "E01-E02",
+            "src_storage": "smb",
+            "src": "/tv/s01e01e02.mkv",
+            "date": "2026-12-29 08:30:00",
+        }
+    ]
+    ms_fps, ms_ep = transfer_retry.build_success_index(multi_succ, host_tz=tz_p8)
+    dec_e1_sup = transfer_retry.classify_failed_transfer_for_retry(
+        {
+            "id": 9301,
+            "status": False,
+            "type": "电视剧",
+            "media_source": "themoviedb",
+            "media_id": "5001",
+            "seasons": "S1",
+            "episodes": "E1",
+            "src_storage": "smb",
+            "src": "/tv/s01e01_old.mkv",
+            "failure_stage": "transfer",
+            "errmsg": "网络超时",
+            "date": "2026-12-29 08:00:00",
+        },
+        now_ts=ts_cst + 3600,
+        success_src_fps=ms_fps,
+        latest_media_ep=ms_ep,
+        active_pending_task_ids=set(),
+        retry_ledger={},
+        host_tz=tz_p8,
+    )
+    assert not dec_e1_sup.eligible and dec_e1_sup.reason_code == "superseded_by_newer_success"
+
+    only_e1_succ = [{**multi_succ[0], "episodes": "E01", "src": "/tv/e01.mkv"}]
+    oe_fps, oe_ep = transfer_retry.build_success_index(only_e1_succ, host_tz=tz_p8)
+    dec_range_keep = transfer_retry.classify_failed_transfer_for_retry(
+        {
+            "id": 9302,
+            "status": False,
+            "type": "电视剧",
+            "media_source": "themoviedb",
+            "media_id": "5001",
+            "seasons": "S01",
+            "episodes": "E01-E02",
+            "src_storage": "smb",
+            "src": "/tv/s01e01e02_fail.mkv",
+            "failure_stage": "transfer",
+            "errmsg": "网络超时",
+            "date": "2026-12-29 08:00:00",
+        },
+        now_ts=ts_cst + 3600,
+        success_src_fps=oe_fps,
+        latest_media_ep=oe_ep,
+        active_pending_task_ids=set(),
+        retry_ledger={},
+        host_tz=tz_p8,
+    )
+    assert dec_range_keep.eligible
+
+    # 4b. select_retry_candidates 遇到异常非数字 id 也不崩溃
+    cands_bad, skipped_bad = transfer_retry.select_retry_candidates(
+        [{"id": "bad-id", "src": "/a.mkv", "failure_stage": "transfer", "errmsg": "网络超时"}],
+        now_ts=now_ts,
+        success_rows=[],
+        active_pending_task_ids=set(),
+        retry_ledger={},
+    )
+    assert cands_bad == [] and len(skipped_bad) == 1
+
+    # 5. _submit_failed_transfer_retry:
+    #    - 持久任务（有 transfer_task_id）走 redo_transfer_history，绝不触发 manual_transfer 删文件/历史
+    #    - 非持久任务走 manual_transfer(force=True, media_source=None, media_id=None, skip_success=True)
+    #    - 宿主返回 state="skipped" 映射为 ("skipped", ...)
+    redo_calls: list[int] = []
+    manual_calls: list[dict] = []
+
+    class _FakeTransferChain:
+        def redo_transfer_history(self, hid: int):
+            redo_calls.append(hid)
+            return True, f"已重新登记持久任务 #{hid}"
+
+        def manual_transfer(self, **kwargs):
+            manual_calls.append(kwargs)
+            if kwargs["fileitem"].path.endswith("already.mkv"):
+                return True, {"items": [{"state": "skipped", "message": "已整理过"}]}
+            return True, {"items": [{"state": "accepted", "message": "已进入队列"}]}
+
+    fake_chain_mod = types.ModuleType("app.chain.transfer")
+    fake_chain_mod.TransferChain = _FakeTransferChain
+
+    fake_file_mod = types.ModuleType("app.schemas.file")
+
+    class _FakeFileItem:
+        def __init__(self, **kw):
+            for k, v in kw.items():
+                setattr(self, k, v)
+
+    fake_file_mod.FileItem = _FakeFileItem
+
+    fake_types_mod = types.ModuleType("app.schemas.types")
+
+    class _FakeMediaType(str):
+        MUSIC = "音乐"
+
+        def __new__(cls, v):
+            return super().__new__(cls, v)
+
+    fake_types_mod.MediaType = _FakeMediaType
+
+    with patch.dict(
+        sys.modules,
+        {
+            "app.chain.transfer": fake_chain_mod,
+            "app.schemas.file": fake_file_mod,
+            "app.schemas.types": fake_types_mod,
+        },
+    ):
+        st_dur, _ = plugin._submit_failed_transfer_retry(
+            {
+                "id": 22536,
+                "transfer_task_id": "task-durable-1",
+                "src": "/dl/show.mkv",
+                "src_storage": "local",
+                "dest_storage": "u115",
+            }
+        )
+        assert st_dur == "submitted"
+        assert redo_calls == [22536]
+        assert manual_calls == []
+
+        st_leg, _ = plugin._submit_failed_transfer_retry(
+            {
+                "id": 10086,
+                "transfer_task_id": "",
+                "src": "/dl/legacy.mkv",
+                "src_storage": "smb",
+                "dest_storage": "smb",
+                "type": "电视剧",
+                "media_source": "custom_unknown",
+                "media_id": "999",
+                "seasons": "S01",
+                "episodes": "E02",
+            }
+        )
+        assert st_leg == "submitted"
+        assert len(manual_calls) == 1
+        assert manual_calls[0]["force"] is True
+        assert manual_calls[0]["media_source"] is None
+        assert manual_calls[0]["media_id"] is None
+        assert manual_calls[0]["skip_success"] is True
+        assert manual_calls[0]["sync_extra_files"] is False
+
+        st_sk, _ = plugin._submit_failed_transfer_retry(
+            {
+                "id": 10087,
+                "transfer_task_id": "",
+                "src": "/dl/already.mkv",
+                "src_storage": "smb",
+                "dest_storage": "smb",
+            }
+        )
+        assert st_sk == "skipped"
+
+    # 6. _load_active_pending_transfers 覆盖 settling + 旧版 state (accepted/planned/provider_pending) 并排除 failed/completed
+    fake_rows = [
+        SimpleNamespace(task_id="t-settle", storage="local", src_path="/a.mkv", execution_state="settling", state="running"),
+        SimpleNamespace(task_id="t-failed", storage="local", src_path="/b.mkv", execution_state="failed", state="accepted"),
+        SimpleNamespace(task_id="t-legacy-acc", storage="smb", src_path="/c.mkv", execution_state=None, state="accepted"),
+        SimpleNamespace(task_id="t-legacy-plan", storage="smb", src_path="/d.mkv", execution_state="", state="planned"),
+        SimpleNamespace(task_id="t-legacy-prov", storage="smb", src_path="/e.mkv", execution_state=None, state="provider_pending"),
+        SimpleNamespace(task_id="t-legacy-done", storage="smb", src_path="/f.mkv", execution_state=None, state="completed"),
+    ]
+
+    class _FakeSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def query(self, _model):
+            return SimpleNamespace(all=lambda: fake_rows)
+
+    fake_db_mod = types.ModuleType("app.db")
+    fake_db_mod.SessionFactory = _FakeSession
+    fake_tp_mod = types.ModuleType("app.db.models.transferpending")
+    fake_tp_mod.TransferPending = object
+    with patch.dict(sys.modules, {"app.db": fake_db_mod, "app.db.models.transferpending": fake_tp_mod}):
+        tids, fps = plugin._load_active_pending_transfers()
+        assert tids == {"t-settle", "t-legacy-acc", "t-legacy-plan", "t-legacy-prov"}
+        assert "local::/b.mkv" not in fps
+        assert "smb::/f.mkv" not in fps
+
+    # 7. _load_recent_failed_transfer_rows 回退路径保持最新优先（不反转 list_by_date）且不触发多余 N+1 oper.get
+    recent_date = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now_ts - 120))
+    fake_orm_desc = [
+        SimpleNamespace(id=300, status=False, src="/newest.mkv", date=recent_date, failure_stage="transfer", errmsg="网络超时"),
+        SimpleNamespace(id=200, status=False, src="/middle.mkv", date=recent_date, failure_stage="transfer", errmsg="网络超时"),
+        SimpleNamespace(id=100, status=False, src="/oldest.mkv", date=recent_date, failure_stage="transfer", errmsg="网络超时"),
+    ]
+    get_calls: list[int] = []
+
+    class _FakeOper:
+        def list_by_date(self, _since):
+            return fake_orm_desc
+
+        def get(self, hid: int):
+            get_calls.append(hid)
+            return None
+
+    with (
+        patch.dict(sys.modules, {"app.sdk.queries": None}),
+        patch.object(mod, "_get_transfer_history_oper", return_value=_FakeOper()),
+    ):
+        loaded = plugin._load_recent_failed_transfer_rows(lookback_hours=72, max_rows=2)
+        assert [r["id"] for r in loaded] == [300, 200]
+        assert get_calls == []
+
+    # 8. SDK 查询返回 TransferHistorySnapshot（带 src_fileitem，但隐藏 failure_stage/transfer_task_id/auto_paused）时必须正确补全
+    sdk_snap = SimpleNamespace(
+        id=22536,
+        status=False,
+        src="/dl/Show.S01E08.mkv",
+        src_storage="local",
+        dest_storage="u115",
+        src_fileitem={"storage": "local", "type": "file", "path": "/dl/Show.S01E08.mkv"},
+        errmsg="整理操作多次失败，请稍后重试",
+        date=recent_date,
+    )
+    hydrated_calls: list[int] = []
+
+    class _FakeSdkOper:
+        def get(self, hid: int):
+            hydrated_calls.append(hid)
+            return SimpleNamespace(
+                id=hid,
+                status=False,
+                src="/dl/Show.S01E08.mkv",
+                src_storage="local",
+                dest_storage="u115",
+                src_fileitem={"storage": "local", "type": "file", "path": "/dl/Show.S01E08.mkv"},
+                errmsg="整理操作多次失败，请稍后重试",
+                failure_stage="transfer",
+                transfer_task_id="task-22536",
+                auto_paused=True,
+                date=recent_date,
+            )
+
+    fake_sdk_q = types.ModuleType("app.sdk.queries")
+    fake_sdk_q.MAX_QUERY_PAGE_SIZE = 100
+    fake_sdk_q.QueryPageRequest = lambda **kw: SimpleNamespace(**kw)
+    fake_sdk_q.TransferHistoryFilter = lambda **kw: SimpleNamespace(**kw)
+    fake_sdk_q.list_transfer_history = lambda _flt, _page: SimpleNamespace(items=[sdk_snap], has_next=False)
+
+    with (
+        patch.dict(sys.modules, {"app.sdk.queries": fake_sdk_q, "app.db": None}),
+        patch.object(mod, "_get_transfer_history_oper", return_value=_FakeSdkOper()),
+    ):
+        sdk_loaded = plugin._load_recent_failed_transfer_rows(lookback_hours=72, max_rows=10)
+        assert hydrated_calls == [22536]
+        assert len(sdk_loaded) == 1
+        assert sdk_loaded[0]["failure_stage"] == "transfer"
+        assert sdk_loaded[0]["transfer_task_id"] == "task-22536"
+        assert sdk_loaded[0]["auto_paused"] is True
+
+
 
 
 

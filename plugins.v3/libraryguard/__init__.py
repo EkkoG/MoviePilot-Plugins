@@ -6,6 +6,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -113,6 +114,22 @@ from .strm_sync import (
     save_strm_state,
     scan_strm_candidates,
 )
+from .transfer_retry import (
+    ACTIVE_PENDING_STATES,
+    DEFAULT_MAX_CONSECUTIVE_SUBMIT_FAILURES,
+    DEFAULT_RETRY_COOLDOWN_MINUTES,
+    DEFAULT_RETRY_LOOKBACK_HOURS,
+    DEFAULT_RETRY_MAX_ATTEMPTS,
+    DEFAULT_RETRY_MAX_PER_RUN,
+    DEFAULT_RETRY_SETTLE_SECONDS,
+    LEGACY_ACTIVE_PENDING_STATES,
+    make_src_fingerprint,
+    normalize_storage_name,
+    parse_history_episode_detail,
+    parse_history_season_number,
+    prune_retry_ledger,
+    select_retry_candidates,
+)
 
 _T = TypeVar("_T")
 
@@ -138,6 +155,7 @@ _MAX_INTERCEPTED_RECORDS = 100
 _MAX_PENDING_RULES = 50
 _MAX_RULE_HISTORY = 200
 _MAX_RECENT_STRM = 60
+_MAX_RECENT_RETRIES = 60
 _TRANSFER_STRM_DEBOUNCE_SEC = 90.0
 _TMDB_SEASONS_CACHE_TTL = 21600.0
 _TMDB_SEASON0_CACHE_TTL = 1800.0
@@ -408,10 +426,10 @@ class LibraryGuard(_PluginBase):
     plugin_desc = (
         "搜索订阅自动预配识别词与综艺非正片排除词，通过搜索选择/提交前钩子与日志闭环自强化综艺词典和缺集自诊，"
         "整理入库与覆写前同步拦截错季、超集、综艺非正片混入、日期/上下集策略不符及画质降级并自动修复重整，"
-        "自动刷新被覆盖的 .strm 媒体信息，定时巡检跨季与杜比视界 P5。"
+        "自动重试文件转移阶段的临时失败，自动刷新被覆盖的 .strm 媒体信息，定时巡检跨季与杜比视界 P5。"
     )
     plugin_icon = "Emby_A.png"
-    plugin_version = "2.2.4"
+    plugin_version = "2.3.0"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "libraryguard_"
@@ -426,6 +444,7 @@ class LibraryGuard(_PluginBase):
         self._audit_lock = threading.Lock()
         self._learn_lock = threading.Lock()
         self._strm_lock = threading.Lock()
+        self._retry_lock = threading.Lock()
         self._dl_pool_lock = threading.Lock()
         self._dl_pool: Optional[ThreadPoolExecutor] = None
         self._in_flight_keys: Set[str] = set()
@@ -456,6 +475,10 @@ class LibraryGuard(_PluginBase):
         self._auto_apply_rules: bool = True
         self._auto_retransfer_healed: bool = True
         self._enable_strm_sync: bool = False
+        self._enable_transfer_retry: bool = True
+        self._transfer_retry_interval_minutes: int = 30
+        self._transfer_retry_max_attempts: int = DEFAULT_RETRY_MAX_ATTEMPTS
+        self._transfer_retry_max_per_run: int = DEFAULT_RETRY_MAX_PER_RUN
         self._enable_llm: bool = True
         self._notify: bool = True
         self._media_server: str = ""
@@ -486,6 +509,16 @@ class LibraryGuard(_PluginBase):
             self._auto_apply_rules = bool(config.get("auto_apply_rules", True))
             self._auto_retransfer_healed = bool(config.get("auto_retransfer_healed", True))
             self._enable_strm_sync = bool(config.get("enable_strm_sync", False))
+            self._enable_transfer_retry = bool(config.get("enable_transfer_retry", True))
+            self._transfer_retry_interval_minutes = _safe_int(
+                config.get("transfer_retry_interval_minutes"), 30, 5, 1440
+            )
+            self._transfer_retry_max_attempts = _safe_int(
+                config.get("transfer_retry_max_attempts"), DEFAULT_RETRY_MAX_ATTEMPTS, 1, 10
+            )
+            self._transfer_retry_max_per_run = _safe_int(
+                config.get("transfer_retry_max_per_run"), DEFAULT_RETRY_MAX_PER_RUN, 1, 30
+            )
             self._enable_llm = bool(config.get("enable_llm", True))
             self._notify = bool(config.get("notify", True))
             self._media_server = str(config.get("media_server") or "").strip()
@@ -513,6 +546,10 @@ class LibraryGuard(_PluginBase):
                 auto_apply_rules=self._auto_apply_rules,
                 auto_retransfer_healed=self._auto_retransfer_healed,
                 enable_strm_sync=self._enable_strm_sync,
+                enable_transfer_retry=self._enable_transfer_retry,
+                transfer_retry_interval_minutes=self._transfer_retry_interval_minutes,
+                transfer_retry_max_attempts=self._transfer_retry_max_attempts,
+                transfer_retry_max_per_run=self._transfer_retry_max_per_run,
                 enable_llm=self._enable_llm,
                 notify=self._notify,
                 media_server=self._media_server,
@@ -3669,6 +3706,7 @@ class LibraryGuard(_PluginBase):
             "seasons": _field_of(r, "seasons"),
             "episodes": _field_of(r, "episodes"),
             "src": _field_of(r, "src"),
+            "src_storage": _field_of(r, "src_storage"),
             "dest": _field_of(r, "dest"),
             "date": _field_of(r, "date"),
         }
@@ -3717,7 +3755,7 @@ class LibraryGuard(_PluginBase):
         try:
             oper = _get_transfer_history_oper()
             rows = oper.list_by_date(since_str) or []
-            return [cls._normalize_transfer_row(r) for r in reversed(rows)][:max_rows]
+            return [cls._normalize_transfer_row(r) for r in rows][:max_rows]
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[LibraryGuard] 读取整理记录失败: {exc}")
             return []
@@ -3824,6 +3862,16 @@ class LibraryGuard(_PluginBase):
                     "name": "媒体库守护 .strm 刷新",
                     "trigger": IntervalTrigger(minutes=cfg.strm_sync_interval_minutes, timezone=settings.TZ),
                     "func": self._scheduled_strm_job,
+                    "kwargs": {},
+                }
+            )
+        if cfg.enable_transfer_retry:
+            services.append(
+                {
+                    "id": f"{self.__class__.__name__}_transfer_retry",
+                    "name": "媒体库守护失败整理自动重试",
+                    "trigger": IntervalTrigger(minutes=cfg.transfer_retry_interval_minutes, timezone=settings.TZ),
+                    "func": self._scheduled_transfer_retry_job,
                     "kwargs": {},
                 }
             )
@@ -4111,6 +4159,549 @@ class LibraryGuard(_PluginBase):
         return self.run_strm_sync(dry_run=False, trigger="schedule")
 
     # ------------------------------------------------------------------
+    # 模块 H：通用整理失败自动重试（存储无关，兼容本地/SMB/各类网盘）
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _normalize_failed_transfer_row(r: Any) -> Dict[str, Any]:
+        return {
+            "id": _field_of(r, "id"),
+            "status": bool(_field_of(r, "status")),
+            "type": _field_of(r, "type"),
+            "title": _field_of(r, "title"),
+            "year": _field_of(r, "year"),
+            "media_source": _field_of(r, "media_source"),
+            "media_id": _field_of(r, "media_id"),
+            "tmdb_id": _field_of(r, "tmdbid"),
+            "music_type": _field_of(r, "music_type"),
+            "seasons": _field_of(r, "seasons"),
+            "episodes": _field_of(r, "episodes"),
+            "episode_group": _field_of(r, "episode_group"),
+            "episode_format": _field_of(r, "episode_format"),
+            "episode_detail": _field_of(r, "episode_detail"),
+            "episode_offset": _field_of(r, "episode_offset"),
+            "episode_part": _field_of(r, "episode_part"),
+            "src": _field_of(r, "src"),
+            "src_storage": _field_of(r, "src_storage"),
+            "src_fileitem": _field_of(r, "src_fileitem"),
+            "dest": _field_of(r, "dest"),
+            "dest_storage": _field_of(r, "dest_storage"),
+            "mode": _field_of(r, "mode"),
+            "downloader": _field_of(r, "downloader"),
+            "download_hash": _field_of(r, "download_hash"),
+            "errmsg": _field_of(r, "errmsg"),
+            "failure_stage": _field_of(r, "failure_stage"),
+            "auto_paused": bool(_field_of(r, "auto_paused")),
+            "transfer_task_id": _field_of(r, "transfer_task_id"),
+            "date": _field_of(r, "date"),
+        }
+
+    @staticmethod
+    def _load_active_pending_transfers() -> Optional[Tuple[Set[str], Set[str]]]:
+        """读取当前排队/运行/待人工复核的持久整理任务集合；旧版无此表返回空集，查询异常返回 None（安全中止）。"""
+        try:
+            from app.db import SessionFactory
+            from app.db.models.transferpending import TransferPending
+        except ImportError:
+            return set(), set()
+
+        try:
+            task_ids: Set[str] = set()
+            src_fps: Set[str] = set()
+            with SessionFactory() as db:
+                rows = db.query(TransferPending).all() or []
+                for row in rows:
+                    exec_state = str(getattr(row, "execution_state", None) or "").strip().lower()
+                    if exec_state:
+                        is_active = exec_state in ACTIVE_PENDING_STATES
+                    else:
+                        legacy_state = str(getattr(row, "state", None) or "").strip().lower()
+                        is_active = legacy_state in LEGACY_ACTIVE_PENDING_STATES
+                    if not is_active:
+                        continue
+                    tid = str(getattr(row, "task_id", "") or "").strip()
+                    if tid:
+                        task_ids.add(tid)
+                    src_p = str(getattr(row, "src_path", "") or "").strip()
+                    if src_p:
+                        src_fps.add(make_src_fingerprint(getattr(row, "storage", None), src_p))
+            return task_ids, src_fps
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[LibraryGuard] 读取待整理任务状态失败，本轮跳过自动重试: {exc}")
+            return None
+
+    @classmethod
+    def _load_recent_failed_transfer_rows(cls, lookback_hours: int, *, max_rows: int = 200) -> List[Dict[str, Any]]:
+        since_dt = datetime.now(_resolve_host_tz()) - timedelta(hours=max(1, int(lookback_hours)))
+        since_str = since_dt.strftime("%Y-%m-%d %H:%M:%S")
+        oper = None
+        try:
+            oper = _get_transfer_history_oper()
+        except Exception:  # noqa: BLE001
+            oper = None
+
+        raw_rows: List[Any] = []
+        used_sdk = False
+        try:
+            from app.sdk.queries import (
+                MAX_QUERY_PAGE_SIZE,
+                QueryPageRequest,
+                TransferHistoryFilter,
+                list_transfer_history,
+            )
+
+            page_no = 1
+            page_size = MAX_QUERY_PAGE_SIZE
+            while len(raw_rows) < max_rows:
+                page = list_transfer_history(
+                    TransferHistoryFilter(status=False),
+                    QueryPageRequest(page=page_no, count=page_size),
+                )
+                items = list(getattr(page, "items", None) or [])
+                if not items:
+                    break
+                reached_older = False
+                for r in items:
+                    d_str = str(_field_of(r, "date") or "").strip()
+                    if d_str and d_str < since_str:
+                        reached_older = True
+                        continue
+                    raw_rows.append(r)
+                    if len(raw_rows) >= max_rows:
+                        break
+                has_next = getattr(page, "has_next", None)
+                if reached_older or (has_next is False) or (has_next is None and len(items) < page_size):
+                    break
+                page_no += 1
+            used_sdk = True
+        except ImportError:
+            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[LibraryGuard] 通过 SDK queries 读取失败整理记录失败，尝试回退: {exc}")
+
+        if not used_sdk and oper is not None:
+            try:
+                rows = oper.list_by_date(since_str[:10] + " 00:00:00") or []
+                for r in rows:
+                    if bool(_field_of(r, "status")):
+                        continue
+                    d_str = str(_field_of(r, "date") or "").strip()
+                    if d_str and d_str < since_str:
+                        continue
+                    raw_rows.append(r)
+                    if len(raw_rows) >= max_rows:
+                        break
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[LibraryGuard] 读取失败整理记录失败: {exc}")
+                return []
+
+        # SDK 查询快照 (app.schemas.query.TransferHistorySnapshot) 虽含 src_fileitem，但刻意隐藏
+        # failure_stage / transfer_task_id / auto_paused 等内部字段；按需批量补全，避免误跳或 N+1 查询
+        def _has_detail_fields(obj: Any) -> bool:
+            required = ("failure_stage", "transfer_task_id", "auto_paused")
+            if isinstance(obj, dict):
+                return all(k in obj for k in required)
+            return all(hasattr(obj, k) for k in required)
+
+        hydrated_by_id: Dict[int, Any] = {}
+        missing_hids: List[int] = []
+        if used_sdk:
+            for r in raw_rows:
+                if _has_detail_fields(r):
+                    continue
+                hid = _field_of(r, "id")
+                try:
+                    hid_int = int(hid)
+                except (TypeError, ValueError):
+                    hid_int = 0
+                if hid_int > 0:
+                    missing_hids.append(hid_int)
+
+        if missing_hids:
+            batch_loaded = False
+            try:
+                from app.db import SessionFactory
+                from app.db.models.transferhistory import TransferHistory
+
+                with SessionFactory() as db:
+                    db_rows = (
+                        db.query(TransferHistory)
+                        .filter(TransferHistory.id.in_(missing_hids))
+                        .all()
+                        or []
+                    )
+                    for dr in db_rows:
+                        dr_id = _field_of(dr, "id")
+                        if dr_id:
+                            hydrated_by_id[int(dr_id)] = cls._normalize_failed_transfer_row(dr)
+                batch_loaded = True
+            except Exception:  # noqa: BLE001
+                batch_loaded = False
+
+            if not batch_loaded and oper is not None:
+                for hid_int in missing_hids:
+                    try:
+                        hydrated = oper.get(hid_int)
+                        if hydrated is not None:
+                            hydrated_by_id[hid_int] = cls._normalize_failed_transfer_row(hydrated)
+                    except Exception:  # noqa: BLE001
+                        pass
+
+        out: List[Dict[str, Any]] = []
+        for r in raw_rows:
+            hid = _field_of(r, "id")
+            try:
+                hid_int = int(hid)
+            except (TypeError, ValueError):
+                hid_int = 0
+            norm = hydrated_by_id.get(hid_int) or cls._normalize_failed_transfer_row(r)
+            if not norm.get("status"):
+                out.append(norm)
+        return out
+
+    @staticmethod
+    def _restore_retry_fileitem(row: Dict[str, Any]) -> Any:
+        from app.schemas.file import FileItem
+
+        payload = row.get("src_fileitem")
+        if isinstance(payload, str) and payload.strip():
+            try:
+                payload = json.loads(payload)
+            except ValueError:
+                payload = None
+        if isinstance(payload, dict) and payload.get("path"):
+            if hasattr(FileItem, "model_validate"):
+                return FileItem.model_validate(payload)
+            return FileItem(**payload)
+
+        src = str(row.get("src") or "").strip()
+        storage = normalize_storage_name(row.get("src_storage"))
+        name = os.path.basename(src.replace("\\", "/"))
+        stem, ext = os.path.splitext(name)
+        return FileItem(
+            storage=storage,
+            type="file",
+            path=src,
+            name=name,
+            basename=stem,
+            extension=ext.lstrip("."),
+        )
+
+    def _submit_failed_transfer_retry(self, row: Dict[str, Any]) -> Tuple[str, str]:
+        """以非破坏方式提交失败整理重试，返回 ('submitted'|'skipped'|'failed', 原因说明)。
+
+        - 持久任务（存在 transfer_task_id）：直接调用宿主 TransferChain().redo_transfer_history(history_id)，
+          通过原持久调度器 CAS 将 failed 转回 retry_wait，不删媒体库文件、不删历史记录、不删断点且完全存储无关。
+        - 旧版非持久记录：调用 manual_transfer(..., force=True, media_source=None, media_id=None, skip_success=True)，
+          跳过破坏性的历史/目标文件删除分支，同时仍由 skip_success 拦截已成功入库的源文件。
+        """
+        try:
+            from app.chain.transfer import TransferChain
+
+            chain = TransferChain()
+            task_id = str(row.get("transfer_task_id") or "").strip()
+            try:
+                hid = int(row.get("id") or 0)
+            except (TypeError, ValueError):
+                hid = 0
+
+            if task_id and hid > 0 and hasattr(chain, "redo_transfer_history"):
+                accepted, msg = chain.redo_transfer_history(hid)
+                text = str(msg or ("已提交持久整理重试" if accepted else "持久整理重试被拒绝")).strip()
+                return ("submitted" if accepted else "failed"), text
+
+            from app.schemas.types import MediaType
+
+            fileitem = self._restore_retry_fileitem(row)
+            mtype = None
+            raw_type = str(row.get("type") or "").strip()
+            if raw_type:
+                try:
+                    mtype = MediaType(raw_type)
+                except ValueError:
+                    mtype = None
+
+            season = parse_history_season_number(row.get("seasons"))
+            epformat = None
+            ep_fmt = str(row.get("episode_format") or "").strip() or None
+            ep_detail = str(row.get("episode_detail") or "").strip() or None
+            ep_offset = str(row.get("episode_offset") or "").strip() or None
+            ep_part = str(row.get("episode_part") or "").strip() or None
+            if not any((ep_fmt, ep_detail, ep_offset, ep_part)):
+                ep_detail = parse_history_episode_detail(row.get("episodes"))
+            if any((ep_fmt, ep_detail, ep_offset, ep_part)):
+                try:
+                    from app.schemas.transfer import EpisodeFormat
+
+                    epformat = EpisodeFormat(
+                        format=ep_fmt,
+                        detail=ep_detail,
+                        offset=ep_offset,
+                        part=ep_part,
+                    )
+                except ImportError:
+                    epformat = None
+
+            kwargs: Dict[str, Any] = {
+                "fileitem": fileitem,
+                "target_storage": str(row.get("dest_storage") or "").strip() or None,
+                "target_path": None,
+                "media_source": None,
+                "media_id": None,
+                "mtype": mtype,
+                "season": season,
+                "episode_group": str(row.get("episode_group") or "").strip() or None,
+                "transfer_type": str(row.get("mode") or "").strip() or None,
+                "force": True,
+                "background": True,
+                "downloader": str(row.get("downloader") or "").strip() or None,
+                "download_hash": str(row.get("download_hash") or "").strip() or None,
+                "skip_success": True,
+                "sync_extra_files": False,
+            }
+            if epformat is not None:
+                kwargs["epformat"] = epformat
+            if mtype == MediaType.MUSIC and row.get("music_type"):
+                kwargs["music_type"] = str(row.get("music_type")).strip()
+
+            try:
+                ok, res = chain.manual_transfer(**kwargs, report_results=True)
+            except TypeError:
+                ok, res = chain.manual_transfer(**kwargs)
+
+            if isinstance(res, dict):
+                items = res.get("items") or []
+                if isinstance(items, list) and items:
+                    first = items[0] if isinstance(items[0], dict) else {}
+                    st = str(first.get("state") or "").lower()
+                    detail = str(first.get("message") or res.get("message") or "").strip()
+                    if st == "skipped":
+                        return "skipped", detail or "宿主确认该文件已整理过，已跳过"
+                    if st in ("accepted", "retry_wait", "running", "completed", "succeeded"):
+                        return "submitted", detail or "已提交重新整理"
+                    if not ok or st in ("failed", "manual_review"):
+                        return "failed", detail or f"提交返回状态：{st or 'failed'}"
+                return (
+                    ("submitted" if ok else "failed"),
+                    str(res.get("message") or ("已提交重新整理" if ok else "提交失败")),
+                )
+            return ("submitted" if ok else "failed"), str(res or ("已提交重新整理" if ok else "提交失败"))
+        except Exception as exc:  # noqa: BLE001
+            return "failed", sanitize_secret_text(str(exc))
+
+    def run_failed_transfer_retry(
+        self,
+        *,
+        dry_run: bool = False,
+        trigger: str = "schedule",
+    ) -> Dict[str, Any]:
+        """扫描近期文件转移阶段临时失败记录，在安全护栏内自动重新排队整理（存储无关）。"""
+        if not self._retry_lock.acquire(blocking=False):
+            return {"success": False, "message": "已有整理失败重试任务正在运行，请稍后再试"}
+
+        cfg = self._snapshot_config()
+        try:
+            pending_info = self._load_active_pending_transfers()
+            if pending_info is None:
+                msg = "待整理队列状态读取失败，为避免重复提交已跳过本轮自动重试"
+                self._set_last_status("warning", msg)
+                return {"success": False, "message": msg}
+            active_task_ids, active_src_fps = pending_info
+
+            lookback_hours = DEFAULT_RETRY_LOOKBACK_HOURS
+            failed_rows = self._load_recent_failed_transfer_rows(lookback_hours=lookback_hours)
+            if not failed_rows:
+                return {
+                    "success": True,
+                    "message": "检查完成：近期无待重试的整理失败记录",
+                    "checked": 0,
+                    "submitted": 0,
+                    "failed": 0,
+                    "skipped": 0,
+                }
+
+            success_rows = self._load_recent_transfer_rows(
+                lookback_days=max(7, (lookback_hours // 24) + 2),
+                max_rows=2000,
+            )
+            now_ts = time.time()
+            host_tz = _resolve_host_tz()
+            with self._data_lock:
+                raw_ledger = self._load_dict_data("transfer_retry_ledger")
+                ledger = prune_retry_ledger(raw_ledger, now_ts=now_ts)
+                intercepted_items = self._load_list_data("intercepted_transfers")
+
+            intercepted_src_fps: Set[str] = set()
+            for item in intercepted_items:
+                if not isinstance(item, dict):
+                    continue
+                ip = str(item.get("src_path") or "").strip()
+                if ip:
+                    intercepted_src_fps.add(f"*::{ip}")
+
+            # 手动触发允许立即重试冷却内的候选（仍受最大重试次数上限约束）
+            cooldown_min = 0 if trigger == "manual" else DEFAULT_RETRY_COOLDOWN_MINUTES
+            settle_sec = 0 if trigger == "manual" else DEFAULT_RETRY_SETTLE_SECONDS
+            candidates, skipped = select_retry_candidates(
+                failed_rows,
+                now_ts=now_ts,
+                success_rows=success_rows,
+                active_pending_task_ids=active_task_ids,
+                active_pending_src_fps=active_src_fps,
+                intercepted_src_fps=intercepted_src_fps,
+                retry_ledger=ledger,
+                host_tz=host_tz,
+                lookback_hours=lookback_hours,
+                settle_seconds=settle_sec,
+                cooldown_minutes=cooldown_min,
+                max_attempts=cfg.transfer_retry_max_attempts,
+                max_per_run=cfg.transfer_retry_max_per_run,
+            )
+
+            if dry_run:
+                return {
+                    "success": True,
+                    "message": f"检查完成：可重试 {len(candidates)} 条，跳过 {len(skipped)} 条",
+                    "checked": len(failed_rows),
+                    "eligible": [
+                        {
+                            "id": d.history_id,
+                            "title": d.title,
+                            "seasons": d.seasons,
+                            "episodes": d.episodes,
+                            "src_storage": d.src_storage,
+                            "dest_storage": d.dest_storage,
+                        }
+                        for _, d in candidates
+                    ],
+                    "skipped": len(skipped),
+                }
+
+            if not candidates:
+                with self._data_lock:
+                    if ledger != raw_ledger:
+                        self.save_data("transfer_retry_ledger", ledger)
+                return {
+                    "success": True,
+                    "message": f"检查完成：近期 {len(failed_rows)} 条失败记录均无需自动重试（跳过 {len(skipped)} 条）",
+                    "checked": len(failed_rows),
+                    "submitted": 0,
+                    "failed": 0,
+                    "skipped": len(skipped),
+                }
+
+            submitted = 0
+            submit_failed = 0
+            host_skipped = 0
+            consecutive_failures = 0
+            halted_by_outage = False
+            now_s = _now_str()
+            recent_entries: List[Dict[str, Any]] = []
+
+            for row, dec in candidates:
+                if self._stop_event.is_set():
+                    break
+                outcome, detail = self._submit_failed_transfer_retry(row)
+                ep_label = f"{dec.seasons}{dec.episodes}" if (dec.seasons or dec.episodes) else ""
+                item_label = f"{dec.title or os.path.basename(dec.src)} {ep_label}".strip()
+
+                if outcome == "skipped":
+                    host_skipped += 1
+                    consecutive_failures = 0
+                    logger.info(
+                        f"[LibraryGuard] 整理失败记录 TH#{dec.history_id} ({item_label}) 已被宿主跳过: {detail}"
+                    )
+                    continue
+
+                is_ok = outcome == "submitted"
+                ts_now = time.time()
+                src_fp = make_src_fingerprint(dec.src_storage, dec.src)
+                prev_att = max(
+                    int((ledger.get(dec.ledger_key) or {}).get("attempts") or 0),
+                    int((ledger.get(f"src:{src_fp}") or {}).get("attempts") or 0),
+                )
+                next_entry = {
+                    "attempts": prev_att + 1,
+                    "last_attempt_ts": ts_now,
+                    "last_ok": is_ok,
+                    "last_detail": detail[:200],
+                    "title": dec.title,
+                }
+                ledger[dec.ledger_key] = dict(next_entry)
+                ledger[f"src:{src_fp}"] = dict(next_entry)
+
+                recent_entries.append(
+                    {
+                        "time": now_s,
+                        "history_id": dec.history_id,
+                        "title": item_label,
+                        "storage": f"{dec.src_storage}->{dec.dest_storage or '自动'}",
+                        "status": "已重排" if is_ok else "提交失败",
+                        "attempt": f"{prev_att + 1}/{cfg.transfer_retry_max_attempts}",
+                        "note": detail[:160],
+                    }
+                )
+                if is_ok:
+                    submitted += 1
+                    consecutive_failures = 0
+                    logger.info(
+                        f"[LibraryGuard] 已自动重排整理失败记录 TH#{dec.history_id} ({item_label}) "
+                        f"第 {prev_att + 1}/{cfg.transfer_retry_max_attempts} 次"
+                    )
+                else:
+                    submit_failed += 1
+                    consecutive_failures += 1
+                    logger.warning(
+                        f"[LibraryGuard] 重排整理失败记录 TH#{dec.history_id} ({item_label}) 失败: {detail}"
+                    )
+                    if consecutive_failures >= DEFAULT_MAX_CONSECUTIVE_SUBMIT_FAILURES:
+                        halted_by_outage = True
+                        logger.warning("[LibraryGuard] 连续提交重排失败，提前结束本轮整理失败自动重试")
+                        break
+
+            with self._data_lock:
+                self.save_data("transfer_retry_ledger", prune_retry_ledger(ledger, now_ts=time.time()))
+                if recent_entries:
+                    hist = self._load_list_data("recent_transfer_retries")
+                    self.save_data("recent_transfer_retries", (recent_entries + hist)[:_MAX_RECENT_RETRIES])
+
+            total_skipped = len(skipped) + host_skipped
+            msg = (
+                f"失败整理重排完成：检查 {len(failed_rows)} 条，已重新排队 {submitted} 条"
+                + (f"，提交失败 {submit_failed} 条" if submit_failed else "")
+                + (f"，跳过 {total_skipped} 条" if total_skipped else "")
+                + ("（连续失败已提前暂停本轮）" if halted_by_outage else "")
+            )
+            if submit_failed > 0:
+                self._set_last_status("warning", msg)
+            if cfg.notify and trigger == "schedule" and (submitted > 0 or halted_by_outage):
+                lines = [msg]
+                for item in recent_entries[:6]:
+                    lines.append(f"- #{item['history_id']} {item['title']}（第 {item['attempt']} 次）：{item['status']}")
+                self._send_notify("媒体库守护：整理失败自动重试", "\n".join(lines))
+            return {
+                "success": submit_failed == 0,
+                "message": msg,
+                "checked": len(failed_rows),
+                "submitted": submitted,
+                "failed": submit_failed,
+                "skipped": total_skipped,
+                "halted": halted_by_outage,
+            }
+        except Exception as exc:  # noqa: BLE001
+            safe_err = sanitize_secret_text(str(exc))
+            logger.error(f"[LibraryGuard] 整理失败自动重试异常: {safe_err}")
+            self._set_last_status("error", f"整理失败自动重试异常：{safe_err}")
+            return {"success": False, "message": safe_err}
+        finally:
+            self._retry_lock.release()
+
+    def _scheduled_transfer_retry_job(self) -> Dict[str, Any]:
+        if not self.get_state():
+            return {"success": False, "message": "插件未启用"}
+        return self.run_failed_transfer_retry(dry_run=False, trigger="schedule")
+
+    # ------------------------------------------------------------------
     # FastAPI 管理员接口（allow_anonymous=True + super_user 强校验 + 严格三键信封）
     # ------------------------------------------------------------------
 
@@ -4142,6 +4733,15 @@ class LibraryGuard(_PluginBase):
                 "methods": ["POST"],
                 "summary": "立即检查并刷新已覆盖的 .strm 媒体信息（仅管理员）",
                 "description": "检测内容变化的 .strm 文件并触发 MediaInfoKeeper 三步刷新",
+            },
+            {
+                "path": "/retry_failed_transfers_now",
+                "endpoint": self.api_retry_failed_transfers_now,
+                "allow_anonymous": True,
+                "dependencies": admin_dep,
+                "methods": ["POST"],
+                "summary": "立即重试文件转移阶段的失败记录（仅管理员）",
+                "description": "安全筛选近期临时传输失败记录并重新排队整理，跳过拦截与永久错误",
             },
             {
                 "path": "/precheck_subs_now",
@@ -4243,6 +4843,12 @@ class LibraryGuard(_PluginBase):
         body = payload if isinstance(payload, dict) else {}
         dry_run = bool(body.get("dry_run", False))
         res = self.run_strm_sync(dry_run=dry_run, trigger="manual")
+        return self._api_response(bool(res.get("success")), str(res.get("message") or ""), data=res)
+
+    def api_retry_failed_transfers_now(self, payload: Optional[Dict[str, Any]] = Body(default=None)) -> Dict[str, Any]:
+        body = payload if isinstance(payload, dict) else {}
+        dry_run = bool(body.get("dry_run", False))
+        res = self.run_failed_transfer_retry(dry_run=dry_run, trigger="manual")
         return self._api_response(bool(res.get("success")), str(res.get("message") or ""), data=res)
 
     def api_precheck_subs_now(self) -> Dict[str, Any]:
@@ -4716,7 +5322,47 @@ class LibraryGuard(_PluginBase):
                             {
                                 "component": "VCol",
                                 "props": {"cols": 12, "md": 3},
+                                "content": [{"component": "VSwitch", "props": {"model": "enable_transfer_retry", "label": "整理失败自动重试"}}],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
                                 "content": [{"component": "VSwitch", "props": {"model": "notify", "label": "异常或自动处理后发通知"}}],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {"model": "transfer_retry_interval_minutes", "label": "失败整理检查间隔（分钟）", "type": "number"},
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {"model": "transfer_retry_max_attempts", "label": "单条最多自动重试次数", "type": "number"},
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {"model": "transfer_retry_max_per_run", "label": "单轮最多重排条数", "type": "number"},
+                                    }
+                                ],
                             },
                         ],
                     },
@@ -4861,6 +5507,10 @@ class LibraryGuard(_PluginBase):
             "auto_apply_rules": True,
             "auto_retransfer_healed": True,
             "enable_strm_sync": False,
+            "enable_transfer_retry": True,
+            "transfer_retry_interval_minutes": 30,
+            "transfer_retry_max_attempts": DEFAULT_RETRY_MAX_ATTEMPTS,
+            "transfer_retry_max_per_run": DEFAULT_RETRY_MAX_PER_RUN,
             "enable_llm": True,
             "notify": True,
             "media_server": "",
@@ -4913,6 +5563,7 @@ class LibraryGuard(_PluginBase):
             last_audit = self._load_dict_data("last_audit")
             strm_summary = self._load_dict_data("strm_summary")
             recent_strm = self._load_list_data("recent_strm_refreshes")
+            recent_retries = self._load_list_data("recent_transfer_retries")
             last_status = self._load_dict_data("last_status")
 
         open_downloads = [x for x in intercepted_dl if x.get("status") in ("paused", "open")]
@@ -4980,6 +5631,12 @@ class LibraryGuard(_PluginBase):
                 "props": {"variant": "outlined", "size": "small", "rounded": "lg"},
                 "text": "综艺自学习",
                 "events": {"click": {"api": f"plugin/{plugin_id}/learn_variety_now", "method": "post"}},
+            },
+            {
+                "component": "VBtn",
+                "props": {"variant": "outlined", "size": "small", "rounded": "lg"},
+                "text": "重试失败整理",
+                "events": {"click": {"api": f"plugin/{plugin_id}/retry_failed_transfers_now", "method": "post"}},
             },
             {
                 "component": "VBtn",
@@ -5712,6 +6369,53 @@ class LibraryGuard(_PluginBase):
                             ],
                         },
                         {"component": "tbody", "content": s_rows},
+                    ],
+                }
+            )
+
+        # 区块 6：最近整理失败自动重试
+        if recent_retries:
+            pages.append(
+                {
+                    "component": "div",
+                    "props": {"class": "text-subtitle-1 font-weight-bold mt-4 mb-2"},
+                    "text": f"最近整理失败自动重试（展示最近 {min(12, len(recent_retries))} 条）",
+                }
+            )
+            rt_rows = [
+                {
+                    "component": "tr",
+                    "content": [
+                        {"component": "td", "text": str(x.get("time") or "")[5:16]},
+                        {"component": "td", "text": f"#{x.get('history_id', '')} {x.get('title') or '-'}"},
+                        {"component": "td", "text": str(x.get("storage") or "-")},
+                        {"component": "td", "text": f"{x.get('status') or '-'} ({x.get('attempt') or '-'})"},
+                        {"component": "td", "text": str(x.get("note") or "-")[:90]},
+                    ],
+                }
+                for x in recent_retries[:12]
+            ]
+            pages.append(
+                {
+                    "component": "VTable",
+                    "props": {"density": "compact"},
+                    "content": [
+                        {
+                            "component": "thead",
+                            "content": [
+                                {
+                                    "component": "tr",
+                                    "content": [
+                                        {"component": "th", "text": "时间"},
+                                        {"component": "th", "text": "剧集 / 记录"},
+                                        {"component": "th", "text": "存储流向"},
+                                        {"component": "th", "text": "结果 / 次数"},
+                                        {"component": "th", "text": "说明"},
+                                    ],
+                                }
+                            ],
+                        },
+                        {"component": "tbody", "content": rt_rows},
                     ],
                 }
             )
