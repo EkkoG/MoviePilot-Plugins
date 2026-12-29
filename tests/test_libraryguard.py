@@ -2619,6 +2619,83 @@ def test_v223_dynamic_plus_gating_on_s01_variety():
     assert "加更" in written_legacy[785]
 
 
+def test_v224_strm_sync_silent_on_success_and_notify_on_failure(tmp_path):
+    mod, PluginCls, _FakeEvent, _FakeMSH = _load_plugin_class()
+    plugin = PluginCls()
+    strm_dir = tmp_path / "strms"
+    show_dir = strm_dir / "serials" / "Show" / "Season 1"
+    show_dir.mkdir(parents=True)
+    strm_file = show_dir / "Show - S01E01.strm"
+    strm_file.write_text("http://example/new", encoding="utf-8")
+    old_mtime = time.time() - 600
+    os.utime(strm_file, (old_mtime, old_mtime))
+
+    plugin.init_plugin(
+        {
+            "enabled": True,
+            "enable_strm_sync": True,
+            "strm_root": str(strm_dir),
+            "notify": True,
+        }
+    )
+
+    state_file = tmp_path / "strm_state.json"
+    rel = "serials/Show/Season 1/Show - S01E01.strm"
+    full_emby_path = f"{str(strm_dir).rstrip('/')}/{rel}"
+    strm_sync.save_strm_state(state_file, {rel: {"sha": "old_sha_value", "attempts": 0}})
+
+    class _FakeEmbyClient:
+        def __init__(self, ok: bool, detail: str = "ok"):
+            self._ok = ok
+            self._detail = detail
+
+        def build_path_to_id_map(self, stop_event=None):
+            return {full_emby_path: "item-1"}
+
+        def refresh_mediainfo_batch(self, chunk, settle_delay=2.0, stop_event=None):
+            return self._ok, self._detail
+
+        def close(self):
+            return None
+
+    # 1) 成功刷新：静默写入 recent_strm_refreshes，不推送通知
+    with (
+        patch.object(plugin, "_get_strm_state_file", return_value=state_file),
+        patch.object(plugin, "_create_emby_client", return_value=(_FakeEmbyClient(True), "Emby")),
+        patch.object(plugin, "_send_notify") as mock_notify_ok,
+    ):
+        res_ok = plugin.run_strm_sync(dry_run=False, trigger="schedule")
+        assert res_ok["success"] is True
+        mock_notify_ok.assert_not_called()
+        recent = plugin._load_list_data("recent_strm_refreshes")
+        assert len(recent) == 1 and recent[0]["emby_id"] == "item-1"
+
+    # 2) 刷新批次失败：推送失败通知
+    strm_sync.save_strm_state(state_file, {rel: {"sha": "old_sha_value2", "attempts": 0}})
+    with (
+        patch.object(plugin, "_get_strm_state_file", return_value=state_file),
+        patch.object(plugin, "_create_emby_client", return_value=(_FakeEmbyClient(False, "HTTP 500"), "Emby")),
+        patch.object(plugin, "_send_notify") as mock_notify_fail,
+    ):
+        res_fail = plugin.run_strm_sync(dry_run=False, trigger="schedule")
+        assert res_fail["success"] is False
+        mock_notify_fail.assert_called_once()
+        assert "部分失败" in mock_notify_fail.call_args[0][0]
+
+    # 3) 刷新异常：推送失败通知
+    strm_sync.save_strm_state(state_file, {rel: {"sha": "old_sha_value3", "attempts": 0}})
+    with (
+        patch.object(plugin, "_get_strm_state_file", return_value=state_file),
+        patch.object(plugin, "_create_emby_client", side_effect=RuntimeError("emby down")),
+        patch.object(plugin, "_send_notify") as mock_notify_err,
+    ):
+        res_err = plugin.run_strm_sync(dry_run=False, trigger="schedule")
+        assert res_err["success"] is False
+        mock_notify_err.assert_called_once()
+        assert "刷新失败" in mock_notify_err.call_args[0][0]
+
+
+
 
 
 

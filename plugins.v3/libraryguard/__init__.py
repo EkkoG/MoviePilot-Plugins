@@ -411,7 +411,7 @@ class LibraryGuard(_PluginBase):
         "自动刷新被覆盖的 .strm 媒体信息，定时巡检跨季与杜比视界 P5。"
     )
     plugin_icon = "Emby_A.png"
-    plugin_version = "2.2.3"
+    plugin_version = "2.2.4"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "libraryguard_"
@@ -3451,13 +3451,17 @@ class LibraryGuard(_PluginBase):
             )
             if failed_batches:
                 self._set_last_status("warning", msg)
-            elif submitted > 0 and cfg.notify and trigger in ("schedule", "transfer"):
-                self._send_notify("媒体库守护：.strm 媒体信息已刷新", msg)
+                if cfg.notify and trigger in ("schedule", "transfer"):
+                    self._send_notify("媒体库守护：.strm 媒体信息刷新部分失败", msg)
+            elif submitted > 0:
+                logger.info(f"[LibraryGuard] {msg}")
             return {"success": failed_batches == 0, "message": msg, "summary": summary}
         except Exception as exc:  # noqa: BLE001
             safe_err = sanitize_secret_text(str(exc))
             logger.error(f"[LibraryGuard] .strm 刷新异常: {safe_err}")
             self._set_last_status("error", f".strm 刷新失败：{safe_err}")
+            if self._snapshot_config().notify and trigger in ("schedule", "transfer"):
+                self._send_notify("媒体库守护：.strm 媒体信息刷新失败", f".strm 刷新异常：{safe_err}")
             return {"success": False, "message": safe_err}
         finally:
             if client is not None:
