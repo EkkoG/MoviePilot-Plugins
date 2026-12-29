@@ -66,6 +66,11 @@ def _load_plugin_class():
     class _FakeEventType(Enum):
         DownloadAdded = "download.added"
         TransferComplete = "transfer.complete"
+        SubscribeAdded = "subscribe.added"
+
+    class _FakeChainEventType(Enum):
+        TransferIntercept = "transfer.intercept"
+        TransferOverwriteCheck = "transfer.overwrite.check"
 
     class _FakeMessageType(Enum):
         Plugin = "Plugin"
@@ -130,6 +135,7 @@ def _load_plugin_class():
     schemas_mod = types.ModuleType("app.schemas")
     schemas_types_mod = types.ModuleType("app.schemas.types")
     schemas_types_mod.EventType = _FakeEventType
+    schemas_types_mod.ChainEventType = _FakeChainEventType
     schemas_types_mod.MessageType = _FakeMessageType
     schemas_types_mod.SystemConfigKey = _FakeSystemConfigKey
 
@@ -730,7 +736,7 @@ def test_plugin_frieren_auto_apply_and_full_fastapi_endpoints():
     )
 
     routes = plugin.get_api()
-    assert len(routes) == 7
+    assert len(routes) == 9
     for r in routes:
         assert r.get("allow_anonymous") is True
         assert r.get("dependencies")
@@ -1024,4 +1030,413 @@ def test_sdk_queries_typed_objects_media_chain_and_stop_event_short_circuit():
     ep_res = json.loads(rt_long.dispatch_sync("get_tmdb_season_episodes", {"tmdb_id": 1, "season": 1}))
     ep_nums = [e["ep"] for e in ep_res["episodes"]]
     assert 1 in ep_nums and 100 in ep_nums
+
+
+# ------------------------------------------------------------------
+# 8. v2.0 新能力测试：订阅预配识别词、数字续集、同步整理拦截自愈、覆写降级保护与卡种检测
+# ------------------------------------------------------------------
+
+
+def test_v2_subscription_pre_rules_and_global_rollback():
+    # 1) 大宋提刑官 S02 (2006) -> 让「大宋提刑官2 / Judge.of.Song.Dynasty.2」命中 S02，绝不误伤 2.0 声道 / 2ch / 2005 S01
+    rules_ds = guard_rules.build_subscription_pre_rules(
+        cn_title="大宋提刑官",
+        en_title="Judge of Song Dynasty",
+        target_season=2,
+        season_air_year=2006,
+        season_name="第 2 季",
+    )
+    assert len(rules_ds) >= 2
+    assert any(
+        guard_rules.fallback_simulate_mp_rule(r, "Judge.of.Song.Dynasty.2.2006.2160p.WEB-DL-OurTV.mp4").season == 2
+        for r in rules_ds
+    )
+    for r in rules_ds:
+        assert guard_rules.fallback_simulate_mp_rule(r, "Judge.of.Song.Dynasty.2005.S01E01.2160p-LeagueWEB.mp4").applied_words == ()
+        assert guard_rules.fallback_simulate_mp_rule(r, "大宋提刑官.2.0.2006.1080p.mkv").applied_words == ()
+        assert guard_rules.fallback_simulate_mp_rule(r, "大宋提刑官.2ch.2006.1080p.mkv").applied_words == ()
+        assert guard_rules.fallback_simulate_mp_rule(r, "Judge.of.Song.Dynasty.2.S01E01.2006.mkv").applied_words == ()
+
+    # 2) 神探狄仁杰 S04 (2010, TMDB 季名「神断狄仁杰」) -> 年份在 S01 前后均能命中 S04
+    rules_dee = guard_rules.build_subscription_pre_rules(
+        cn_title="神探狄仁杰",
+        en_title="Amazing Detective Di Renjie",
+        target_season=4,
+        season_air_year=2010,
+        season_name="神断狄仁杰",
+    )
+    assert any(
+        guard_rules.fallback_simulate_mp_rule(r, "神断狄仁杰.Detective.Dee.S01E01.2010.2160p-ADWeb.mp4").season == 4
+        for r in rules_dee
+    )
+    assert any(
+        guard_rules.fallback_simulate_mp_rule(r, "神断狄仁杰.2010.S01E01.2160p-ADWeb.mp4").season == 4
+        for r in rules_dee
+    )
+
+    # 3) 芙莉莲 S01 合并季（Cour 3 -> S03E，紧锁集数+年份防误覆 S01E01 或破坏 1080p）
+    est = guard_rules.CourOffsetEstimate(
+        target_season=1, offset=56, cour_start_episode=57, cour_year=2027, gap_days=360, confidence="exact", reason="test", cour_index=3
+    )
+    rules_fr = guard_rules.build_subscription_pre_rules(
+        cn_title="葬送的芙莉莲",
+        en_title="Sousou no Frieren",
+        target_season=1,
+        season_air_year=2023,
+        cour_estimate=est,
+    )
+    assert any(
+        (lambda sim: sim.season == 1 and sim.begin_episode == 57)(
+            guard_rules.fallback_simulate_mp_rule(r, "Sousou.no.Frieren.S03E01.2027.2160p-ADWeb.mkv")
+        )
+        for r in rules_fr
+    )
+    # 若中间夹着 1080p 或年份为 [2027]，紧前瞻不触发替换，绝不把 S03E01 误改写为 S01E01！
+    for r in rules_fr:
+        assert guard_rules.fallback_simulate_mp_rule(r, "Sousou.no.Frieren.S03E01.1080p.2027.mkv").applied_words == ()
+        assert guard_rules.fallback_simulate_mp_rule(r, "Sousou.no.Frieren.S03E01.[2027].2160p.mkv").applied_words == ()
+
+
+def test_v2_sync_transfer_intercept_and_overwrite_downgrade_guard():
+    tmdb_seasons = [
+        guard_rules.TmdbSeasonInfo(season_number=1, episode_count=10, air_year=2006),
+        guard_rules.TmdbSeasonInfo(season_number=2, episode_count=10, air_year=2008),
+    ]
+    # 1) S05E11 季号不存在 -> 秒拦
+    d1 = guard_rules.evaluate_transfer_intercept(
+        src_path="/dl/Show.S05E11.mkv", meta_season=5, meta_begin_episode=11, meta_end_episode=11, tmdb_seasons=tmdb_seasons
+    )
+    assert d1.should_cancel and d1.reason_code == "season_not_in_tmdb"
+
+    # 2) E34 超出 S01 总集数 10 -> 秒拦
+    d2 = guard_rules.evaluate_transfer_intercept(
+        src_path="/dl/Plot.Against.2006.E34.mp4", meta_season=1, meta_begin_episode=34, meta_end_episode=34, tmdb_seasons=tmdb_seasons
+    )
+    assert d2.should_cancel and d2.reason_code == "episode_out_of_range"
+
+    # 3) 跨年匹配更合适季（2008 -> S02）-> 秒拦
+    d3 = guard_rules.evaluate_transfer_intercept(
+        src_path="/dl/Show.2.2008.E01.mp4", meta_season=1, meta_begin_episode=1, meta_end_episode=1, tmdb_seasons=tmdb_seasons
+    )
+    assert d3.should_cancel and d3.reason_code in ("cross_season_year_mismatch", "trailing_sequel_mismatch")
+
+    # 4) 防误报：国语2.0 / 杜比5.1 / Part 2 / Babylon 5 / 多季合集父目录 / BluRay 重制版 均不得误拦！
+    five_seasons = [guard_rules.TmdbSeasonInfo(season_number=i, episode_count=24, air_year=2020 + i) for i in range(1, 6)]
+    for benign_path, ms, me in (
+        ("/dl/老友记.E01.国语2.0.1080p.mkv", 1, 1),
+        ("/dl/权力的游戏.E01.杜比5.1.1080p.mkv", 1, 1),
+        ("/dl/Spy.x.Family.Part.2.E13.2022.1080p.mkv", 1, 13),
+        ("/dl/Babylon.5.E01.1080p.mkv", 1, 1),
+        ("/downloads/Show.S01-S05.2025.BluRay/Show.S01E01.mkv", 1, 1),
+        ("/downloads/Show.S01E01.2024.BluRay.Remastered.mkv", 1, 1),
+    ):
+        dec = guard_rules.evaluate_transfer_intercept(
+            src_path=benign_path, meta_season=ms, meta_begin_episode=me, meta_end_episode=me, tmdb_seasons=five_seasons
+        )
+        assert dec.should_cancel is False, f"合法文件不应被误拦: {benign_path} -> {dec}"
+
+    # 5) 覆写降级保护：SDR 覆写 HDR -> 拒绝；父目录带 HDR10/HDRVivid/DV.P8 -> 允许
+    ow1 = guard_rules.evaluate_overwrite_check(
+        src_path="/dl/Fire.Investigator.2026.S01E01.2160p.WEB-DL.H265.10bit-UBWEB.mkv",
+        existing_src_hint="/dl/Fire.Investigator.S01E01.2026.2160p.WEB-DL.H265.HDR.DTS-ADWeb.mkv",
+    )
+    assert ow1.reject_overwrite and ow1.reason_code == "quality_downgrade"
+
+    # 父目录携带 HDR10 标签时不得误判为 SDR
+    ow_par = guard_rules.evaluate_overwrite_check(
+        src_path="/downloads/Show.2160p.HDR10-ADWeb/Show.S01E01.mkv",
+        existing_src_hint="/downloads/Show.2160p.HDR10-OLD/Show.S01E01.mkv",
+    )
+    assert ow_par.reject_overwrite is False
+
+    # HDRVivid 与 DV.P8 识别为 HDR 兼容，不被误拒
+    assert guard_rules.parse_quality_from_name("Show.2160p.HDRVivid-GRP.mkv").dynamic_range == "hdr_compat"
+    assert guard_rules.parse_quality_from_name("Show.2160p.DoVi.P8-GRP.mkv").dynamic_range == "hdr_compat"
+
+    ow2 = guard_rules.evaluate_overwrite_check(
+        src_path="/dl/Fire.Investigator.S01E01.2026.2160p.HDR10-ADWeb.mkv",
+        existing_src_hint="/dl/Fire.Investigator.S01E01.2026.2160p.DV-OLD.mkv",
+    )
+    assert ow2.reject_overwrite is False
+
+    ow3 = guard_rules.evaluate_overwrite_check(
+        src_path="/dl/Show.S01E01.1080p.HDR-GRP.mkv",
+        existing_src_hint="/dl/Show.S01E01.2160p.HDR-GRP.mkv",
+    )
+    assert ow3.reject_overwrite and ow3.reason_code == "quality_downgrade"
+
+
+def test_v2_stalled_torrent_speed_parser_and_plugin_hooks():
+    # 格式化速度字符串解析（C3）
+    assert guard_rules.parse_speed_to_bps("0.0B") == 0.0
+    assert guard_rules.parse_speed_to_bps("15.0B") == 15.0
+    assert guard_rules.parse_speed_to_bps("512.0K") == 512.0 * 1024.0
+    assert guard_rules.parse_speed_to_bps("1.5M") == 1.5 * 1024.0 * 1024.0
+
+    # 进度严格按 0..100 百分数处理（M5：0.4% 不变 40%，1.0% 不变 100%）
+    now = 1_700_500_000.0
+    prev = {
+        "h_stuck": {"progress_pct": 78.2, "last_progress_ts": now - 80 * 3600, "title": "神探狄仁杰3"},
+        "h_one": {"progress_pct": 1.0, "last_progress_ts": now - 80 * 3600, "title": "刚起跑就卡死"},
+        "h_moving": {"progress_pct": 50.0, "last_progress_ts": now - 80 * 3600, "title": "正常下载"},
+    }
+    active = [
+        {"hash": "h_stuck", "downloader": "qb", "title": "神探狄仁杰3", "progress": 78.2, "dlspeed": "15.0B"},
+        {"hash": "h_one", "downloader": "qb", "title": "刚起跑就卡死", "progress": 1.0, "dlspeed": "0.0B"},
+        {"hash": "h_moving", "downloader": "qb", "title": "正常下载", "progress": 65.0, "dlspeed": "5.0M"},
+    ]
+    stalled, next_st = guard_rules.detect_stalled_torrents(active, prev, now_ts=now, stalled_hours=72)
+    assert {s.download_hash for s in stalled} == {"h_stuck", "h_one"}
+    assert next_st["h_one"]["progress_pct"] == 1.0
+    assert next_st["h_moving"]["progress_pct"] == 65.0
+
+    # 插件端到端：episode_group 放行 + 批量拦截队列 + target_path=None + overwrite_mode=never 放行 + 全局订阅预配/撤回
+    mod, PluginCls, FakeEvent, _FakeMSH = _load_plugin_class()
+    plugin = PluginCls()
+    plugin.init_plugin({"enabled": True, "enable_transfer_guard": True, "enable_overwrite_guard": True, "enable_subscribe_prerule": True, "notify": False})
+
+    # episode_group 非空时跳过默认 TMDB 分季拦截
+    ev_eg = SimpleNamespace(
+        fileitem=SimpleNamespace(path="/vol1/downloads/Anime/S02E01.mkv"),
+        meta=SimpleNamespace(begin_season=2, begin_episode=1, end_episode=1, apply_words=[]),
+        mediainfo=SimpleNamespace(type="电视剧", tmdb_id=209867, title="剧集组番", episode_group="grp123"),
+        cancel=False,
+        source="",
+        reason="",
+    )
+    plugin.handle_transfer_intercept(FakeEvent(ev_eg))
+    assert ev_eg.cancel is False
+
+    # 同目录多文件拦截（S05E11 和 S05E13）：仅启 1 次后台任务，但两文件均入队列不丢失（M2）
+    ev1 = SimpleNamespace(
+        fileitem=SimpleNamespace(path="/vol1/downloads/LOCH/LOCH.S05E11.mp4"),
+        meta=SimpleNamespace(begin_season=5, begin_episode=11, end_episode=11, apply_words=[]),
+        mediainfo=SimpleNamespace(type="电视剧", tmdb_id=104, title="射雕英雄传"),
+        target_storage="u115",
+        target_path="/media/tv/LOCH/Season 5/LOCH.S05E11.mp4",
+        transfer_type="move",
+        cancel=False,
+        source="",
+        reason="",
+    )
+    ev2 = SimpleNamespace(
+        fileitem=SimpleNamespace(path="/vol1/downloads/LOCH/LOCH.S05E13.mp4"),
+        meta=SimpleNamespace(begin_season=5, begin_episode=13, end_episode=13, apply_words=[]),
+        mediainfo=SimpleNamespace(type="电视剧", tmdb_id=104, title="射雕英雄传"),
+        target_storage="u115",
+        target_path="/media/tv/LOCH/Season 5/LOCH.S05E13.mp4",
+        transfer_type="move",
+        cancel=False,
+        source="",
+        reason="",
+    )
+    with (
+        patch.object(plugin, "_get_tmdb_seasons_cached", return_value=[guard_rules.TmdbSeasonInfo(season_number=1, episode_count=59, air_year=1983)]),
+        patch.object(plugin, "_submit_bg_task", return_value=True) as mock_bg,
+    ):
+        plugin.handle_transfer_intercept(FakeEvent(ev1))
+        plugin.handle_transfer_intercept(FakeEvent(ev2))
+        assert ev1.cancel is True and ev2.cancel is True
+        mock_bg.assert_called_once()
+        drained = plugin._drain_heal_items("ti:104:/vol1/downloads/LOCH:season_not_in_tmdb")
+        assert len(drained) == 2
+
+    # _trigger_safe_retransfer 必须传 target_path=None（C2）且绝不传 move
+    captured_mt = {}
+
+    class _FakeTransferChain:
+        def manual_transfer(self, **kw):
+            captured_mt.update(kw)
+            return True, "ok"
+
+    fake_tc_mod = types.ModuleType("app.chain.transfer")
+    fake_tc_mod.TransferChain = _FakeTransferChain
+    fake_types = types.ModuleType("app.schemas.types")
+    fake_types.MediaSource = SimpleNamespace(TMDB="themoviedb")
+    fake_types.MediaType = SimpleNamespace(TV="电视剧")
+    with patch.dict(
+        sys.modules,
+        {"app": types.ModuleType("app"), "app.chain": types.ModuleType("app.chain"), "app.chain.transfer": fake_tc_mod, "app.schemas": types.ModuleType("app.schemas"), "app.schemas.types": fake_types},
+    ):
+        ok, _ = plugin._trigger_safe_retransfer(
+            fileitem=ev1.fileitem, src_path=ev1.fileitem.path, tmdb_id=104, target_season=1, target_storage="u115", transfer_type="copy", reason_code="season_not_in_tmdb"
+        )
+        assert ok is True
+        assert captured_mt["target_path"] is None
+        assert captured_mt["transfer_type"] == "copy"
+
+    # TransferOverwriteCheck：overwrite_mode=never 时直接放行不刷告警；普通模式拦截 SDR 覆写 HDR
+    ow_never = SimpleNamespace(fileitem=SimpleNamespace(path="/dl/a.mkv"), target_path="/lib/a.mkv", overwrite_mode="never", overwrite=None, source="", reason="")
+    plugin.handle_transfer_overwrite_check(FakeEvent(ow_never))
+    assert ow_never.overwrite is None
+
+    ow_data = SimpleNamespace(
+        fileitem=SimpleNamespace(path="/vol1/downloads/Fire.S01E01.2160p-UBWEB.mkv"),
+        target_path="/vol1/media/Fire.S01E01.mkv",
+        target_storage="u115",
+        overwrite_mode="size",
+        overwrite=None,
+        source="",
+        reason="",
+    )
+    with patch.object(
+        plugin,
+        "_lookup_existing_transfer_by_dest",
+        return_value={"status": True, "src": "/vol1/downloads/Fire.S01E01.2160p.HDR-ADWeb.mkv", "title": "火场追凶", "seasons": "S01"},
+    ):
+        plugin.handle_transfer_overwrite_check(FakeEvent(ow_data))
+        assert ow_data.overwrite is False and ow_data.source == "LibraryGuard"
+
+    # 订阅预配写入全局 CustomIdentifiers（不碰 subscribe.custom_words、无 @global），撤回干净还原（C1）
+    global_rules = ["# user existing", "Foo => Bar"]
+    sub_item = {
+        "id": 42,
+        "name": "大宋提刑官",
+        "type": "电视剧",
+        "season": 2,
+        "state": "R",
+        "best_version": False,
+        "custom_words": "",
+        "media_source": "themoviedb",
+        "media_id": "82186",
+        "total_episode": 0,  # 新建订阅尚未同步集数
+        "lack_episode": 0,
+    }
+    with (
+        patch.object(plugin, "_load_active_subscriptions", return_value=[sub_item]),
+        patch.object(plugin, "_get_tmdb_seasons_cached", return_value=[guard_rules.TmdbSeasonInfo(season_number=2, episode_count=41, air_year=2006, name="第 2 季")]),
+        patch.object(plugin, "_fetch_tmdb_tv_info", return_value={"name": "大宋提刑官", "original_name": "大宋提刑官", "alternative_titles": {"results": [{"iso_3166_1": "US", "title": "Judge of Song Dynasty"}]}}),
+        patch.object(plugin, "_read_custom_identifiers", side_effect=lambda: (list(global_rules), False)),
+        patch.object(plugin, "_write_custom_identifiers", side_effect=lambda rules, as_str=False: global_rules.__setitem__(slice(None), list(rules))),
+        patch.object(plugin, "_collect_regression_filenames", return_value=["Breaking.Bad.S02E01.2009.mkv"]),
+    ):
+        r_pre = plugin.api_precheck_subs_now()
+        assert set(r_pre.keys()) == {"success", "message", "data"}
+        assert r_pre["success"] is True
+        assert any("# [LibraryGuard-Sub #42]" in x for x in global_rules)
+        assert not any("@global" in x for x in global_rules)
+        assert sub_item["custom_words"] == ""
+
+        r_rb = plugin.api_rollback_sub_rule(payload={"sub_id": 42})
+        assert set(r_rb.keys()) == {"success", "message", "data"}
+        assert r_rb["success"] is True
+        assert global_rules == ["# user existing", "Foo => Bar"]
+
+
+def test_v2_self_heal_fail_closed_allowlist_and_late_straggler_drain():
+    mod, PluginCls, FakeEvent, _FakeMSH = _load_plugin_class()
+    plugin = PluginCls()
+    plugin.init_plugin(
+        {
+            "enabled": True,
+            "enable_transfer_guard": True,
+            "auto_apply_rules": True,
+            "auto_retransfer_healed": True,
+            "enable_llm": False,
+            "notify": False,
+        }
+    )
+
+    # R1: offset_rule 放行清单只绑定整数目标季（如 1），绝不通配 None；
+    # 若新写入识别词未生效（重整时仍识别为 S02），必须保持 fail-closed 拦截且不循环调用自愈
+    plugin._register_self_heal_allow("/dl/Frieren/Frieren.S02E01.2026.mkv", 1, reason_code="season_not_in_tmdb")
+    plugin._register_self_heal_allow("/dl/Frieren/Frieren.S02E01.2026.mkv", None, reason_code="season_not_in_tmdb")
+    assert plugin._is_self_heal_allowed("/dl/Frieren/Frieren.S02E01.2026.mkv", 1, "season_not_in_tmdb") is True
+    assert plugin._is_self_heal_allowed("/dl/Frieren/Frieren.S02E01.2026.mkv", 2, "season_not_in_tmdb") is False
+    assert plugin._is_self_heal_allowed("/dl/Frieren/Frieren.S02E01.2026.mkv", None, "season_not_in_tmdb") is False
+
+    # R2: 规则提交与重整途中晚到的同批次文件必须被排空补传，完成后原子释放 dedup_key 让后续新文件不滞留，
+    # 且已重整过但仍触发拦截的同一文件保持阻断且不二次触发后台自愈
+    fi1 = SimpleNamespace(path="/dl/Frieren/Frieren.S02E01.2026.mkv")
+    fi2 = SimpleNamespace(path="/dl/Frieren/Frieren.S02E02.2026.mkv")
+    fi3 = SimpleNamespace(path="/dl/Frieren/Frieren.S02E03.2026.mkv")
+    dedup_key = "ti:209867:/dl/Frieren:season_not_in_tmdb"
+    assert plugin._enqueue_heal_item(dedup_key, fi1, fi1.path) is True
+
+    retransferred: list = []
+
+    def _fake_validate_and_commit(**kw):
+        # 模拟规则校验写入期间，第 2 集晚到被拦截并入队
+        assert plugin._enqueue_heal_item(dedup_key, fi2, fi2.path) is False
+        return guard_rules.SandboxResult(passed=True, normalized_rule="Frieren.S02E => Frieren.S01E && EP+28"), True
+
+    def _fake_retransfer(**kw):
+        retransferred.append((kw["src_path"], kw["target_season"], kw["allow_season"]))
+        plugin._register_self_heal_allow(kw["src_path"], kw["allow_season"], reason_code=kw["reason_code"])
+        plugin._mark_path_retransferred(kw["src_path"])
+        # 模拟第 1 集重整期间，第 3 集晚到入队
+        if kw["src_path"] == fi1.path:
+            assert plugin._enqueue_heal_item(dedup_key, fi3, fi3.path) is False
+        return True, "ok"
+
+    s1_eps = (
+        [guard_rules.TmdbEpisodeInfo(episode_number=i, air_date=f"2023-10-{(i % 28) + 1:02d}") for i in range(1, 29)]
+        + [guard_rules.TmdbEpisodeInfo(episode_number=i, air_date=f"2026-01-{((i - 28) % 28) + 1:02d}") for i in range(29, 39)]
+    )
+    tmdb_seasons = [guard_rules.TmdbSeasonInfo(season_number=1, episode_count=38, air_year=2023)]
+    with (
+        patch.object(plugin, "_fetch_tmdb_episodes", return_value=s1_eps),
+        patch.object(plugin, "_validate_and_commit_rule", side_effect=_fake_validate_and_commit),
+        patch.object(plugin, "_trigger_safe_retransfer", side_effect=_fake_retransfer),
+    ):
+        res = plugin._heal_intercepted_transfer(
+            rec_id="rec1",
+            dedup_key=dedup_key,
+            fileitem=fi1,
+            src_path=fi1.path,
+            title="葬送的芙莉莲",
+            tmdb_id=209867,
+            meta_season=2,
+            meta_begin_episode=1,
+            intercept_reason="季号不存在",
+            reason_code="season_not_in_tmdb",
+            tmdb_seasons=tmdb_seasons,
+            target_storage="u115",
+            orig_transfer_type="move",
+            cfg=plugin._snapshot_config(),
+        )
+    assert res["heal_status"] == "healed"
+    assert [p for p, _ms, _as in retransferred] == [fi1.path, fi2.path, fi3.path]
+    # manual_season=None (让新规则算集数)，allow_season=1 (严格绑定整数目标季)
+    assert all(ms is None and als == 1 for _p, ms, als in retransferred)
+    # 队列已排空且 dedup_key 已原子释放
+    assert dedup_key not in plugin._intercept_dedup
+
+    # 若 fi1 规则未生效仍被解析为 S02 再次进入拦截：必须 fail-closed 阻断且绝不再启动后台自愈
+    ev_retry_broken = SimpleNamespace(
+        fileitem=fi1,
+        meta=SimpleNamespace(begin_season=2, begin_episode=1, end_episode=1, apply_words=[]),
+        mediainfo=SimpleNamespace(type="电视剧", tmdb_id=209867, title="葬送的芙莉莲"),
+        cancel=False,
+        source="",
+        reason="",
+    )
+    with (
+        patch.object(plugin, "_get_tmdb_seasons_cached", return_value=tmdb_seasons),
+        patch.object(plugin, "_submit_bg_task", return_value=True) as mock_bg,
+    ):
+        plugin.handle_transfer_intercept(FakeEvent(ev_retry_broken))
+        assert ev_retry_broken.cancel is True
+        mock_bg.assert_not_called()
+
+    # 而后续新到达的 fi4 可以正常启动新自愈（不再滞留 10 分钟）
+    fi4 = SimpleNamespace(path="/dl/Frieren/Frieren.S02E04.2026.mkv")
+    ev_new = SimpleNamespace(
+        fileitem=fi4,
+        meta=SimpleNamespace(begin_season=2, begin_episode=4, end_episode=4, apply_words=[]),
+        mediainfo=SimpleNamespace(type="电视剧", tmdb_id=209867, title="葬送的芙莉莲"),
+        cancel=False,
+        source="",
+        reason="",
+    )
+    with (
+        patch.object(plugin, "_get_tmdb_seasons_cached", return_value=tmdb_seasons),
+        patch.object(plugin, "_submit_bg_task", return_value=True) as mock_bg2,
+    ):
+        plugin.handle_transfer_intercept(FakeEvent(ev_new))
+        assert ev_new.cancel is True
+        mock_bg2.assert_called_once()
+
+
+
 

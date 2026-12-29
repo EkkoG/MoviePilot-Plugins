@@ -11,13 +11,13 @@ from .guard_rules import CourOffsetEstimate, PrecheckSignal, TmdbSeasonInfo, Tor
 
 _RE_JSON_FENCE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
 
-_VALID_VERDICTS = ("ok", "offset_rule", "season_rewrite_rule", "wrong_match", "uncertain")
+_VALID_VERDICTS = ("ok", "offset_rule", "season_rewrite_rule", "single_file_retransfer", "wrong_match", "uncertain")
 _VALID_CONFIDENCES = ("high", "medium", "low")
 
 
 @dataclass(frozen=True)
 class DownloadVerdict:
-    verdict: str  # "ok" | "offset_rule" | "season_rewrite_rule" | "wrong_match" | "uncertain"
+    verdict: str  # "ok" | "offset_rule" | "season_rewrite_rule" | "single_file_retransfer" | "wrong_match" | "uncertain"
     confidence: str  # "high" | "medium" | "low"
     target_season: Optional[int] = None
     episode_offset: int = 0
@@ -252,3 +252,51 @@ def parse_transfer_anomaly_response(raw_text: str) -> TransferAnomalyVerdict:
         reason=str(obj.get("reason") or "").strip()[:120],
         suggested_action=str(obj.get("suggested_action") or "").strip()[:100],
     )
+
+
+def build_transfer_intercept_prompt(
+    *,
+    src_path: str,
+    title: str,
+    tmdb_id: Optional[int],
+    meta_season: Optional[int],
+    meta_begin_episode: Optional[int],
+    intercept_reason: str,
+    tmdb_seasons: Sequence[TmdbSeasonInfo],
+    cour_estimate: Optional[CourOffsetEstimate] = None,
+) -> Tuple[str, str]:
+    """构建整理拦截后的异步自愈决策提示词，支持区分全局识别词修复与单文件指定季重整。"""
+    sys_prompt = (
+        "你是 MoviePilot 媒体库入库自愈助手。有一个文件在整理入库前被同步拦截了，"
+        "请结合源文件路径、被拦截原因、TMDB 分季信息以及你的只读核查工具，判断如何自动修正。\n"
+        "判断原则：\n"
+        "1. 若属于合并季集数偏移（如 TMDB 只有 Season 1 但源文件标 S02E01），且有 TMDB 日期依据 -> 返回 verdict='offset_rule'，episode_offset 严格采用 TMDB 算出的准确数字。\n"
+        "2. 若整个目录/整季资源普遍标错季号或采用数字续集/独立季名（如 大宋提刑官2、The.Outcast.3、神断狄仁杰 S01）-> 返回 verdict='season_rewrite_rule' 与准确 target_season。\n"
+        "3. 若只是合集包内偶发单集文件名手误（如 S01 包内夹杂 S05E11），不需要改全局词表 -> 返回 verdict='single_file_retransfer' 与准确 target_season。\n"
+        "4. 若确实匹配错剧或无法安全自动归位 -> 返回 verdict='wrong_match' 或 'uncertain'。\n"
+        "仅输出一个合法 JSON 对象：\n"
+        '{"verdict": "offset_rule|season_rewrite_rule|single_file_retransfer|wrong_match|uncertain", '
+        '"confidence": "high|medium|low", "target_season": 1, "episode_offset": 0, '
+        '"proposed_rule": "", "reason": "不超过60字的平实中文说明"}'
+    )
+    payload: Dict[str, Any] = {
+        "src_path": src_path,
+        "title": title,
+        "tmdb_id": tmdb_id,
+        "recognized_season": meta_season,
+        "recognized_episode": meta_begin_episode,
+        "intercept_reason": intercept_reason,
+        "tmdb_seasons": [
+            {"season": s.season_number, "episode_count": s.episode_count, "air_year": s.air_year, "name": s.name}
+            for s in tmdb_seasons
+        ],
+    }
+    if cour_estimate is not None:
+        payload["tmdb_cour_offset_estimate"] = {
+            "target_season": cour_estimate.target_season,
+            "offset": cour_estimate.offset,
+            "cour_year": cour_estimate.cour_year,
+            "confidence": cour_estimate.confidence,
+            "reason": cour_estimate.reason,
+        }
+    return sys_prompt, json.dumps(payload, ensure_ascii=False, indent=2)
