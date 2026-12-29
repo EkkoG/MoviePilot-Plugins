@@ -410,7 +410,7 @@ class LibraryGuard(_PluginBase):
         "自动刷新被覆盖的 .strm 媒体信息，定时巡检跨季与杜比视界 P5。"
     )
     plugin_icon = "Emby_A.png"
-    plugin_version = "2.2.1"
+    plugin_version = "2.2.2"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "libraryguard_"

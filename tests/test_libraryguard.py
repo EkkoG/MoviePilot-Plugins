@@ -2473,6 +2473,49 @@ def test_v221_episode_wash_dual_mode_compatibility():
     assert r_music.get("updated") is False
     assert 4 not in written_ex
 
+    # 6) 真实 PT 站点前缀回归：同一条种子的 [大陆]/[新站前缀] 绝不得拿自身 inner_files 自我对照而被误学
+    site_prefix_obs = [
+        {
+            "source": "resource_submit",
+            "tmdb_id": 346330,
+            "title": "一年一度笑声大会",
+            "season": 1,
+            "episodes": [1],
+            "torrent_title": "[大陆][一年一度笑声大会][The.Big.Laugh.Show.S01E01.2026.2160p-ADWeb]",
+            "inner_files": ["一年一度笑声大会.The.Big.Laugh.Show.S01E01.2026.2160p-ADWeb.mkv"],
+        },
+        {
+            "source": "resource_submit",
+            "tmdb_id": 346330,
+            "title": "一年一度笑声大会",
+            "season": 1,
+            "episodes": [2],
+            "torrent_title": "[大陆][一年一度笑声大会][The.Big.Laugh.Show.S01E02.2026.2160p-ADWeb]",
+            "inner_files": ["一年一度笑声大会.The.Big.Laugh.Show.S01E02.2026.2160p-ADWeb.mkv"],
+        },
+        {
+            "source": "resource_submit",
+            "tmdb_id": 346331,
+            "title": "测试新综",
+            "season": 1,
+            "episodes": [1],
+            "torrent_title": "[自建前缀][测试新综][Test.Show.S01E01.2026.2160p-ADWeb]",
+            "inner_files": ["测试新综.Test.Show.S01E01.2026.2160p-ADWeb.mkv"],
+        },
+        {
+            "source": "resource_submit",
+            "tmdb_id": 346331,
+            "title": "测试新综",
+            "season": 1,
+            "episodes": [2],
+            "torrent_title": "[自建前缀][测试新综][Test.Show.S01E02.2026.2160p-ADWeb]",
+            "inner_files": ["测试新综.Test.Show.S01E02.2026.2160p-ADWeb.mkv"],
+        },
+    ]
+    assert variety_learning.extract_candidate_extra_tokens_from_observations(site_prefix_obs) == []
+    assert variety_learning.verify_token_grounded_in_observations("自建前缀", site_prefix_obs, require_contrastive=True) is False
+    assert variety_learning.validate_learned_extra_token("大陆").passed is False
+
 
 
 

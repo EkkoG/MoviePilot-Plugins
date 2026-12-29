@@ -202,6 +202,56 @@ FORBIDDEN_LEARNED_TOKENS = frozenset(
         "特别",
         "独家",
         "现场",
+        # 常见 PT 站点前缀地区/类型/频道标签（如北洋园 [大陆][美剧][国产]）
+        "大陆",
+        "中国大陆",
+        "中国",
+        "内地",
+        "港台",
+        "香港",
+        "台湾",
+        "日本",
+        "韩国",
+        "日韩",
+        "欧美",
+        "美国",
+        "英国",
+        "法国",
+        "泰国",
+        "印度",
+        "国剧",
+        "国产",
+        "国产剧",
+        "大陆剧",
+        "陆剧",
+        "港剧",
+        "台剧",
+        "日剧",
+        "韩剧",
+        "美剧",
+        "英剧",
+        "泰剧",
+        "剧集",
+        "电视剧",
+        "电影",
+        "动画",
+        "动漫",
+        "国漫",
+        "日漫",
+        "纪录片",
+        "记录片",
+        "喜剧",
+        "悬疑",
+        "爱情",
+        "动作",
+        "科幻",
+        "剧情",
+        "奇幻",
+        "犯罪",
+        "古装",
+        "音乐",
+        "体育",
+        "晚会",
         # 流媒体平台缩写与常见发布组
         "amzn",
         "dsnp",
@@ -455,28 +505,60 @@ def validate_learned_extra_token(
     return TokenValidationResult(passed=True, normalized_token=norm, lang=lang)
 
 
-def _collect_episode_buckets(observations: Sequence[Dict[str, Any]]) -> Dict[Tuple[int, int, int], List[str]]:
-    """按 (tmdb_id, season, episode) 归集观测标题，用于对比校验是否存在同集干净正片。"""
-    buckets: Dict[Tuple[int, int, int], List[str]] = {}
+def _obs_unit_key_and_text(obs: Dict[str, Any]) -> Tuple[str, str]:
+    """将单条观测归约为一个候选种子单元，杜绝用同一条种子的 inner_files 反过来对照它自己的 torrent_title。"""
+    t_title = str(obs.get("torrent_title") or "").strip()
+    v_files = [
+        os.path.basename(str(fn or "").replace("\\", "/")).strip()
+        for fn in (obs.get("inner_files") or ())
+        if is_video_filename(str(fn or ""))
+    ]
+    parts = [p for p in ([t_title] + v_files) if p]
+    if not parts:
+        return "", ""
+    key = (t_title or v_files[0]).lower()
+    return key, " ".join(parts)
+
+
+def _strip_leading_site_prefix_brackets(text: str, show_title: str = "") -> str:
+    """
+    剥离 PT 站点加在标题最开头的地区/分类前缀方括号（如 `[大陆][一年一度笑声大会][...]` 中的 `[大陆]`），
+    避免把站点统一前缀误当作剧名/集号之后的衍生片修饰词。
+    """
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    if show_title and len(show_title) >= 2:
+        idx = s.lower().find(show_title.lower())
+        if idx > 0:
+            prefix = s[:idx]
+            # 若片名之前全是 [xxx]/【xxx】 形式的站点分类前缀，直接裁掉该前缀
+            if re.fullmatch(r"(?:\s*[【\[（(][^】\]）)]{1,16}[】\]）)]\s*)+", prefix):
+                return s[idx:]
+    # 无片名定位时，剥离开头连续的短括号前缀（仅当后面仍有实质内容时）
+    m = re.match(r"^((?:[【\[][^】\]]{1,8}[】\]])+)\s*(.+)$", s)
+    if m and len(m.group(2)) >= 6:
+        return m.group(2)
+    return s
+
+
+def _collect_episode_buckets(observations: Sequence[Dict[str, Any]]) -> Dict[Tuple[int, int, int], Dict[str, str]]:
+    """按 (tmdb_id, season, episode) 归集去重后的候选种子单元 {obs_key: combined_text}。"""
+    buckets: Dict[Tuple[int, int, int], Dict[str, str]] = {}
     for obs in observations:
         tid = int(obs.get("tmdb_id") or 0)
         season = parse_season_number(obs.get("season")) or 0
         eps = [int(e) for e in (obs.get("episodes") or ()) if isinstance(e, int) and e > 0]
         if tid <= 0 or season <= 0 or not eps:
             continue
-        texts: List[str] = []
-        t_title = str(obs.get("torrent_title") or "").strip()
-        if t_title:
-            texts.append(t_title)
-        for fn in obs.get("inner_files") or ():
-            base = os.path.basename(str(fn or "").replace("\\", "/")).strip()
-            if base and is_video_filename(base):
-                texts.append(base)
+        obs_key, combined = _obs_unit_key_and_text(obs)
+        if not obs_key or not combined:
+            continue
         for ep in eps[:4]:
-            b = buckets.setdefault((tid, season, ep), [])
-            for txt in texts:
-                if txt not in b:
-                    b.append(txt)
+            b = buckets.setdefault((tid, season, ep), {})
+            prev = b.get(obs_key, "")
+            if len(combined) > len(prev):
+                b[obs_key] = combined
     return buckets
 
 
@@ -489,38 +571,38 @@ def verify_token_grounded_in_observations(
 ) -> bool:
     """
     验证候选词（含大模型提炼词）确实锚定在观测样本中：
-      1. 至少出现在 min_occurrences 条不同观测标题/文件名中；
+      1. 至少出现在 min_occurrences 条不同观测候选（按 torrent_title 去重）中；
       2. 若 require_contrastive=True，要求至少存在 1 个同 (tmdb_id, season, ep) 桶同时包含
-         「带该词的样本」与「不带该词且非已知非正片的同集正片样本」，杜绝将平台/编码/通用标签错学为非正片词。
+         「带该词的候选」与「另一条不同候选且整条不含该词、非已知非正片的同集正片样本」，
+         杜绝同一条种子的 inner_files 自我对照或站点前缀标签被错学。
     """
     norm, lang = normalize_learned_token(token)
     if not norm:
         return False
 
-    matched_texts: Set[str] = set()
+    matched_obs_keys: Set[str] = set()
     for obs in observations:
-        texts = [str(obs.get("torrent_title") or "").strip()] + [
-            os.path.basename(str(fn or "").replace("\\", "/")).strip()
-            for fn in (obs.get("inner_files") or ())
-            if is_video_filename(str(fn or ""))
-        ]
-        for txt in texts:
-            if txt and _token_matches_text(norm, lang, txt):
-                matched_texts.add(txt)
-    if len(matched_texts) < max(1, min_occurrences):
+        obs_key, combined = _obs_unit_key_and_text(obs)
+        if obs_key and combined and _token_matches_text(norm, lang, combined):
+            matched_obs_keys.add(obs_key)
+    if len(matched_obs_keys) < max(1, min_occurrences):
         return False
 
     if not require_contrastive:
         return True
 
     ep_buckets = _collect_episode_buckets(observations)
-    for texts in ep_buckets.values():
-        has_with_tok = any(_token_matches_text(norm, lang, t) for t in texts)
-        if not has_with_tok:
+    for unit_map in ep_buckets.values():
+        if len(unit_map) < 2:
+            continue
+        with_tok_keys = [k for k, txt in unit_map.items() if _token_matches_text(norm, lang, txt)]
+        if not with_tok_keys:
             continue
         has_clean_sibling = any(
-            not _token_matches_text(norm, lang, t) and not classify_variety_extra_tag(t)
-            for t in texts
+            k not in with_tok_keys
+            and not _token_matches_text(norm, lang, txt)
+            and not classify_variety_extra_tag(txt)
+            for k, txt in unit_map.items()
         )
         if has_clean_sibling:
             return True
@@ -568,8 +650,9 @@ def extract_candidate_extra_tokens_from_observations(
                 texts.append(base)
 
         for txt in texts:
-            cleaned = re.sub(re.escape(show_title), " ", txt, flags=re.IGNORECASE) if len(show_title) >= 2 else txt
-            # 1) 中文括号修饰词：【陪聊版】/【反应篇】
+            stripped = _strip_leading_site_prefix_brackets(txt, show_title=show_title)
+            cleaned = re.sub(re.escape(show_title), " ", stripped, flags=re.IGNORECASE) if len(show_title) >= 2 else stripped
+            # 1) 中文括号修饰词：【陪聊版】/【反应篇】（已剥离站点前缀 [大陆]/[美剧]）
             for m in _RE_CN_BRACKET_MOD.finditer(cleaned):
                 _record(m.group(1), txt, "在同集存在正片对照时于多个综艺候选标题括号标注中高频出现")
             # 2) 分隔符后的中文版本词：.陪聊版. / .反应篇.
