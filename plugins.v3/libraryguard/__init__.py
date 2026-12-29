@@ -140,6 +140,7 @@ _MAX_RULE_HISTORY = 200
 _MAX_RECENT_STRM = 60
 _TRANSFER_STRM_DEBOUNCE_SEC = 90.0
 _TMDB_SEASONS_CACHE_TTL = 21600.0
+_TMDB_SEASON0_CACHE_TTL = 1800.0
 _TMDB_SEASONS_NEG_TTL = 300.0
 _TMDB_SEASONS_CACHE_MAX = 500
 _SELF_HEAL_ALLOWLIST_TTL = 1800.0
@@ -410,7 +411,7 @@ class LibraryGuard(_PluginBase):
         "自动刷新被覆盖的 .strm 媒体信息，定时巡检跨季与杜比视界 P5。"
     )
     plugin_icon = "Emby_A.png"
-    plugin_version = "2.2.2"
+    plugin_version = "2.2.3"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "libraryguard_"
@@ -828,7 +829,10 @@ class LibraryGuard(_PluginBase):
             if hit is not None and now < hit[0]:
                 return list(hit[1])
         eps = self._fetch_tmdb_episodes(tmdb_id, season)
-        ttl = _TMDB_SEASONS_CACHE_TTL if eps else _TMDB_SEASONS_NEG_TTL
+        if int(season) == 0:
+            ttl = _TMDB_SEASON0_CACHE_TTL if eps else _TMDB_SEASONS_NEG_TTL
+        else:
+            ttl = _TMDB_SEASONS_CACHE_TTL if eps else _TMDB_SEASONS_NEG_TTL
         with self._tmdb_cache_lock:
             cur_now = time.monotonic()
             for k in [k for k, (exp, _v) in self._tmdb_episodes_cache.items() if exp <= cur_now]:
@@ -952,15 +956,51 @@ class LibraryGuard(_PluginBase):
             hit = self._tmdb_variety_cache.get(int(tmdb_id))
             return bool(hit[1]) if (hit is not None and now < hit[0]) else False
 
-    def _is_scrapable_plus_fast_no_io(self, tmdb_id: Optional[int], season: Optional[int]) -> Optional[bool]:
-        """零网络 IO 读取已缓存的 TMDB Season 0 加更可刮削判定；未缓存时返回 None（调用方保持放行避免误伤）。"""
+    @staticmethod
+    def _is_plus_item_scrapable(
+        name_or_title: str,
+        s0_eps: Sequence[TmdbEpisodeInfo],
+        season: Optional[int],
+        episode_number: Optional[int] = None,
+    ) -> bool:
+        """
+        动态判定某个综艺「加更 / Plus」资源当前是否可在 TMDB Season 0 正常刮削：
+          - 优先按具体文件名/标题精确匹配 TMDB Season 0 对应集号（新剧 S01 哪怕刚补上第 1 条加更也能立即放行）；
+          - 其次检查 TMDB Season 0 是否持续维护了当季/全剧加更特别篇目录。
+        """
+        if not s0_eps:
+            return False
+        if name_or_title and season is not None and int(season) > 0:
+            f_date = extract_air_date_from_filename(name_or_title)
+            if (
+                match_variety_plus_special_episode(
+                    name_or_title,
+                    season_number=int(season),
+                    episode_number=episode_number,
+                    s0_episodes=s0_eps,
+                    file_date=f_date,
+                )
+                is not None
+            ):
+                return True
+        return has_scrapable_variety_plus_specials(s0_eps, season_number=season)
+
+    def _is_scrapable_plus_fast_no_io(
+        self,
+        tmdb_id: Optional[int],
+        season: Optional[int],
+        *,
+        name_or_title: str = "",
+        episode_number: Optional[int] = None,
+    ) -> Optional[bool]:
+        """零网络 IO 读取已缓存（30 分钟 TTL）的 TMDB Season 0 加更可刮削判定；未缓存时返回 None（交由 ResourceSubmit 实时核验）。"""
         if tmdb_id is None:
             return None
         now = time.monotonic()
         with self._tmdb_cache_lock:
             hit = self._tmdb_episodes_cache.get((int(tmdb_id), 0))
             if hit is not None and now < hit[0]:
-                return has_scrapable_variety_plus_specials(hit[1], season_number=season)
+                return self._is_plus_item_scrapable(name_or_title, hit[1], season, episode_number=episode_number)
         return None
 
     def _get_active_learned_tokens(self) -> Tuple[str, ...]:
@@ -1433,17 +1473,22 @@ class LibraryGuard(_PluginBase):
             self._set_tmdb_variety_cache(int(tid), is_variety, ttl=_TMDB_SEASONS_CACHE_TTL)
 
         # A) 综艺订阅自动补齐非正片排除词（绝不覆盖用户已自定义的 exclude，事务内 CAS 确认仍为空后写入；
-        # 若 TMDB Season 0 持续维护了该综艺的加更词条可正常刮削，则自动放行「加更/Plus」）
+        # 若当前宿主支持 ResourceSubmit 提交前钩子，订阅层不提前写死「加更/Plus」，改由提交下载前按最新 TMDB Season 0 动态决策，
+        # 避免 S01 新综艺开播初期因 TMDB 尚未补档加更而被永久误拦；不支持 ResourceSubmit 的旧版宿主则按当前 TMDB Season 0 回退）
         variety_exclude_applied = False
         variety_allows_plus = False
+        variety_plus_dynamic = _EVENT_RESOURCE_SUBMIT is not None
         if (
             active_cfg.enable_variety_guard
             and is_variety
             and not is_full_or_non_tv_wash_subscription(sub)
             and not str(sub.get("exclude") or "").strip()
         ):
-            s0_eps = self._get_tmdb_episodes_cached(tid, 0)
-            variety_allows_plus = has_scrapable_variety_plus_specials(s0_eps, season_number=season)
+            if variety_plus_dynamic:
+                variety_allows_plus = True
+            else:
+                s0_eps = self._get_tmdb_episodes_cached(tid, 0)
+                variety_allows_plus = has_scrapable_variety_plus_specials(s0_eps, season_number=season)
             default_ex = self._get_default_subscribe_exclude()
             variety_ex = build_variety_exclude_for_show(
                 cn_title=cn_title,
@@ -1467,6 +1512,7 @@ class LibraryGuard(_PluginBase):
                         "season": season,
                         "tmdb_id": tid,
                         "allow_plus": variety_allows_plus,
+                        "plus_mode": "dynamic" if variety_plus_dynamic else ("allow" if variety_allows_plus else "exclude"),
                         "previous_exclude": "",
                         "applied_exclude": variety_ex,
                         "updated_at": _now_str(),
@@ -1554,11 +1600,14 @@ class LibraryGuard(_PluginBase):
                 note_lines.append(f"已补充 {len(added)} 条年份锁定搜索识别词：")
                 note_lines.extend(f"- {r}" for r in added[:4])
             if variety_exclude_applied:
-                note_lines.append(
-                    "已为该综艺自动补齐非正片排除词（过滤纯享/花絮/先导等，已放行 TMDB 可刮削加更）。"
-                    if variety_allows_plus
-                    else "已为该综艺自动补齐非正片排除词（过滤纯享/加更/花絮/先导等，保留正片）。"
-                )
+                if variety_plus_dynamic:
+                    note_lines.append("已为该综艺自动补齐非正片排除词（过滤纯享/花絮/先导等；加更/Plus 将在下载提交前按最新 TMDB 特别篇动态判断是否放行）。")
+                else:
+                    note_lines.append(
+                        "已为该综艺自动补齐非正片排除词（过滤纯享/花絮/先导等，已放行 TMDB 可刮削加更）。"
+                        if variety_allows_plus
+                        else "已为该综艺自动补齐非正片排除词（过滤纯享/加更/花絮/先导等，保留正片）。"
+                    )
             note_lines.append("如需撤回可在插件详情页按订阅一键还原。")
             self._send_notify("媒体库守护：订阅预配已完成", "\n".join(note_lines))
         return {
@@ -2619,8 +2668,9 @@ class LibraryGuard(_PluginBase):
             should_drop = False
             if cfg.enable_variety_guard and is_auto_subscribe and extra_tag and not is_pack and (meta_season is None or meta_season > 0):
                 if extra_tag in ("加更", "Plus"):
-                    # 仅当已缓存明确判定该综艺 Season 0 不可刮削加更时才在选种阶段剔除；未缓存时放行交给入库前 V1 判定
-                    scrapable = self._is_scrapable_plus_fast_no_io(tid, meta_season)
+                    # 仅当 30 分钟缓存明确判定当前 TMDB Season 0 不可刮削该加更时才在选种阶段剔除；
+                    # 缓存过期或未命中时放行交给 ResourceSubmit 实时查最新 TMDB Season 0 决定，不提前锁死
+                    scrapable = self._is_scrapable_plus_fast_no_io(tid, meta_season, name_or_title=t_title, episode_number=meta_ep)
                     if scrapable is False:
                         should_drop = True
                 elif extra_tag in ("先导", "先導", "Pilot"):
@@ -2716,15 +2766,23 @@ class LibraryGuard(_PluginBase):
             return
 
         blocked_tags: List[str] = []
-        scrapable_plus = self._is_scrapable_plus_fast_no_io(tid, meta_season)
+        s0_eps_loaded = False
+        s0_eps_live: List[TmdbEpisodeInfo] = []
+        submit_ep = _safe_int(_field_of(meta_info, "begin_episode"), 0, 0, 9999) or None
         for vf in video_files:
             base = os.path.basename(vf.replace("\\", "/"))
             tag = classify_variety_extra_tag(base, show_titles=show_titles, extra_learned_tokens=learned_tokens)
             if not tag:
                 # 包含至少 1 个正片视频文件 -> 混合整季包放行下载，交由整理拦截逐文件过滤
                 return
-            if tag in ("加更", "Plus") and scrapable_plus is not False:
-                return
+            if tag in ("加更", "Plus"):
+                # 提交下载器前实时读取最新（30 分钟缓存）TMDB Season 0，动态决定是否放行加更：
+                # TMDB 已维护对应加更特别篇则放行（入库时改道 Season 0）；尚未建档则零流量拦截不进下载器
+                if not s0_eps_loaded and tid is not None:
+                    s0_eps_live = self._get_tmdb_episodes_cached(tid, 0)
+                    s0_eps_loaded = True
+                if self._is_plus_item_scrapable(base, s0_eps_live, meta_season, episode_number=submit_ep):
+                    return
             if tag in ("先导", "先導", "Pilot"):
                 with self._tmdb_cache_lock:
                     ep_hit = self._tmdb_episodes_cache.get((int(tid), int(meta_season or 1))) if tid else None
@@ -2939,7 +2997,12 @@ class LibraryGuard(_PluginBase):
                     signals = []
             elif tag in ("加更", "Plus"):
                 s0_eps = self._get_tmdb_episodes_cached(candidate.tmdb_id, 0)
-                if has_scrapable_variety_plus_specials(s0_eps, season_number=candidate.meta_season):
+                if self._is_plus_item_scrapable(
+                    candidate.torrent_title,
+                    s0_eps,
+                    candidate.meta_season,
+                    episode_number=candidate.meta_begin_episode,
+                ):
                     signals = []
         if not signals:
             return {"action": "clean", "reason": "预检正常"}
@@ -4326,7 +4389,7 @@ class LibraryGuard(_PluginBase):
                 cn_title=cn_t,
                 en_title=en_t,
                 existing_default_exclude=default_ex,
-                allow_plus=bool(rec.get("allow_plus")),
+                allow_plus=bool(rec.get("allow_plus")) or (_EVENT_RESOURCE_SUBMIT is not None),
                 extra_learned_tokens=remaining_tokens,
             )
             if new_ex != old_ex and self._update_subscribe_exclude(

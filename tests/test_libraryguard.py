@@ -2517,6 +2517,108 @@ def test_v221_episode_wash_dual_mode_compatibility():
     assert variety_learning.validate_learned_extra_token("大陆").passed is False
 
 
+def test_v223_dynamic_plus_gating_on_s01_variety():
+    """v2.2.3: 新开播 S01 综艺不在订阅层提前写死「加更/Plus」，改由 ResourceSubmit 实时按最新 TMDB Season 0 动态拦截或放行。"""
+    mod, PluginCls, FakeEvent, _FakeMSH = _load_plugin_class()
+    plugin = PluginCls()
+    plugin.init_plugin({"enabled": True, "enable_variety_guard": True, "enable_subscribe_prerule": False, "notify": False})
+
+    sub_s01 = {
+        "id": 785,
+        "name": "一年一度笑声大会",
+        "type": "电视剧",
+        "season": 1,
+        "state": "R",
+        "best_version": True,
+        "best_version_full": False,
+        "exclude": "",
+        "media_source": "themoviedb",
+        "media_id": "346330",
+        "total_episode": 10,
+        "lack_episode": 7,
+    }
+    s0_no_plus_yet = [
+        guard_rules.TmdbEpisodeInfo(episode_number=1, air_date="2026-12-10", name="后台探班"),
+        guard_rules.TmdbEpisodeInfo(episode_number=2, air_date="2026-12-24", name="第1季 先导片"),
+    ]
+    s0_first_plus_added = s0_no_plus_yet + [
+        guard_rules.TmdbEpisodeInfo(episode_number=8, air_date="2026-12-30", name="第1季 第1期加更"),
+    ]
+
+    # 1) 支持 ResourceSubmit 时（MP v3.3+）：preprovision 不把加更/Plus 写死进 Subscribe.exclude
+    written = {}
+    with (
+        patch.object(mod, "_EVENT_RESOURCE_SUBMIT", "resource.submit"),
+        patch.object(plugin, "_get_tmdb_seasons_cached", return_value=[guard_rules.TmdbSeasonInfo(season_number=1, episode_count=10, air_year=2026)]),
+        patch.object(plugin, "_fetch_tmdb_tv_info", return_value={"name": "一年一度笑声大会", "genres": [{"id": 10764}]}),
+        patch.object(plugin, "_get_tmdb_episodes_cached", return_value=s0_no_plus_yet),
+        patch.object(plugin, "_get_default_subscribe_exclude", return_value=""),
+        patch.object(plugin, "_update_subscribe_exclude", side_effect=lambda sid, val, **kw: (written.__setitem__(sid, val) or True)),
+    ):
+        res = plugin.preprovision_subscription(sub_s01)
+    assert res.get("variety_exclude_applied") is True
+    assert "纯享" in written[785]
+    assert "加更" not in written[785]
+    assert "Plus" not in written[785]
+
+    # 2) ResourceSubmit 阶段：TMDB Season 0 尚未建档加更时，实时拉取 Season 0 并零流量取消提交
+    ev_plus_blocked = SimpleNamespace(
+        context=SimpleNamespace(
+            media_info=SimpleNamespace(type="电视剧", tmdb_id=346330, title="一年一度笑声大会", genre_ids=[10764]),
+            meta_info=SimpleNamespace(begin_season=1, begin_episode=1),
+            torrent_info=SimpleNamespace(title="一年一度笑声大会.第1期加更.20261230.2160p-ADWeb", description="加更"),
+        ),
+        file_list=["一年一度笑声大会.第1期加更.20261230.2160p-ADWeb.mkv"],
+        episodes=[1],
+        user_specified=False,
+        cancel=False,
+        source="",
+        reason="",
+    )
+    with (
+        patch.object(plugin, "_fetch_tmdb_episodes", return_value=s0_no_plus_yet),
+        patch.object(plugin, "_submit_bg_task", return_value=True),
+    ):
+        plugin.handle_resource_submit(FakeEvent(ev_plus_blocked))
+    assert ev_plus_blocked.cancel is True
+
+    # 3) 后续 TMDB Season 0 补上第 1 条加更后（缓存过期刷新）：无需改订阅，ResourceSubmit 自动放行
+    with plugin._tmdb_cache_lock:
+        plugin._tmdb_episodes_cache.pop((346330, 0), None)
+    ev_plus_allowed = SimpleNamespace(
+        context=SimpleNamespace(
+            media_info=SimpleNamespace(type="电视剧", tmdb_id=346330, title="一年一度笑声大会", genre_ids=[10764]),
+            meta_info=SimpleNamespace(begin_season=1, begin_episode=1),
+            torrent_info=SimpleNamespace(title="一年一度笑声大会.第1期加更.20261230.2160p-ADWeb", description="加更"),
+        ),
+        file_list=["一年一度笑声大会.第1期加更.20261230.2160p-ADWeb.mkv"],
+        episodes=[1],
+        user_specified=False,
+        cancel=False,
+        source="",
+        reason="",
+    )
+    with (
+        patch.object(plugin, "_fetch_tmdb_episodes", return_value=s0_first_plus_added),
+        patch.object(plugin, "_submit_bg_task", return_value=True),
+    ):
+        plugin.handle_resource_submit(FakeEvent(ev_plus_allowed))
+    assert ev_plus_allowed.cancel is False
+
+    # 4) 不支持 ResourceSubmit 的旧版宿主（_EVENT_RESOURCE_SUBMIT=None）：回退到按当时 TMDB Season 0 写进 exclude
+    written_legacy = {}
+    with (
+        patch.object(mod, "_EVENT_RESOURCE_SUBMIT", None),
+        patch.object(plugin, "_get_tmdb_seasons_cached", return_value=[guard_rules.TmdbSeasonInfo(season_number=1, episode_count=10, air_year=2026)]),
+        patch.object(plugin, "_fetch_tmdb_tv_info", return_value={"name": "一年一度笑声大会", "genres": [{"id": 10764}]}),
+        patch.object(plugin, "_get_tmdb_episodes_cached", return_value=s0_no_plus_yet),
+        patch.object(plugin, "_get_default_subscribe_exclude", return_value=""),
+        patch.object(plugin, "_update_subscribe_exclude", side_effect=lambda sid, val, **kw: (written_legacy.__setitem__(sid, val) or True)),
+    ):
+        plugin.preprovision_subscription(sub_s01)
+    assert "加更" in written_legacy[785]
+
+
 
 
 
