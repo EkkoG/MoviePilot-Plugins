@@ -1,4 +1,4 @@
-"""MoviePilot v3 插件：媒体库守护 v2.0（搜索订阅预配识别词 + 同步整理/覆写拦截自愈 + 下载前预检 + .strm 刷新 + 卡种与健康巡检）。"""
+"""MoviePilot v3 插件：媒体库守护（搜索订阅预配识别词 + 同步整理/覆写拦截自愈 + 下载前预检 + .strm 刷新 + 健康巡检）。"""
 
 from __future__ import annotations
 
@@ -39,7 +39,6 @@ from .guard_rules import (
     audit_transfer_history_rows,
     build_positive_samples_for_torrent,
     build_subscription_pre_rules,
-    detect_stalled_torrents,
     estimate_cour_episode_offset,
     evaluate_overwrite_check,
     evaluate_transfer_intercept,
@@ -48,7 +47,6 @@ from .guard_rules import (
     fallback_simulate_mp_rule,
     normalize_media_type,
     parse_season_number,
-    parse_speed_to_bps,
     parse_tmdb_id,
     parse_year,
     parse_year_from_media_path,
@@ -367,10 +365,10 @@ class LibraryGuard(_PluginBase):
     plugin_name = "媒体库守护"
     plugin_desc = (
         "搜索订阅自动预配识别词，整理入库与覆写前同步拦截错季、超集与画质降级并异步自愈重整，"
-        "下载前预检并四层实测维护识别词，自动刷新被覆盖的 .strm 媒体信息，定时巡检卡种、跨季与杜比视界 P5。"
+        "下载前预检并四层实测维护识别词，自动刷新被覆盖的 .strm 媒体信息，定时巡检跨季、订阅异常与杜比视界 P5。"
     )
     plugin_icon = "Emby_A.png"
-    plugin_version = "2.0.0"
+    plugin_version = "2.0.1"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "libraryguard_"
@@ -418,7 +416,6 @@ class LibraryGuard(_PluginBase):
         self._mediainfo_json_dir: str = ""
         self._audit_lookback_days: int = 30
         self._strm_max_per_run: int = 40
-        self._stalled_hours: int = 72
         self._llm_model: str = ""
         self._llm_thinking_level: str = "auto"
 
@@ -446,7 +443,6 @@ class LibraryGuard(_PluginBase):
             self._mediainfo_json_dir = str(config.get("mediainfo_json_dir") or "").strip()
             self._audit_lookback_days = _safe_int(config.get("audit_lookback_days"), 30, 3, 365)
             self._strm_max_per_run = _safe_int(config.get("strm_max_per_run"), 40, 1, 500)
-            self._stalled_hours = _safe_int(config.get("stalled_hours"), 72, 6, 720)
             self._llm_model = _normalize_llm_model(config.get("llm_model"))
             self._llm_thinking_level = _normalize_thinking_level(config.get("llm_thinking_level"))
 
@@ -472,7 +468,6 @@ class LibraryGuard(_PluginBase):
                 mediainfo_json_dir=self._mediainfo_json_dir,
                 audit_lookback_days=self._audit_lookback_days,
                 strm_max_per_run=self._strm_max_per_run,
-                stalled_hours=self._stalled_hours,
                 llm_model=self._llm_model,
                 llm_thinking_level=self._llm_thinking_level,
             )
@@ -2341,48 +2336,8 @@ class LibraryGuard(_PluginBase):
             self._strm_lock.release()
 
     # ------------------------------------------------------------------
-    # 模块 F：定时/手动健康巡检（跨季错归、订阅检查、卡种监控、Emby 杜比视界 P5）
+    # 模块 F：定时/手动健康巡检（跨季错归、订阅检查、Emby 杜比视界 P5）
     # ------------------------------------------------------------------
-
-    @staticmethod
-    def _load_active_downloading_torrents() -> Optional[List[Dict[str, Any]]]:
-        """
-        只读读取下载器中未完成的下载任务，用于卡死任务监测。
-        注意：MoviePilot DownloaderTorrent.dlspeed 为格式化字符串（如 '15.0B'），统一转为字节/秒；
-        查询异常时返回 None，避免清空已累计的卡种计时。
-        """
-        try:
-            from app.chain.download import DownloadChain
-            from app.schemas.types import TorrentStatus
-
-            raw = DownloadChain().list_torrents(status=TorrentStatus.DOWNLOADING)
-            if raw is None:
-                return None
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[LibraryGuard] 读取下载中任务列表失败: {exc}")
-            return None
-
-        skip_states = {"paused", "stopped", "pauseddl", "stoppeddl", "completed", "seeding", "uploading", "stalledup"}
-        out: List[Dict[str, Any]] = []
-        for t in raw:
-            try:
-                st = str(_field_of(t, "state") or "").strip().lower()
-                if st in skip_states:
-                    continue
-                prog_raw = _field_of(t, "progress")
-                prog = float(prog_raw) if prog_raw is not None else 0.0
-                out.append(
-                    {
-                        "hash": str(_field_of(t, "hash") or "").strip(),
-                        "downloader": str(_field_of(t, "downloader") or "").strip(),
-                        "title": str(_field_of(t, "title") or _field_of(t, "name") or "").strip(),
-                        "progress": prog,
-                        "dlspeed": parse_speed_to_bps(_field_of(t, "dlspeed")),
-                    }
-                )
-            except Exception:  # noqa: BLE001
-                continue
-        return out
 
     def run_health_audit(self, *, trigger: str = "manual") -> Dict[str, Any]:
         if not self._audit_lock.acquire(blocking=False):
@@ -2488,33 +2443,7 @@ class LibraryGuard(_PluginBase):
                 for sf in sub_findings
             ]
 
-            # 3) 卡死下载任务巡检（绝不删种子；查询失败时保留既有进度计时不覆盖）
-            active_dls = self._load_active_downloading_torrents()
-            with self._data_lock:
-                prev_tracker = self._load_dict_data("download_progress_tracker")
-            if active_dls is not None:
-                stalled_list, next_tracker = detect_stalled_torrents(
-                    active_dls,
-                    prev_tracker,
-                    now_ts=_now_ts(),
-                    stalled_hours=cfg.stalled_hours,
-                )
-            else:
-                stalled_list, next_tracker = [], prev_tracker
-            stalled_records = [
-                {
-                    "id": f"stalled:{st.download_hash}",
-                    "hash": st.download_hash,
-                    "downloader": st.downloader,
-                    "title": st.title,
-                    "progress_pct": st.progress_pct,
-                    "dlspeed_bps": st.dlspeed_bps,
-                    "stalled_hours": st.stalled_hours,
-                }
-                for st in stalled_list
-            ]
-
-            # 4) Emby 杜比视界 Profile 5 只读统计
+            # 3) Emby 杜比视界 Profile 5 只读统计
             dv_stats: Dict[str, Any] = {"total_scanned": 0, "p5_count": 0, "samples": [], "error": ""}
             try:
                 client, server_name = self._create_emby_client(cfg.media_server)
@@ -2525,18 +2454,15 @@ class LibraryGuard(_PluginBase):
                 dv_stats["error"] = sanitize_secret_text(str(exc))
 
             with self._data_lock:
-                self.save_data("download_progress_tracker", next_tracker)
                 dismissed = set(str(x) for x in (self.get_data("dismissed_findings") or []))
                 active_cross = [r for r in cross_records if r["id"] not in dismissed]
                 active_sub = [r for r in sub_records if r["id"] not in dismissed]
-                active_stalled = [r for r in stalled_records if r["id"] not in dismissed]
                 audit_snapshot = {
                     "time": _now_str(),
                     "trigger": trigger,
                     "transfer_rows_scanned": len(transfer_rows),
                     "cross_season_findings": active_cross,
                     "subscription_findings": active_sub,
-                    "stalled_torrents": active_stalled,
                     "dv_p5": dv_stats,
                 }
                 self.save_data("last_audit", audit_snapshot)
@@ -2544,21 +2470,19 @@ class LibraryGuard(_PluginBase):
             msg = (
                 f"巡检完成：扫描近期整理 {len(transfer_rows)} 条，"
                 f"跨季异常 {len(active_cross)} 项，订阅提醒 {len(active_sub)} 项，"
-                f"卡种 {len(active_stalled)} 个，Emby 杜比视界 P5 共 {dv_stats.get('p5_count', 0)} 项。"
+                f"Emby 杜比视界 P5 共 {dv_stats.get('p5_count', 0)} 项。"
             )
             if dv_stats.get("error"):
                 self._set_last_status("warning", f"{msg}（Emby 连接异常：{dv_stats['error']}）")
             else:
                 self._set_last_status("info", msg)
 
-            if cfg.notify and trigger == "schedule" and (active_cross or active_sub or active_stalled):
+            if cfg.notify and trigger == "schedule" and (active_cross or active_sub):
                 lines = [msg]
                 for c in active_cross[:6]:
                     lines.append(f"- [跨季] {c['title']} S{int(c.get('season') or 0):02d}：{c['summary']}")
                 for s in active_sub[:6]:
                     lines.append(f"- [订阅] {s['title']}：{s['summary']}")
-                for st in active_stalled[:6]:
-                    lines.append(f"- [卡种] {st['title']}（{st['progress_pct']}%，停滞 {st['stalled_hours']} 小时）")
                 self._send_notify("媒体库守护：定时巡检提醒", "\n".join(lines))
 
             return {"success": True, "message": msg, "audit": audit_snapshot}
@@ -2773,7 +2697,7 @@ class LibraryGuard(_PluginBase):
                 "dependencies": admin_dep,
                 "methods": ["POST"],
                 "summary": "立即执行媒体库健康巡检（仅管理员）",
-                "description": "检查跨季错归、订阅特效与集数偏移、卡死任务以及 Emby 杜比视界 P5",
+                "description": "检查跨季错归、订阅特效与集数偏移以及 Emby 杜比视界 P5",
             },
             {
                 "path": "/sync_strm_now",
@@ -3079,9 +3003,6 @@ class LibraryGuard(_PluginBase):
                 audit["subscription_findings"] = [
                     r for r in (audit.get("subscription_findings") or []) if str(r.get("id") or "") != fid
                 ]
-                audit["stalled_torrents"] = [
-                    r for r in (audit.get("stalled_torrents") or []) if str(r.get("id") or "") != fid
-                ]
                 self.save_data("last_audit", audit)
             transfers = self._load_list_data("intercepted_transfers")
             if any(str(t.get("id") or "") == fid for t in transfers):
@@ -3193,7 +3114,7 @@ class LibraryGuard(_PluginBase):
                         "content": [
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12, "md": 3},
+                                "props": {"cols": 12, "md": 4},
                                 "content": [
                                     {
                                         "component": "VSelect",
@@ -3203,7 +3124,7 @@ class LibraryGuard(_PluginBase):
                             },
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12, "md": 3},
+                                "props": {"cols": 12, "md": 4},
                                 "content": [
                                     {
                                         "component": "VTextField",
@@ -3213,21 +3134,11 @@ class LibraryGuard(_PluginBase):
                             },
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12, "md": 3},
+                                "props": {"cols": 12, "md": 4},
                                 "content": [
                                     {
                                         "component": "VTextField",
                                         "props": {"model": "audit_lookback_days", "label": "整理记录回溯天数", "type": "number"},
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 3},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {"model": "stalled_hours", "label": "卡种提醒时长（小时）", "type": "number"},
                                     }
                                 ],
                             },
@@ -3347,7 +3258,6 @@ class LibraryGuard(_PluginBase):
             "mediainfo_json_dir": "",
             "audit_lookback_days": 30,
             "strm_max_per_run": 40,
-            "stalled_hours": 72,
             "llm_model": "",
             "llm_thinking_level": "auto",
         }
@@ -3393,10 +3303,9 @@ class LibraryGuard(_PluginBase):
         open_transfers = [x for x in intercepted_tr if x.get("status") == "blocked"]
         cross_findings = list(last_audit.get("cross_season_findings") or [])
         sub_findings = list(last_audit.get("subscription_findings") or [])
-        stalled_torrents = list(last_audit.get("stalled_torrents") or [])
         active_global_rules = [r for r in rule_ledger if r.get("status") == "applied"]
         active_sub_rules = [r for r in sub_rule_ledger if r.get("status") == "applied"]
-        alert_total = len(open_downloads) + len(open_transfers) + len(cross_findings) + len(sub_findings) + len(stalled_torrents)
+        alert_total = len(open_downloads) + len(open_transfers) + len(cross_findings) + len(sub_findings)
         dv_p5 = last_audit.get("dv_p5") or {}
         p5_count = int(dv_p5.get("p5_count") or 0)
         p5_samples = list(dv_p5.get("samples") or [])
@@ -3421,8 +3330,8 @@ class LibraryGuard(_PluginBase):
                     ),
                     self._build_stat_card(
                         "杜比视界 P5",
-                        f"{p5_count} 项" + (f" / 卡种 {len(stalled_torrents)}" if stalled_torrents else ""),
-                        "warning" if (p5_count > 0 or stalled_torrents) else "secondary",
+                        f"{p5_count} 项",
+                        "warning" if p5_count > 0 else "secondary",
                     ),
                 ],
             }
@@ -3857,19 +3766,10 @@ class LibraryGuard(_PluginBase):
                 }
             )
 
-        # 区块 3：健康巡检发现（跨季 + 订阅 + 卡种）
+        # 区块 3：健康巡检发现（跨季 + 订阅）
         combined_findings = (
             [("跨季", f.get("id"), f"{f.get('title')} S{int(f.get('season') or 0):02d}", f.get("summary")) for f in cross_findings[:15]]
             + [("订阅", f.get("id"), str(f.get("title") or "-"), f.get("summary")) for f in sub_findings[:15]]
-            + [
-                (
-                    "卡种",
-                    st.get("id"),
-                    str(st.get("title") or "-"),
-                    f"进度 {st.get('progress_pct', 0)}%，已停滞 {st.get('stalled_hours', 0)} 小时（速度 {int(st.get('dlspeed_bps') or 0)} B/s）",
-                )
-                for st in stalled_torrents[:15]
-            ]
         )
         audit_time = str(last_audit.get("time") or "")
         pages.append(
@@ -3936,7 +3836,7 @@ class LibraryGuard(_PluginBase):
                 {
                     "component": "div",
                     "props": {"class": "text-body-2 text-medium-emphasis mb-4"},
-                    "text": "近期未发现跨季覆盖、订阅异常或卡死下载任务。" if audit_time else "尚未执行过巡检，可点击右上角「立即巡检」。",
+                    "text": "近期未发现跨季覆盖或订阅异常。" if audit_time else "尚未执行过巡检，可点击右上角「立即巡检」。",
                 }
             )
 

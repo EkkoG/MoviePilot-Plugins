@@ -1,4 +1,4 @@
-"""媒体库守护核心纯逻辑：搜索订阅预配识别词、下载预检、同步整理/覆写拦截、TMDB 分段偏移计算、四层实测校验与卡种/跨季巡检。"""
+"""媒体库守护核心纯逻辑：搜索订阅预配识别词、下载预检、同步整理/覆写拦截、TMDB 分段偏移计算、四层实测校验与跨季/订阅巡检。"""
 
 from __future__ import annotations
 
@@ -84,7 +84,6 @@ _RE_HDR_COMPAT = re.compile(
 )
 _RE_DV = re.compile(r"(?<![A-Za-z0-9])(?:Dolby[\s.]?Vision|DoVi|DV)(?![A-Za-z0-9])", re.IGNORECASE)
 _RE_SDR = re.compile(r"(?<![A-Za-z0-9])SDR(?![A-Za-z0-9])", re.IGNORECASE)
-_RE_COMPACT_SPEED = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGTP]?i?B?)(?:/s)?\s*$", re.IGNORECASE)
 
 
 def sanitize_secret_text(text: str, extra_secrets: Sequence[str] = ()) -> str:
@@ -97,31 +96,6 @@ def sanitize_secret_text(text: str, extra_secrets: Sequence[str] = ()) -> str:
     cleaned = _RE_SECRET_QS.sub(r"\1***", cleaned)
     cleaned = _RE_BEARER.sub(r"\1***", cleaned)
     return cleaned
-
-
-def parse_speed_to_bps(raw: Any) -> float:
-    """将下载速度（数值或格式化字符串如 '15.0B' / '512.3K' / '1.25M' / '2.1 MiB/s'）统一解析为字节/秒。"""
-    if raw is None or isinstance(raw, bool):
-        return 0.0
-    if isinstance(raw, (int, float)):
-        return max(0.0, float(raw))
-    text = str(raw).strip()
-    if not text:
-        return 0.0
-    m = _RE_COMPACT_SPEED.match(text)
-    if not m:
-        return 0.0
-    val = float(m.group(1))
-    unit = m.group(2).upper().rstrip("B").rstrip("I")
-    mult = {
-        "": 1.0,
-        "K": 1024.0,
-        "M": 1024.0 ** 2,
-        "G": 1024.0 ** 3,
-        "T": 1024.0 ** 4,
-        "P": 1024.0 ** 5,
-    }.get(unit, 1.0)
-    return max(0.0, val * mult)
 
 
 def normalize_media_type(raw: Any) -> str:
@@ -358,7 +332,6 @@ class GuardConfig:
     mediainfo_json_dir: str = ""
     audit_lookback_days: int = 30
     strm_max_per_run: int = 40
-    stalled_hours: int = 72
     llm_model: str = ""
     llm_thinking_level: str = "auto"
 
@@ -491,16 +464,6 @@ class OverwriteDecision:
 class QualityProfile:
     resolution_rank: int  # 3=4K, 2=1080p, 1=720p, 0=unknown
     dynamic_range: str  # "hdr_compat" | "dv_p5" | "sdr" | "unknown"
-
-
-@dataclass(frozen=True)
-class StalledTorrentInfo:
-    download_hash: str
-    downloader: str
-    title: str
-    progress_pct: float
-    dlspeed_bps: float
-    stalled_hours: float
 
 
 # ------------------------------------------------------------------
@@ -1849,70 +1812,8 @@ def evaluate_overwrite_check(
 
 
 # ------------------------------------------------------------------
-# 5. 卡死下载任务检测 + 整理记录跨季审计 + 订阅异常巡检
+# 5. 整理记录跨季审计 + 订阅异常巡检
 # ------------------------------------------------------------------
-
-
-def detect_stalled_torrents(
-    active_torrents: Sequence[Dict[str, Any]],
-    tracker_state: Dict[str, Dict[str, Any]],
-    *,
-    now_ts: float,
-    stalled_hours: int = 72,
-    min_speed_bps: float = 10240.0,
-) -> Tuple[List[StalledTorrentInfo], Dict[str, Dict[str, Any]]]:
-    """
-    跟踪未完成下载任务进度（MoviePilot DownloaderTorrent.progress 为 0..100 百分数），
-    识别持续超过 stalled_hours 无实质推进且速度 < 10 KiB/s 的卡死种子。
-    """
-    next_state: Dict[str, Dict[str, Any]] = {}
-    stalled: List[StalledTorrentInfo] = []
-    threshold_sec = max(1, stalled_hours) * 3600.0
-
-    for t in active_torrents:
-        dl_hash = str(t.get("hash") or "").strip()
-        if not dl_hash:
-            continue
-        try:
-            pct = float(t.get("progress") or 0.0)
-        except (TypeError, ValueError):
-            pct = 0.0
-        if pct >= 99.9:
-            continue
-        speed = parse_speed_to_bps(t.get("dlspeed"))
-        title = str(t.get("title") or t.get("name") or dl_hash).strip()
-        downloader = str(t.get("downloader") or "").strip()
-
-        prev = tracker_state.get(dl_hash)
-        if prev is None or (pct - float(prev.get("progress_pct") or 0.0)) >= 0.5:
-            next_state[dl_hash] = {
-                "progress_pct": round(pct, 2),
-                "last_progress_ts": now_ts,
-                "title": title,
-            }
-            continue
-
-        last_ts = float(prev.get("last_progress_ts") or now_ts)
-        next_state[dl_hash] = {
-            "progress_pct": float(prev.get("progress_pct") or pct),
-            "last_progress_ts": last_ts,
-            "title": title,
-        }
-        elapsed = max(0.0, now_ts - last_ts)
-        if elapsed >= threshold_sec and speed < min_speed_bps:
-            stalled.append(
-                StalledTorrentInfo(
-                    download_hash=dl_hash,
-                    downloader=downloader,
-                    title=title,
-                    progress_pct=round(pct, 1),
-                    dlspeed_bps=speed,
-                    stalled_hours=round(elapsed / 3600.0, 1),
-                )
-            )
-
-    stalled.sort(key=lambda x: x.stalled_hours, reverse=True)
-    return stalled, next_state
 
 
 def audit_transfer_history_rows(

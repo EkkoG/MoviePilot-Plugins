@@ -1033,7 +1033,7 @@ def test_sdk_queries_typed_objects_media_chain_and_stop_event_short_circuit():
 
 
 # ------------------------------------------------------------------
-# 8. v2.0 新能力测试：订阅预配识别词、数字续集、同步整理拦截自愈、覆写降级保护与卡种检测
+# 8. v2.0 新能力测试：订阅预配识别词、数字续集、同步整理拦截自愈与覆写降级保护
 # ------------------------------------------------------------------
 
 
@@ -1166,30 +1166,7 @@ def test_v2_sync_transfer_intercept_and_overwrite_downgrade_guard():
     assert ow3.reject_overwrite and ow3.reason_code == "quality_downgrade"
 
 
-def test_v2_stalled_torrent_speed_parser_and_plugin_hooks():
-    # 格式化速度字符串解析（C3）
-    assert guard_rules.parse_speed_to_bps("0.0B") == 0.0
-    assert guard_rules.parse_speed_to_bps("15.0B") == 15.0
-    assert guard_rules.parse_speed_to_bps("512.0K") == 512.0 * 1024.0
-    assert guard_rules.parse_speed_to_bps("1.5M") == 1.5 * 1024.0 * 1024.0
-
-    # 进度严格按 0..100 百分数处理（M5：0.4% 不变 40%，1.0% 不变 100%）
-    now = 1_700_500_000.0
-    prev = {
-        "h_stuck": {"progress_pct": 78.2, "last_progress_ts": now - 80 * 3600, "title": "神探狄仁杰3"},
-        "h_one": {"progress_pct": 1.0, "last_progress_ts": now - 80 * 3600, "title": "刚起跑就卡死"},
-        "h_moving": {"progress_pct": 50.0, "last_progress_ts": now - 80 * 3600, "title": "正常下载"},
-    }
-    active = [
-        {"hash": "h_stuck", "downloader": "qb", "title": "神探狄仁杰3", "progress": 78.2, "dlspeed": "15.0B"},
-        {"hash": "h_one", "downloader": "qb", "title": "刚起跑就卡死", "progress": 1.0, "dlspeed": "0.0B"},
-        {"hash": "h_moving", "downloader": "qb", "title": "正常下载", "progress": 65.0, "dlspeed": "5.0M"},
-    ]
-    stalled, next_st = guard_rules.detect_stalled_torrents(active, prev, now_ts=now, stalled_hours=72)
-    assert {s.download_hash for s in stalled} == {"h_stuck", "h_one"}
-    assert next_st["h_one"]["progress_pct"] == 1.0
-    assert next_st["h_moving"]["progress_pct"] == 65.0
-
+def test_v2_plugin_hooks_intercept_overwrite_and_sub_prerule():
     # 插件端到端：episode_group 放行 + 批量拦截队列 + target_path=None + overwrite_mode=never 放行 + 全局订阅预配/撤回
     mod, PluginCls, FakeEvent, _FakeMSH = _load_plugin_class()
     plugin = PluginCls()
