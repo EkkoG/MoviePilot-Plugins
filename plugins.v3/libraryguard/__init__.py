@@ -36,6 +36,7 @@ from .guard_rules import (
     TmdbEpisodeInfo,
     TmdbSeasonInfo,
     TorrentCandidate,
+    _wrap_regex_branch,
     append_managed_rule_to_list,
     audit_subscriptions,
     audit_transfer_history_rows,
@@ -47,6 +48,7 @@ from .guard_rules import (
     detect_variety_pilot_offset,
     estimate_cour_episode_offset,
     evaluate_overwrite_check,
+    evaluate_sub_filter_blocks,
     evaluate_transfer_intercept,
     extract_air_date_from_filename,
     extract_release_group,
@@ -69,8 +71,13 @@ from .guard_rules import (
     precheck_torrent_candidate,
     remove_managed_rule_from_list,
     resolve_variety_split_target,
+    sanitize_pt_text,
     sanitize_secret_text,
+    select_blocked_subscription_candidates,
+    summarize_pt_torrents,
     synthesize_candidate_rule,
+    validate_safe_exclude_regex,
+    validate_sub_field_updates,
     verify_custom_identifier_rule,
 )
 from .guard_tools import GuardToolRuntime, run_tool_assisted_review
@@ -107,11 +114,13 @@ from .llm_reviewer import (
     DownloadVerdict,
     RuleRollbackVerdict,
     SubPreRulePlan,
+    SubUnblockVerdict,
     VarietyInterceptVerdict,
     build_audit_finding_verify_prompt,
     build_download_verdict_prompt,
     build_rule_rollback_review_prompt,
     build_subscription_prerule_prompt,
+    build_subscription_unblock_prompt,
     build_transfer_anomaly_prompt,
     build_transfer_intercept_prompt,
     build_variety_intercept_prompt,
@@ -119,6 +128,7 @@ from .llm_reviewer import (
     parse_download_verdict_response,
     parse_rule_rollback_response,
     parse_subscription_prerule_response,
+    parse_subscription_unblock_response,
     parse_transfer_anomaly_response,
     parse_variety_intercept_response,
 )
@@ -189,6 +199,9 @@ _TMDB_SEASONS_CACHE_TTL = 21600.0
 _TMDB_SEASON0_CACHE_TTL = 1800.0
 _TMDB_SEASONS_NEG_TTL = 300.0
 _TMDB_SEASONS_CACHE_MAX = 500
+_PT_PROBE_CACHE_TTL = 1800.0
+_PT_PROBE_NEG_TTL = 300.0
+_PT_PROBE_CACHE_MAX = 120
 _SELF_HEAL_ALLOWLIST_TTL = 1800.0
 _INTERCEPT_DEDUP_TTL = 600.0
 _MAX_PENDING_HEAL_ITEMS_PER_BATCH = 60
@@ -452,12 +465,12 @@ def _get_subscribe_oper() -> Any:
 class LibraryGuard(_PluginBase):
     plugin_name = "媒体库守护"
     plugin_desc = (
-        "搜索订阅自动预配识别词与综艺非正片排除词，通过搜索选择/提交前钩子与日志闭环自强化综艺词典和缺集自诊，"
-        "整理入库与覆写前同步拦截错季、超集、综艺非正片混入、日期/上下集策略不符及画质降级并自动修复重整，"
-        "自动重试文件转移阶段的临时失败，自动刷新被覆盖的 .strm 媒体信息，定时巡检跨季与杜比视界 P5。"
+        "结合站内真实资源由大模型智能预配识别词、清晰度与综艺过滤，自动排查并松绑长期无进展的受阻订阅，"
+        "整理与覆写前同步拦截错季、超集、综艺非正片混入及画质降级并自动修复重整，"
+        "自动重试文件转移临时失败、刷新已覆盖的 .strm 媒体信息并定时巡检媒体库。"
     )
     plugin_icon = "Emby_A.png"
-    plugin_version = "2.4.0"
+    plugin_version = "2.5.0"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "libraryguard_"
@@ -473,9 +486,16 @@ class LibraryGuard(_PluginBase):
         self._learn_lock = threading.Lock()
         self._strm_lock = threading.Lock()
         self._retry_lock = threading.Lock()
+        self._unblock_lock = threading.Lock()
+        self._pt_probe_lock = threading.Lock()
+        self._pt_search_io_lock = threading.Lock()
+        self._pt_probe_cache: Dict[Tuple[int, str, Optional[int], Tuple[int, ...]], Tuple[float, List[Dict[str, Any]]]] = {}
         self._dl_pool_lock = threading.Lock()
         self._dl_pool: Optional[ThreadPoolExecutor] = None
         self._in_flight_keys: Set[str] = set()
+        self._research_pool_lock = threading.Lock()
+        self._research_pool: Optional[ThreadPoolExecutor] = None
+        self._research_in_flight: Set[str] = set()
         self._strm_timer_lock = threading.Lock()
         self._strm_debounce_timer: Optional[threading.Timer] = None
         self._tmdb_cache_lock = threading.Lock()
@@ -498,6 +518,9 @@ class LibraryGuard(_PluginBase):
         self._enable_transfer_guard: bool = True
         self._enable_overwrite_guard: bool = True
         self._enable_subscribe_prerule: bool = True
+        self._enable_smart_sub_rules: bool = True
+        self._auto_unblock_subs: bool = True
+        self._enable_pt_probe_for_llm: bool = True
         self._enable_variety_guard: bool = True
         self._enable_variety_learning: bool = True
         self._auto_pause_mismatch: bool = True
@@ -524,6 +547,14 @@ class LibraryGuard(_PluginBase):
     def init_plugin(self, config: Optional[dict] = None) -> None:
         self._stop_event.clear()
         self._invalidate_learned_tokens_cache()
+        # 清理 v2.0.0 遗留的废弃键（已交由订阅助手负责）
+        try:
+            if self.get_data("download_progress_tracker") is not None:
+                del_fn = getattr(self, "del_data", None)
+                if callable(del_fn):
+                    del_fn("download_progress_tracker")
+        except Exception:  # noqa: BLE001
+            pass
         if not config:
             return
         with self._config_lock:
@@ -532,6 +563,9 @@ class LibraryGuard(_PluginBase):
             self._enable_transfer_guard = bool(config.get("enable_transfer_guard", True))
             self._enable_overwrite_guard = bool(config.get("enable_overwrite_guard", True))
             self._enable_subscribe_prerule = bool(config.get("enable_subscribe_prerule", True))
+            self._enable_smart_sub_rules = bool(config.get("enable_smart_sub_rules", True))
+            self._auto_unblock_subs = bool(config.get("auto_unblock_subs", True))
+            self._enable_pt_probe_for_llm = bool(config.get("enable_pt_probe_for_llm", True))
             self._enable_variety_guard = bool(config.get("enable_variety_guard", True))
             self._enable_variety_learning = bool(config.get("enable_variety_learning", True))
             self._auto_pause_mismatch = bool(config.get("auto_pause_mismatch", True))
@@ -569,6 +603,9 @@ class LibraryGuard(_PluginBase):
                 enable_transfer_guard=self._enable_transfer_guard,
                 enable_overwrite_guard=self._enable_overwrite_guard,
                 enable_subscribe_prerule=self._enable_subscribe_prerule,
+                enable_smart_sub_rules=self._enable_smart_sub_rules,
+                auto_unblock_subs=self._auto_unblock_subs,
+                enable_pt_probe_for_llm=self._enable_pt_probe_for_llm,
                 enable_variety_guard=self._enable_variety_guard,
                 enable_variety_learning=self._enable_variety_learning,
                 auto_pause_mismatch=self._auto_pause_mismatch,
@@ -613,6 +650,11 @@ class LibraryGuard(_PluginBase):
             self._dl_pool = None
         if pool is not None:
             pool.shutdown(wait=False, cancel_futures=True)
+        with self._research_pool_lock:
+            r_pool = self._research_pool
+            self._research_pool = None
+        if r_pool is not None:
+            r_pool.shutdown(wait=False, cancel_futures=True)
 
     # ------------------------------------------------------------------
     # 持久化读写 & 后台任务提交辅助
@@ -1733,9 +1775,13 @@ class LibraryGuard(_PluginBase):
 
     @eventmanager.register(EventType.SubscribeAdded)
     def handle_subscribe_added(self, event: Event) -> None:
-        """监听新增订阅事件：异步为多季剧/合并季预配搜索识别词，并为综艺订阅补齐防非正片排除词。"""
+        """监听新增订阅事件：异步结合站内真实资源预配识别词、综艺排除词与可选清晰度条件。"""
         cfg = self._snapshot_config()
-        if not cfg.enabled or (not cfg.enable_subscribe_prerule and not cfg.enable_variety_guard) or self._stop_event.is_set():
+        if (
+            not cfg.enabled
+            or (not cfg.enable_subscribe_prerule and not cfg.enable_variety_guard and not cfg.enable_smart_sub_rules)
+            or self._stop_event.is_set()
+        ):
             return
         if not event or not event.event_data:
             return
@@ -1789,72 +1835,380 @@ class LibraryGuard(_PluginBase):
         return ""
 
     @staticmethod
-    def _get_default_subscribe_exclude() -> str:
+    def _get_default_subscribe_params() -> Dict[str, Any]:
         try:
             default_rule = _get_system_config_oper().get(SystemConfigKey.SubscribeDefaultParams) or {}
             if isinstance(default_rule, dict):
-                return str(default_rule.get("exclude") or "").strip()
+                return dict(default_rule)
         except Exception:  # noqa: BLE001
             pass
-        return ""
+        return {}
+
+    @classmethod
+    def _get_default_subscribe_exclude(cls) -> str:
+        return str(cls._get_default_subscribe_params().get("exclude") or "").strip()
 
     @staticmethod
-    def _update_subscribe_exclude(
+    def _resolve_sub_probe_sites(sub_sites: Optional[Sequence[Any]] = None) -> List[int]:
+        """对齐 MoviePilot SubscribeChain.get_sub_sites 逻辑解析有效订阅站点范围（RssSites 交集优先）。"""
+        user_sites: List[int] = []
+        for s in sub_sites or ():
+            if isinstance(s, bool):
+                continue
+            try:
+                si = int(s)
+                if si > 0 and si not in user_sites:
+                    user_sites.append(si)
+            except (TypeError, ValueError):
+                continue
+
+        rss_sites: List[int] = []
+        try:
+            rss_key = getattr(SystemConfigKey, "RssSites", None)
+            if rss_key is not None:
+                raw_rss = _get_system_config_oper().get(rss_key) or []
+                for s in raw_rss:
+                    if isinstance(s, bool):
+                        continue
+                    try:
+                        si = int(s)
+                        if si > 0 and si not in rss_sites:
+                            rss_sites.append(si)
+                    except (TypeError, ValueError):
+                        continue
+        except Exception:  # noqa: BLE001
+            rss_sites = []
+
+        if not user_sites:
+            return rss_sites
+        if not rss_sites:
+            return user_sites
+        inter = [s for s in user_sites if s in rss_sites]
+        return inter if inter else rss_sites
+
+    @staticmethod
+    def _update_subscription_fields(
         sub_id: int,
-        new_exclude: Optional[str],
+        updates: Dict[str, Any],
         *,
-        expected_current: Optional[str] = None,
+        expected_current: Optional[Dict[str, str]] = None,
         check_expected: bool = False,
     ) -> bool:
         """
-        通过宿主官方事务作用域（SubscribeChain.sync_subscription_mutation_scope）更新订阅排除词，
-        支持事务内 CAS 条件检查（check_expected=True 时仅当当前值符合预期才写入，防 TOCTOU 覆盖用户手写规则）。
+        通过宿主官方事务作用域（SubscribeChain.sync_subscription_mutation_scope）原子更新订阅白名单字段
+        （resolution / effect / include / exclude），优先使用行锁 rebase 回调执行多字段 CAS 校验防止覆盖用户手写规则。
         """
-        val = new_exclude if new_exclude else None
-        exp_norm = str(expected_current or "").strip()
+        allowed = ("resolution", "effect", "include", "exclude")
+        clean_updates: Dict[str, Optional[str]] = {}
+        for k, v in (updates or {}).items():
+            key = str(k or "").strip().lower()
+            if key not in allowed:
+                continue
+            val_str = str(v).strip() if (v is not None and not isinstance(v, bool)) else ""
+            clean_updates[key] = val_str or None
+        if not clean_updates:
+            return False
+
+        exp_map: Dict[str, str] = {}
+        if check_expected and expected_current:
+            for k, v in expected_current.items():
+                key = str(k or "").strip().lower()
+                if key in allowed:
+                    exp_map[key] = str(v or "").strip()
+
         try:
             from app.application.subscription.mutation import SubscriptionActor
             from app.chain.subscribe import SubscribeChain
 
             actor = SubscriptionActor(name="LibraryGuard", is_superuser=True)
             with SubscribeChain().sync_subscription_mutation_scope() as mutation:
-                if check_expected:
-                    cur_sub = mutation.get_accessible(int(sub_id), actor)
-                    if cur_sub is None:
-                        return False
-                    cur_ex = str(_field_of(cur_sub, "exclude") or "").strip()
-                    if cur_ex != exp_norm:
-                        return False
-                res = mutation.update(int(sub_id), {"exclude": val}, actor)
+                if check_expected and exp_map:
+                    def _cas_rebase(current: Any) -> Dict[str, Any]:
+                        for k, exp_norm in exp_map.items():
+                            cur_val = str(_field_of(current, k) or "").strip()
+                            if cur_val != exp_norm:
+                                return {}
+                        return dict(clean_updates)
+
+                    try:
+                        res = mutation.update(int(sub_id), clean_updates, actor, rebase=_cas_rebase)
+                        return res is not None
+                    except TypeError:
+                        # 兼容旧版未支持 rebase 参数的宿主
+                        cur_sub = mutation.get_accessible(int(sub_id), actor)
+                        if cur_sub is None:
+                            return False
+                        for k, exp_norm in exp_map.items():
+                            cur_val = str(_field_of(cur_sub, k) or "").strip()
+                            if cur_val != exp_norm:
+                                return False
+                res = mutation.update(int(sub_id), clean_updates, actor)
                 return res is not None
         except ImportError:
             pass
         except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[LibraryGuard] 通过 SubscribeChain 事务更新订阅#{sub_id} 排除词失败，尝试回退: {exc}")
+            logger.warning(f"[LibraryGuard] 通过 SubscribeChain 事务更新订阅#{sub_id} 条件失败，尝试回退: {exc}")
 
         try:
             oper = _get_subscribe_oper()
-            if check_expected:
+            if check_expected and exp_map:
                 cur_sub = oper.get(int(sub_id))
                 if cur_sub is None:
                     return False
-                cur_ex = str(_field_of(cur_sub, "exclude") or "").strip()
-                if cur_ex != exp_norm:
-                    return False
-            res = oper.update(int(sub_id), {"exclude": val})
+                for k, exp_norm in exp_map.items():
+                    cur_val = str(_field_of(cur_sub, k) or "").strip()
+                    if cur_val != exp_norm:
+                        return False
+            res = oper.update(int(sub_id), clean_updates)
             db = getattr(oper, "_db", None)
             if db is not None and hasattr(db, "commit"):
                 db.commit()
             return res is not None
         except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[LibraryGuard] 更新订阅#{sub_id} 排除词失败: {exc}")
+            logger.warning(f"[LibraryGuard] 更新订阅#{sub_id} 条件失败: {exc}")
             return False
+
+    @classmethod
+    def _update_subscribe_exclude(
+        cls,
+        sub_id: int,
+        new_exclude: Optional[str],
+        *,
+        expected_current: Optional[str] = None,
+        check_expected: bool = False,
+    ) -> bool:
+        """兼容入口：更新单个订阅排除词字段。"""
+        return cls._update_subscription_fields(
+            sub_id,
+            {"exclude": new_exclude},
+            expected_current={"exclude": str(expected_current or "").strip()} if check_expected else None,
+            check_expected=check_expected,
+        )
+
+    def _probe_pt_torrents_cached(
+        self,
+        *,
+        tmdb_id: int,
+        media_type: str = "tv",
+        season: Optional[int] = None,
+        sites: Optional[Sequence[Any]] = None,
+        bypass_cache: bool = False,
+    ) -> Tuple[List[Dict[str, Any]], bool]:
+        """
+        只读查站核实当前订阅在有效订阅站点范围（RssSites 交集）的真实资源分布（30 分钟正缓存 / 5 分钟空缓存，串行限速）。
+        剧集检索固定传 season=None 以保留错标季号/数字续集/跨季样本（并在每条结果保留解析季号供后续按季统计）。
+        返回 (sanitized_items, probed_ok)。
+        """
+        norm_type = "movie" if normalize_media_type(media_type) == "movie" else "tv"
+        effective_sites = self._resolve_sub_probe_sites(sites)
+        sites_key = tuple(sorted(effective_sites))
+        # 剧集查全季保留错标样本，缓存键不按 season 拆分避免同剧多季重复扫站
+        cache_key = (int(tmdb_id), norm_type, None, sites_key)
+
+        if not bypass_cache:
+            now = time.monotonic()
+            with self._pt_probe_lock:
+                hit = self._pt_probe_cache.get(cache_key)
+                if hit is not None and now < hit[0]:
+                    return [dict(x) for x in hit[1]], True
+
+        if self._stop_event.is_set():
+            return [], False
+
+        with self._pt_search_io_lock:
+            if not bypass_cache:
+                now = time.monotonic()
+                with self._pt_probe_lock:
+                    hit = self._pt_probe_cache.get(cache_key)
+                    if hit is not None and now < hit[0]:
+                        return [dict(x) for x in hit[1]], True
+
+            try:
+                from app.chain.search import SearchChain
+                from app.schemas.types import MediaSource, MediaType
+
+                mtype_enum = MediaType.MOVIE if norm_type == "movie" else MediaType.TV
+                raw_contexts = (
+                    SearchChain().search_by_id(
+                        media_source=MediaSource.TMDB,
+                        media_id=str(int(tmdb_id)),
+                        mtype=mtype_enum,
+                        area="title",
+                        season=None,
+                        sites=list(sites_key) if sites_key else None,
+                        cache_local=False,
+                    )
+                    or []
+                )
+            except ImportError:
+                return [], False
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[LibraryGuard] 只读查站核实资源失败 (tmdb={tmdb_id}): {sanitize_secret_text(str(exc))}")
+                return [], False
+
+            items: List[Dict[str, Any]] = []
+            for ctx in raw_contexts:
+                ti = _field_of(ctx, "torrent_info")
+                mi = _field_of(ctx, "meta_info")
+                title = sanitize_pt_text(_field_of(ti, "title"), max_len=180)
+                if not title:
+                    continue
+                subtitle = sanitize_pt_text(_field_of(ti, "description"), max_len=120)
+                site = sanitize_pt_text(_field_of(ti, "site_name"), max_len=40)
+                raw_labels = _field_of(ti, "labels")
+                labels = [
+                    sanitize_pt_text(lb, max_len=32)
+                    for lb in (raw_labels if isinstance(raw_labels, (list, tuple)) else ())
+                    if sanitize_pt_text(lb, max_len=32)
+                ][:8]
+                volume_factor = sanitize_pt_text(_field_of(ti, "volume_factor"), max_len=32)
+                seeders = _safe_int(_field_of(ti, "seeders"), 0, 0, 10**7)
+                raw_size = _field_of(ti, "size")
+                size_gb: Optional[float] = None
+                try:
+                    if raw_size and float(raw_size) > 0:
+                        size_gb = round(float(raw_size) / (1024.0 ** 3), 2)
+                except (TypeError, ValueError):
+                    size_gb = None
+                pix = sanitize_pt_text(_field_of(mi, "resource_pix"), max_len=24)
+                eff = sanitize_pt_text(_field_of(mi, "resource_effect"), max_len=40)
+                b_season = parse_season_number(_field_of(mi, "begin_season"))
+                ep_text = sanitize_pt_text(_field_of(mi, "episode"), max_len=32)
+                if not ep_text:
+                    b_ep = _field_of(mi, "begin_episode")
+                    e_ep = _field_of(mi, "end_episode")
+                    if b_ep is not None and not isinstance(b_ep, bool):
+                        ep_text = f"E{int(b_ep):02d}-E{int(e_ep):02d}" if (e_ep and e_ep != b_ep) else f"E{int(b_ep):02d}"
+                items.append(
+                    {
+                        "title": title,
+                        "subtitle": subtitle,
+                        "site": site,
+                        "seeders": seeders,
+                        "size_gb": size_gb,
+                        "pix": pix,
+                        "effect": eff,
+                        "season": b_season,
+                        "episodes": ep_text,
+                        "labels": labels,
+                        "volume_factor": volume_factor,
+                    }
+                )
+
+            ttl = _PT_PROBE_CACHE_TTL if items else _PT_PROBE_NEG_TTL
+            with self._pt_probe_lock:
+                cur_now = time.monotonic()
+                for k in [k for k, (exp, _v) in self._pt_probe_cache.items() if exp <= cur_now]:
+                    self._pt_probe_cache.pop(k, None)
+                if len(self._pt_probe_cache) >= _PT_PROBE_CACHE_MAX and cache_key not in self._pt_probe_cache:
+                    oldest = min(self._pt_probe_cache, key=lambda k: self._pt_probe_cache[k][0])
+                    self._pt_probe_cache.pop(oldest, None)
+                self._pt_probe_cache[cache_key] = (cur_now + ttl, list(items))
+            return [dict(x) for x in items], True
+
+    def _trigger_sub_research_bg(self, sub_id: int, sub_state: str = "R") -> bool:
+        """在独立单线程重搜池非阻塞触发单条订阅重新搜索下载（manual=False 避免冗余系统通知，绝不抢占 _dl_pool）。"""
+        sid = int(sub_id or 0)
+        if sid <= 0:
+            return False
+        eff_state = str(sub_state or "R").strip().upper() or "R"
+        dedup_key = f"sub_research:{sid}"
+
+        def _do_search() -> None:
+            try:
+                if self._stop_event.is_set():
+                    return
+                from app.chain.subscribe import SubscribeChain
+
+                SubscribeChain().search(sid=sid, state=eff_state, manual=False)
+                logger.info(f"[LibraryGuard] 已触发订阅#{sid} 重新搜索下载")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[LibraryGuard] 触发订阅#{sid} 重新搜索失败: {sanitize_secret_text(str(exc))}")
+            finally:
+                with self._research_pool_lock:
+                    self._research_in_flight.discard(dedup_key)
+
+        with self._research_pool_lock:
+            if self._stop_event.is_set() or dedup_key in self._research_in_flight:
+                return False
+            if self._research_pool is None:
+                self._research_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="libguard-research")
+            self._research_in_flight.add(dedup_key)
+            try:
+                self._research_pool.submit(_do_search)
+                return True
+            except RuntimeError:
+                self._research_in_flight.discard(dedup_key)
+                return False
+
+    @staticmethod
+    def _format_sub_field_changes(applied_fields: Dict[str, Any], previous_fields: Dict[str, Any]) -> str:
+        """将订阅字段改动格式化为简洁日常中文说明。"""
+        labels = {"resolution": "分辨率", "effect": "特效", "include": "包含词", "exclude": "排除词"}
+        parts: List[str] = []
+        for k, new_v in (applied_fields or {}).items():
+            lbl = labels.get(k, k)
+            old_s = str((previous_fields or {}).get(k) or "").strip()
+            new_s = str(new_v or "").strip()
+            if old_s and not new_s:
+                parts.append(f"清空{lbl}（原：{old_s[:28]}）")
+            elif not old_s and new_s:
+                parts.append(f"设置{lbl}为「{new_s[:28]}」")
+            elif old_s != new_s:
+                parts.append(f"调整{lbl}为「{new_s[:28]}」")
+        return "；".join(parts) if parts else "无改动"
+
+    def _record_sub_field_ledger(
+        self,
+        *,
+        sub_id: int,
+        title: str,
+        media_type: str,
+        season: Optional[int],
+        tmdb_id: Optional[int],
+        source: str,
+        previous_fields: Dict[str, str],
+        applied_fields: Dict[str, Optional[str]],
+        reason: str = "",
+    ) -> str:
+        entry_id = f"sfield:{sub_id}:{_short_id(f'{sub_id}:{_now_ts()}:{sorted(applied_fields.keys())}')}"
+        new_keys = set(applied_fields.keys())
+        rec = {
+            "id": entry_id,
+            "sub_id": int(sub_id),
+            "title": str(title or "").strip(),
+            "media_type": str(media_type or "tv"),
+            "season": season,
+            "tmdb_id": tmdb_id,
+            "source": str(source or "preprovision"),
+            "previous_fields": {k: str(v or "") for k, v in previous_fields.items()},
+            "applied_fields": {k: str(v or "") for k, v in applied_fields.items()},
+            "reason": str(reason or "").strip()[:120],
+            "updated_at": _now_str(),
+            "status": "applied",
+        }
+        with self._data_lock:
+            ledger = self._load_list_data("sub_field_ledger")
+            # 将同订阅同字段的旧生效记录标记为已覆盖，避免详情页出现多条冲突的「一键还原」
+            for old in ledger:
+                if (
+                    isinstance(old, dict)
+                    and int(old.get("sub_id") or 0) == int(sub_id)
+                    and old.get("status") == "applied"
+                    and (set((old.get("applied_fields") or {}).keys()) & new_keys)
+                ):
+                    old["status"] = "superseded"
+                    old["superseded_at"] = rec["updated_at"]
+            ledger.insert(0, rec)
+            self.save_data("sub_field_ledger", ledger[:_MAX_RULE_HISTORY])
+        return entry_id
 
     def preprovision_subscription(self, sub: Dict[str, Any], *, cfg: Optional[GuardConfig] = None) -> Dict[str, Any]:
         """
-        为单条剧集订阅执行两项搜索阶段预配：
-          1. 生成带年份锁定的精准识别词，并通过四层校验写入全局 CustomIdentifiers（带 # [LibraryGuard-Sub #<id>] 注释）；
-          2. 若为综艺订阅且尚未自定义排除词，自动补齐防误伤的综艺非正片排除词（保留宿主全局默认排除词），支持一键撤回。
+        为单条订阅执行站内资源感知的大模型智能预配：
+          1. 查站核实真实在站种子（30 分钟缓存）后，由大模型统一决策是否需要写入年份锁定识别词（仅剧集，过四层校验）；
+          2. 综艺订阅由大模型结合真实在站标题审阅/微调非正片排除词（未启用大模型或调用失败时回退防误伤模板，支持一键还原）；
+          3. 可选为当前为空的清晰度字段智能预填标准规则（仅在站内确有健康有种 4K 时才考虑填 4K，绝不覆盖用户已填配置，支持一键还原）。
         """
         active_cfg = cfg or self._snapshot_config()
         sub_id = int(sub.get("id") or 0)
@@ -1862,9 +2216,109 @@ class LibraryGuard(_PluginBase):
             return {"updated": False, "reason": "订阅编号无效"}
         if str(sub.get("state") or "").strip().upper() in ("S", "STOPPED"):
             return {"updated": False, "reason": "订阅已停止"}
+
+        norm_mtype = normalize_media_type(sub.get("type"))
+        tid = extract_tmdb_id_from_record(sub)
+
+        # 电影订阅：仅支持智能清晰度预填（必须开启 smart_sub_rules + llm + 查站拿到真实有种证据）
+        if norm_mtype == "movie":
+            if (
+                not active_cfg.enable_smart_sub_rules
+                or not active_cfg.enable_llm
+                or not active_cfg.enable_pt_probe_for_llm
+                or tid is None
+                or self._stop_event.is_set()
+            ):
+                return {"updated": False, "reason": "非剧集订阅"}
+            if str(sub.get("resolution") or "").strip() and str(sub.get("effect") or "").strip():
+                return {"updated": False, "reason": "电影订阅已配置清晰度与特效"}
+            movie_rev_key = f"movie_fields:{sub_id}"
+            with self._data_lock:
+                reviewed_map = self._load_dict_data("sub_prerule_reviewed")
+                sf_ledger = self._load_list_data("sub_field_ledger")
+            if movie_rev_key in reviewed_map or any(int(x.get("sub_id") or 0) == sub_id for x in sf_ledger):
+                return {"updated": False, "reason": "该电影订阅已评审过"}
+
+            pt_items, pt_ok = self._probe_pt_torrents_cached(
+                tmdb_id=int(tid),
+                media_type="movie",
+                sites=sub.get("sites"),
+            )
+            if not pt_ok or not pt_items:
+                return {"updated": False, "reason": "暂未查到站内电影种子，不盲目预填"}
+            pt_summary = summarize_pt_torrents(pt_items)
+            if int(pt_summary.get("seeded_total") or 0) <= 0:
+                return {"updated": False, "reason": "站内电影种子当前均无做种，暂不预填清晰度条件"}
+            default_sub_params = self._get_default_subscribe_params()
+            cn_title = str(sub.get("name") or "").strip()
+            try:
+                sys_p, user_p = build_subscription_prerule_prompt(
+                    cn_title=cn_title,
+                    en_title="",
+                    tmdb_id=int(tid),
+                    target_season=0,
+                    tmdb_seasons=(),
+                    media_type="movie",
+                    pt_summary=pt_summary,
+                    current_sub_fields=sub,
+                    allow_smart_sub_fields=True,
+                )
+                raw_plan = self._call_llm_sync(sys_p, user_p, active_cfg)
+                plan = parse_subscription_prerule_response(raw_plan)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[LibraryGuard] 电影订阅预配调用大模型失败: {sanitize_secret_text(str(exc))}")
+                return {"updated": False, "reason": "大模型调用失败"}
+
+            if plan.parsed_ok:
+                with self._data_lock:
+                    cur_rev = self._load_dict_data("sub_prerule_reviewed")
+                    cur_rev[movie_rev_key] = _now_str()
+                    if len(cur_rev) > _MAX_RULE_HISTORY:
+                        cur_rev = dict(sorted(cur_rev.items(), key=lambda kv: str(kv[1]), reverse=True)[:_MAX_RULE_HISTORY])
+                    self.save_data("sub_prerule_reviewed", cur_rev)
+
+            proposed_sf: Dict[str, Any] = {}
+            if plan.parsed_ok:
+                if plan.set_resolution:
+                    proposed_sf["resolution"] = plan.set_resolution
+                if plan.set_effect:
+                    proposed_sf["effect"] = plan.set_effect
+            validated_sf, _rej = validate_sub_field_updates(
+                sub,
+                set_fields=proposed_sf,
+                pt_summary=pt_summary,
+                pt_items=pt_items,
+                show_titles=[cn_title],
+                is_variety=False,
+                mode="preprovision",
+                default_params=default_sub_params,
+            )
+            if not validated_sf:
+                return {"updated": False, "reason": "无需预填电影清晰度条件"}
+            prev_fields = {k: "" for k in validated_sf}
+            if not self._update_subscription_fields(sub_id, validated_sf, expected_current=prev_fields, check_expected=True):
+                return {"updated": False, "reason": "电影订阅条件写入失败或已被手动修改"}
+            self._record_sub_field_ledger(
+                sub_id=sub_id,
+                title=cn_title,
+                media_type="movie",
+                season=None,
+                tmdb_id=int(tid),
+                source="preprovision",
+                previous_fields=prev_fields,
+                applied_fields=validated_sf,
+                reason=plan.field_reason or "结合站内真实做种情况智能预填",
+            )
+            if active_cfg.notify:
+                change_desc = self._format_sub_field_changes(validated_sf, prev_fields)
+                self._send_notify(
+                    "媒体库守护：订阅预配已完成",
+                    f"电影订阅：{cn_title}（#{sub_id}）\n已结合站内资源{change_desc}。\n如需撤回可在插件详情页一键还原。",
+                )
+            return {"updated": True, "sub_id": sub_id, "added": [], "variety_exclude_applied": False, "field_updates": validated_sf}
+
         if not is_tv_or_unspecified_media_type(sub.get("type")):
             return {"updated": False, "reason": "非剧集订阅"}
-        tid = extract_tmdb_id_from_record(sub)
         season = parse_season_number(sub.get("season"))
         if tid is None or season is None or season <= 0:
             return {"updated": False, "reason": "缺少 TMDB 编号或季号"}
@@ -1883,60 +2337,85 @@ class LibraryGuard(_PluginBase):
         if tv_info:
             self._set_tmdb_variety_cache(int(tid), is_variety, ttl=_TMDB_SEASONS_CACHE_TTL)
 
-        # A) 综艺订阅自动补齐非正片排除词（绝不覆盖用户已自定义的 exclude，事务内 CAS 确认仍为空后写入；
-        # 若当前宿主支持 ResourceSubmit 提交前钩子，订阅层不提前写死「加更/Plus」，改由提交下载前按最新 TMDB Season 0 动态决策，
-        # 避免 S01 新综艺开播初期因 TMDB 尚未补档加更而被永久误拦；不支持 ResourceSubmit 的旧版宿主则按当前 TMDB Season 0 回退）
+        # 准备识别词模板、综艺排除词记录与评审状态快照
+        cour_est: Optional[CourOffsetEstimate] = None
+        reg_files: List[str] = []
+        existing_snap: List[str] = []
+        rejected_snap: Set[str] = set()
+        sub_ledger_snap: List[Dict[str, Any]] = []
+        sf_ledger_snap: List[Dict[str, Any]] = []
+        var_ledger_snap: List[Dict[str, Any]] = []
+        reviewed_map: Dict[str, Any] = {}
+        template_rules: List[str] = []
+
+        review_key = f"{sub_id}:{season}"
+        field_review_key = f"fields:{sub_id}:{season}"
+        variety_declined_key = f"variety_declined:{sub_id}:{season}"
+        if active_cfg.enable_subscribe_prerule:
+            with self._rules_lock:
+                existing_snap, _ = self._read_custom_identifiers()
+                with self._data_lock:
+                    rejected_snap = set(self._load_rejected_managed_rules_unlocked().keys())
+                    sub_ledger_snap = self._load_list_data("sub_rule_ledger")
+                    sf_ledger_snap = self._load_list_data("sub_field_ledger")
+                    var_ledger_snap = self._load_list_data("sub_variety_ledger")
+                    reviewed_map = self._load_dict_data("sub_prerule_reviewed")
+        else:
+            with self._data_lock:
+                sf_ledger_snap = self._load_list_data("sub_field_ledger")
+                var_ledger_snap = self._load_list_data("sub_variety_ledger")
+                reviewed_map = self._load_dict_data("sub_prerule_reviewed")
+
+        already_in_ledger = any(
+            isinstance(x, dict)
+            and int(x.get("sub_id") or 0) == sub_id
+            and int(x.get("season") or 0) == season
+            for x in sub_ledger_snap
+        )
+        already_reviewed = review_key in reviewed_map
+        already_field_reviewed = (
+            field_review_key in reviewed_map
+            or any(isinstance(x, dict) and int(x.get("sub_id") or 0) == sub_id for x in sf_ledger_snap)
+        )
+        already_variety_rolled_back = any(
+            isinstance(x, dict)
+            and int(x.get("sub_id") or 0) == sub_id
+            and x.get("status") == "rolled_back"
+            for x in var_ledger_snap
+        )
+        already_variety_declined = variety_declined_key in reviewed_map
+
+        # 准备综艺排除词候选（尊重用户手动撤回及大模型明确跳过决定，绝不反复重写）
         variety_exclude_applied = False
         variety_allows_plus = False
         variety_plus_dynamic = _EVENT_RESOURCE_SUBMIT is not None
-        if (
+        candidate_variety_ex = ""
+        default_sub_params = self._get_default_subscribe_params()
+        default_ex = str(default_sub_params.get("exclude") or "").strip()
+        can_variety_ex = bool(
             active_cfg.enable_variety_guard
             and is_variety
             and not is_full_or_non_tv_wash_subscription(sub)
             and not str(sub.get("exclude") or "").strip()
-        ):
+            and not already_variety_rolled_back
+            and not already_variety_declined
+        )
+        if can_variety_ex:
             if variety_plus_dynamic:
                 variety_allows_plus = True
             else:
                 s0_eps = self._get_tmdb_episodes_cached(tid, 0)
                 variety_allows_plus = has_scrapable_variety_plus_specials(s0_eps, season_number=season)
-            default_ex = self._get_default_subscribe_exclude()
-            variety_ex = build_variety_exclude_for_show(
+            default_ex = self._get_default_subscribe_exclude() or default_ex
+            candidate_variety_ex = build_variety_exclude_for_show(
                 cn_title=cn_title,
                 en_title=en_title,
                 existing_default_exclude=default_ex,
                 allow_plus=variety_allows_plus,
                 extra_learned_tokens=self._get_active_learned_tokens(),
             )
-            if variety_ex and self._update_subscribe_exclude(
-                sub_id,
-                variety_ex,
-                expected_current="",
-                check_expected=True,
-            ):
-                variety_exclude_applied = True
-                with self._data_lock:
-                    v_ledger = self._load_list_data("sub_variety_ledger")
-                    v_rec = {
-                        "sub_id": sub_id,
-                        "title": cn_title,
-                        "season": season,
-                        "tmdb_id": tid,
-                        "allow_plus": variety_allows_plus,
-                        "plus_mode": "dynamic" if variety_plus_dynamic else ("allow" if variety_allows_plus else "exclude"),
-                        "previous_exclude": "",
-                        "applied_exclude": variety_ex,
-                        "updated_at": _now_str(),
-                        "status": "applied",
-                    }
-                    v_ledger = [x for x in v_ledger if int(x.get("sub_id") or 0) != sub_id]
-                    v_ledger.insert(0, v_rec)
-                    self.save_data("sub_variety_ledger", v_ledger[:_MAX_RULE_HISTORY])
 
-        # B) 搜索识别词预配（开启大模型时由大模型规划要写哪些规则，再逐条过 4 层沙箱；未开启或调用异常时回退模板）
-        added: List[str] = []
         if active_cfg.enable_subscribe_prerule:
-            cour_est: Optional[CourOffsetEstimate] = None
             effective_total_ep = max(int(sub.get("total_episode") or 0), int(season_info.episode_count or 0))
             if season == 1 and effective_total_ep >= 20:
                 s1_eps = self._get_tmdb_episodes_cached(tid, 1)
@@ -1947,25 +2426,7 @@ class LibraryGuard(_PluginBase):
                         declared_season=None,
                         torrent_year=datetime.now(_resolve_host_tz()).year,
                     )
-
             reg_files = self._collect_regression_filenames(exclude_tmdb_id=tid, exclude_title=cn_title, limit=200)
-            review_key = f"{sub_id}:{season}"
-            with self._rules_lock:
-                existing_snap, _ = self._read_custom_identifiers()
-                with self._data_lock:
-                    rejected_snap = set(self._load_rejected_managed_rules_unlocked().keys())
-                    sub_ledger_snap = self._load_list_data("sub_rule_ledger")
-                    reviewed_map = self._load_dict_data("sub_prerule_reviewed")
-
-            # 已处理过（已写入、已撤回或已由大模型明确评审跳过）的同 (sub_id, season) 不在每日巡检中重复调大模型
-            already_in_ledger = any(
-                isinstance(x, dict)
-                and int(x.get("sub_id") or 0) == sub_id
-                and int(x.get("season") or 0) == season
-                for x in sub_ledger_snap
-            )
-            already_reviewed = review_key in reviewed_map
-
             template_rules = [
                 r
                 for r in build_subscription_pre_rules(
@@ -1982,43 +2443,216 @@ class LibraryGuard(_PluginBase):
                 if r not in rejected_snap
             ]
 
-            llm_planned_items: Optional[List[Tuple[str, Sequence[str]]]] = None
-            llm_declined_cleanly = False
-            needs_prerule_review = (
-                (not already_in_ledger)
-                and (not already_reviewed)
-                and (bool(template_rules) or season >= 2 or cour_est is not None)
+        can_smart_fields = bool(
+            active_cfg.enable_smart_sub_rules
+            and active_cfg.enable_pt_probe_for_llm
+            and not is_full_or_non_tv_wash_subscription(sub)
+            and (not str(sub.get("resolution") or "").strip() or not str(sub.get("effect") or "").strip())
+            and not already_field_reviewed
+        )
+        needs_rule_plan = bool(
+            active_cfg.enable_subscribe_prerule
+            and not already_in_ledger
+            and not already_reviewed
+            and (bool(template_rules) or season >= 2 or cour_est is not None)
+        )
+        needs_llm_call = bool(
+            active_cfg.enable_llm
+            and not self._stop_event.is_set()
+            and (needs_rule_plan or can_smart_fields or can_variety_ex)
+        )
+
+        pt_items: List[Dict[str, Any]] = []
+        pt_probed_ok = False
+        pt_summary: Optional[Dict[str, Any]] = None
+        if needs_llm_call and active_cfg.enable_pt_probe_for_llm:
+            pt_items, pt_probed_ok = self._probe_pt_torrents_cached(
+                tmdb_id=int(tid),
+                media_type="tv",
+                season=season,
+                sites=sub.get("sites"),
             )
-            if active_cfg.enable_llm and needs_prerule_review and not self._stop_event.is_set():
-                try:
-                    sys_p, user_p = build_subscription_prerule_prompt(
-                        cn_title=cn_title,
-                        en_title=en_title,
-                        tmdb_id=int(tid),
-                        target_season=season,
-                        tmdb_seasons=seasons,
-                        cour_estimate=cour_est,
-                        template_candidates=template_rules,
-                        existing_rules=existing_snap,
-                        rejected_rules=sorted(rejected_snap),
-                    )
-                    raw_plan = self._call_llm_sync(sys_p, user_p, active_cfg, tool_runtime=self._build_tool_runtime())
-                    plan = parse_subscription_prerule_response(raw_plan)
-                    if plan.parsed_ok:
-                        llm_planned_items = [(item.rule, item.positive_samples) for item in plan.rules]
+            if pt_probed_ok:
+                pt_summary = summarize_pt_torrents(pt_items, target_season=season)
+
+        # 若仅为了智能清晰度预填触发查站，且查站失败或目标季尚无有种资源，则不必浪费大模型调用
+        if needs_llm_call and not needs_rule_plan and not can_variety_ex:
+            if not pt_probed_ok or pt_summary is None or int(pt_summary.get("seeded_total") or 0) <= 0:
+                needs_llm_call = False
+
+        plan: Optional[SubPreRulePlan] = None
+        llm_planned_items: Optional[List[Tuple[str, Sequence[str]]]] = None
+        llm_declined_cleanly = False
+        if needs_llm_call:
+            try:
+                sys_p, user_p = build_subscription_prerule_prompt(
+                    cn_title=cn_title,
+                    en_title=en_title,
+                    tmdb_id=int(tid),
+                    target_season=season,
+                    tmdb_seasons=seasons,
+                    cour_estimate=cour_est,
+                    template_candidates=template_rules,
+                    existing_rules=existing_snap,
+                    rejected_rules=sorted(rejected_snap),
+                    media_type="tv",
+                    pt_summary=pt_summary,
+                    is_variety=is_variety,
+                    candidate_variety_exclude=candidate_variety_ex,
+                    variety_plus_dynamic=variety_plus_dynamic,
+                    current_sub_fields=sub,
+                    allow_smart_sub_fields=bool(
+                        can_smart_fields and pt_probed_ok and pt_summary is not None and int(pt_summary.get("seeded_total") or 0) > 0
+                    ),
+                )
+                raw_plan = self._call_llm_sync(sys_p, user_p, active_cfg, tool_runtime=self._build_tool_runtime())
+                parsed_plan = parse_subscription_prerule_response(raw_plan)
+                if parsed_plan.parsed_ok:
+                    plan = parsed_plan
+                    if needs_rule_plan:
+                        llm_planned_items = [(item.rule, item.positive_samples) for item in parsed_plan.rules]
                         if not llm_planned_items:
                             llm_declined_cleanly = True
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(f"[LibraryGuard] 订阅预配调用大模型失败，回退规则模板: {sanitize_secret_text(str(exc))}")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[LibraryGuard] 订阅预配调用大模型失败，回退规则模板: {sanitize_secret_text(str(exc))}")
 
-            if llm_declined_cleanly:
+        should_mark_field_reviewed = bool(
+            plan is not None
+            and can_smart_fields
+            and pt_probed_ok
+            and pt_summary is not None
+            and int(pt_summary.get("seeded_total") or 0) > 0
+        )
+        should_mark_variety_declined = bool(
+            plan is not None and can_variety_ex and plan.apply_variety_exclude is False
+        )
+        if llm_declined_cleanly or should_mark_field_reviewed or should_mark_variety_declined:
+            with self._data_lock:
+                cur_rev = self._load_dict_data("sub_prerule_reviewed")
+                now_s = _now_str()
+                if llm_declined_cleanly:
+                    cur_rev[review_key] = now_s
+                if should_mark_field_reviewed:
+                    cur_rev[field_review_key] = now_s
+                if should_mark_variety_declined:
+                    cur_rev[variety_declined_key] = now_s
+                if len(cur_rev) > _MAX_RULE_HISTORY:
+                    cur_rev = dict(sorted(cur_rev.items(), key=lambda kv: str(kv[1]), reverse=True)[:_MAX_RULE_HISTORY])
+                self.save_data("sub_prerule_reviewed", cur_rev)
+
+        # A) 综艺订阅非正片排除词（大模型可审阅微调或决定跳过；大模型未开启或失败时回退确定性模板）
+        if can_variety_ex and candidate_variety_ex:
+            chosen_variety_ex: Optional[str] = candidate_variety_ex
+            if plan is not None:
+                if plan.apply_variety_exclude is False:
+                    chosen_variety_ex = None
+                elif plan.set_exclude:
+                    seeded_mains = [
+                        f"{x.get('title') or ''} {x.get('subtitle') or ''}".strip()
+                        for x in pt_items
+                        if int(x.get("seeders") or 0) > 0
+                        and not classify_variety_extra_tag(
+                            f"{x.get('title') or ''} {x.get('subtitle') or ''}",
+                            show_titles=[cn_title, en_title],
+                        )
+                    ]
+                    ok_ex, _err_ex = validate_safe_exclude_regex(
+                        plan.set_exclude,
+                        show_titles=[cn_title, en_title],
+                        seeded_main_titles=seeded_mains,
+                    )
+                    if ok_ex and not (
+                        variety_plus_dynamic
+                        and ("加更" in plan.set_exclude or re.search(r"(?<![A-Za-z0-9])Plus(?![A-Za-z0-9])", plan.set_exclude, re.IGNORECASE))
+                    ):
+                        merged_ex = plan.set_exclude
+                        if default_ex and default_ex not in merged_ex:
+                            cand_merged = f"{_wrap_regex_branch(default_ex)}|{_wrap_regex_branch(merged_ex)}"
+                            ok_m, _err_m = validate_safe_exclude_regex(
+                                cand_merged,
+                                show_titles=[cn_title, en_title],
+                                seeded_main_titles=seeded_mains,
+                            )
+                            if ok_m:
+                                merged_ex = cand_merged
+                        chosen_variety_ex = merged_ex
+
+            if chosen_variety_ex and self._update_subscribe_exclude(
+                sub_id,
+                chosen_variety_ex,
+                expected_current="",
+                check_expected=True,
+            ):
+                variety_exclude_applied = True
                 with self._data_lock:
-                    cur_rev = self._load_dict_data("sub_prerule_reviewed")
-                    cur_rev[review_key] = _now_str()
-                    if len(cur_rev) > _MAX_RULE_HISTORY:
-                        cur_rev = dict(sorted(cur_rev.items(), key=lambda kv: str(kv[1]), reverse=True)[:_MAX_RULE_HISTORY])
-                    self.save_data("sub_prerule_reviewed", cur_rev)
+                    v_ledger = self._load_list_data("sub_variety_ledger")
+                    v_rec = {
+                        "sub_id": sub_id,
+                        "title": cn_title,
+                        "season": season,
+                        "tmdb_id": tid,
+                        "allow_plus": variety_allows_plus,
+                        "plus_mode": "dynamic" if variety_plus_dynamic else ("allow" if variety_allows_plus else "exclude"),
+                        "previous_exclude": "",
+                        "applied_exclude": chosen_variety_ex,
+                        "planned_by": "llm" if plan is not None else "template",
+                        "updated_at": _now_str(),
+                        "status": "applied",
+                    }
+                    v_ledger = [x for x in v_ledger if int(x.get("sub_id") or 0) != sub_id]
+                    v_ledger.insert(0, v_rec)
+                    self.save_data("sub_variety_ledger", v_ledger[:_MAX_RULE_HISTORY])
 
+        # A2) 智能清晰度/特效预填（仅针对当前为空的字段，且必须有目标季站内真实做种佐证）
+        field_updates_applied: Dict[str, Optional[str]] = {}
+        if (
+            can_smart_fields
+            and plan is not None
+            and pt_probed_ok
+            and pt_summary is not None
+            and int(pt_summary.get("seeded_total") or 0) > 0
+        ):
+            proposed_sf: Dict[str, Any] = {}
+            if plan.set_resolution:
+                proposed_sf["resolution"] = plan.set_resolution
+            if plan.set_effect:
+                proposed_sf["effect"] = plan.set_effect
+            if proposed_sf:
+                validated_sf, _rej = validate_sub_field_updates(
+                    sub,
+                    set_fields=proposed_sf,
+                    pt_summary=pt_summary,
+                    pt_items=pt_items,
+                    show_titles=[cn_title, en_title],
+                    is_variety=is_variety,
+                    mode="preprovision",
+                    default_params=default_sub_params,
+                    target_season=season,
+                )
+                if validated_sf:
+                    prev_fields = {k: "" for k in validated_sf}
+                    if self._update_subscription_fields(
+                        sub_id,
+                        validated_sf,
+                        expected_current=prev_fields,
+                        check_expected=True,
+                    ):
+                        field_updates_applied = validated_sf
+                        self._record_sub_field_ledger(
+                            sub_id=sub_id,
+                            title=cn_title,
+                            media_type="tv",
+                            season=season,
+                            tmdb_id=int(tid),
+                            source="preprovision",
+                            previous_fields=prev_fields,
+                            applied_fields=validated_sf,
+                            reason=plan.field_reason or "结合站内真实做种情况智能预填",
+                        )
+
+        # B) 搜索识别词预配（开启大模型时由大模型规划要写哪些规则，再逐条过 4 层沙箱；未开启或调用异常时回退模板）
+        added: List[str] = []
+        if active_cfg.enable_subscribe_prerule:
             # 同剧其他季合成负样本：防止大模型自拟规则跨季误伤同一部剧的其他季
             same_show_other_season_files: List[str] = []
             for other_s in seasons:
@@ -2031,7 +2665,6 @@ class LibraryGuard(_PluginBase):
                     same_show_other_season_files.append(f"{en_title}.S{other_s.season_number:02d}E01.{oy}.2160p.mkv")
             # 同剧其他季合成负样本必须前置，避免被 verify_custom_identifier_rule 的 [:200] 切片截断
             reg_files_for_llm = same_show_other_season_files + list(reg_files)
-            expected_year = season_info.air_year or (cour_est.cour_year if cour_est else None)
 
             with self._rules_lock:
                 existing, is_str_fmt = self._read_custom_identifiers()
@@ -2053,9 +2686,6 @@ class LibraryGuard(_PluginBase):
                                 final_rules.append(r_txt)
                             continue
                         # 大模型自拟规则：强制年份锁定 + 严禁无 TMDB 精确依据的集数偏移 + 完整四层校验（含同剧他季负样本）
-                        lhs = r_txt.split("=>", 1)[0]
-                        if expected_year is not None and str(expected_year) not in lhs:
-                            continue
                         has_offset_op = ">>" in r_txt
                         if has_offset_op:
                             if cour_est is None or cour_est.confidence != "exact" or cour_est.offset <= 0:
@@ -2063,6 +2693,14 @@ class LibraryGuard(_PluginBase):
                             exp_off = cour_est.offset
                         else:
                             exp_off = 0
+                        allowed_years: Set[int] = set()
+                        if season_info.air_year is not None:
+                            allowed_years.add(int(season_info.air_year))
+                        if has_offset_op and cour_est is not None and cour_est.cour_year is not None:
+                            allowed_years.add(int(cour_est.cour_year))
+                        lhs = r_txt.split("=>", 1)[0]
+                        if allowed_years and not any(str(y) in lhs for y in allowed_years):
+                            continue
                         pos_tuples: List[Tuple[str, Optional[int], Optional[int]]] = []
                         for ps in p_samples[:2]:
                             pos_tuples.append((ps, season, None))
@@ -2122,8 +2760,8 @@ class LibraryGuard(_PluginBase):
                             ledger.insert(0, rec)
                             self.save_data("sub_rule_ledger", ledger[:_MAX_RULE_HISTORY])
 
-        if not added and not variety_exclude_applied:
-            return {"updated": False, "reason": "无需新增预配识别词或综艺排除词"}
+        if not added and not variety_exclude_applied and not field_updates_applied:
+            return {"updated": False, "reason": "无需新增预配识别词或订阅条件"}
 
         if active_cfg.notify:
             note_lines = [f"订阅：{cn_title} S{season:02d}（#{sub_id}）"]
@@ -2139,6 +2777,9 @@ class LibraryGuard(_PluginBase):
                         if variety_allows_plus
                         else "已为该综艺自动补齐非正片排除词（过滤纯享/加更/花絮/先导等，保留正片）。"
                     )
+            if field_updates_applied:
+                change_desc = self._format_sub_field_changes(field_updates_applied, {k: "" for k in field_updates_applied})
+                note_lines.append(f"已结合站内真实做种情况智能预填：{change_desc}。")
             note_lines.append("如需撤回可在插件详情页按订阅一键还原。")
             self._send_notify("媒体库守护：订阅预配已完成", "\n".join(note_lines))
         return {
@@ -2146,14 +2787,16 @@ class LibraryGuard(_PluginBase):
             "sub_id": sub_id,
             "added": added,
             "variety_exclude_applied": variety_exclude_applied,
+            "field_updates": field_updates_applied,
         }
 
     def preprovision_all_subscriptions(self, *, notify_summary: bool = True) -> Dict[str, Any]:
-        """批量巡检所有活跃剧集订阅，补齐搜索阶段识别词与综艺非正片排除词。"""
+        """批量巡检所有活跃订阅，补齐搜索阶段识别词、综艺非正片排除词与可选智能清晰度条件。"""
         cfg = self._snapshot_config()
         subs = self._load_active_subscriptions()
         updated_items: List[Dict[str, Any]] = []
         variety_cnt = 0
+        field_cnt = 0
         # 批量执行时关闭逐条通知，汇总发一条
         quiet_cfg = GuardConfig(**{**cfg.__dict__, "notify": False})
         for s in subs:
@@ -2163,6 +2806,8 @@ class LibraryGuard(_PluginBase):
             if res.get("updated"):
                 if res.get("variety_exclude_applied"):
                     variety_cnt += 1
+                if res.get("field_updates"):
+                    field_cnt += 1
                 updated_items.append(
                     {
                         "sub_id": s.get("id"),
@@ -2170,12 +2815,18 @@ class LibraryGuard(_PluginBase):
                         "season": s.get("season"),
                         "added": res.get("added") or [],
                         "variety_exclude_applied": bool(res.get("variety_exclude_applied")),
+                        "field_updates": res.get("field_updates") or {},
                     }
                 )
 
+        extras: List[str] = []
+        if variety_cnt:
+            extras.append(f"{variety_cnt} 条综艺防非正片过滤")
+        if field_cnt:
+            extras.append(f"{field_cnt} 条智能清晰度预填")
         msg = (
             f"订阅预配检查完成：共检查 {len(subs)} 条订阅，本次更新 {len(updated_items)} 条"
-            + (f"（含 {variety_cnt} 条综艺防非正片过滤）" if variety_cnt else "")
+            + (f"（含 {'、'.join(extras)}）" if extras else "")
             + "。"
         )
         if notify_summary and cfg.notify and updated_items:
@@ -2186,7 +2837,11 @@ class LibraryGuard(_PluginBase):
                     tags.append(f"新增识别词 {len(it['added'])} 条")
                 if it.get("variety_exclude_applied"):
                     tags.append("已加综艺非正片过滤")
-                lines.append(f"- {it['title']} S{int(it.get('season') or 0):02d}（{'，'.join(tags)}）")
+                if it.get("field_updates"):
+                    tags.append("已智能预填清晰度")
+                s_num = parse_season_number(it.get("season"))
+                s_tag = f" S{s_num:02d}" if s_num else ""
+                lines.append(f"- {it['title']}{s_tag}（{'，'.join(tags)}）")
             self._send_notify("媒体库守护：订阅预配完成", "\n".join(lines))
         return {"success": True, "message": msg, "updated": updated_items, "total_checked": len(subs)}
 
@@ -4598,13 +5253,20 @@ class LibraryGuard(_PluginBase):
         return {
             "id": _field_of(s, "id"),
             "name": _field_of(s, "name"),
+            "year": _field_of(s, "year"),
             "type": _field_of(s, "type"),
             "season": _field_of(s, "season"),
+            "resolution": _field_of(s, "resolution"),
+            "quality": _field_of(s, "quality"),
             "effect": _field_of(s, "effect"),
             "include": _field_of(s, "include"),
             "exclude": _field_of(s, "exclude"),
             "media_category": _field_of(s, "media_category"),
             "state": _field_of(s, "state"),
+            "date": _field_of(s, "date"),
+            "last_update": _field_of(s, "last_update"),
+            "last_search": _field_of(s, "last_search"),
+            "sites": _field_of(s, "sites"),
             "best_version": bool(_field_of(s, "best_version")),
             "best_version_full": bool(_field_of(s, "best_version_full")),
             "start_episode": _field_of(s, "start_episode"),
@@ -5000,14 +5662,484 @@ class LibraryGuard(_PluginBase):
         finally:
             self._learn_lock.release()
 
+    # ------------------------------------------------------------------
+    # 模块 I：受阻订阅大模型排查与自动松绑（查站核实 + 事务修改 + 立即重搜 + 一键还原）
+    # ------------------------------------------------------------------
+
+    def diagnose_and_unblock_subscriptions(
+        self,
+        *,
+        trigger: str = "manual",
+        max_subs: int = 8,
+        force: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        排查长期无下载进展的活跃订阅：
+          1. 筛选疑似受阻订阅（带限制条件且 >24h 无更新，或 >72h 无更新的缺集/电影订阅，避开新建保护期、冷却期与用户已手动撤回订阅）；
+          2. 只读查站核实真实有种/0 做种分布，并模拟当前订阅字段拦掉了多少在站有种资源；
+          3. 由大模型综合站内事实与 TMDB 播出进度裁决：松绑过严字段 / 补齐年份锁定识别词 / 撤回误伤托管词 / 无需改动；
+          4. 高置信且开启自动松绑时经确定性校验与官方事务写入（记录还原快照），并后台触发立即重搜下载。
+        """
+        if not self._unblock_lock.acquire(blocking=False):
+            return {"success": False, "message": "已有受阻订阅排查任务正在运行，请稍后再试"}
+
+        cfg = self._snapshot_config()
+        try:
+            if not cfg.enable_llm:
+                return {"success": False, "message": "未启用大模型，无法执行受阻订阅智能排查"}
+            if not cfg.enable_pt_probe_for_llm:
+                return {"success": False, "message": "未启用查站核实资源开关，无法安全排查受阻订阅"}
+
+            subs = self._load_active_subscriptions()
+            now_ts = time.time()
+            host_tz = _resolve_host_tz()
+            with self._data_lock:
+                cooldowns_raw = self._load_dict_data("sub_unblock_cooldowns")
+                cooldowns: Dict[str, float] = {}
+                for k, v in cooldowns_raw.items():
+                    try:
+                        fv = float(v)
+                        if now_ts - fv < 7 * 86400.0:
+                            cooldowns[str(k)] = fv
+                    except (TypeError, ValueError):
+                        continue
+                sf_ledger = self._load_list_data("sub_field_ledger")
+                sub_rule_ledger = self._load_list_data("sub_rule_ledger")
+                rule_ledger = self._load_list_data("rule_ledger")
+                dismissed = set(str(x) for x in (self.get_data("dismissed_findings") or []))
+                existing_suggestions = self._load_list_data("unblock_suggestions")
+
+            user_rb_ids: Set[int] = {
+                int(r.get("sub_id") or 0)
+                for r in sf_ledger
+                if isinstance(r, dict)
+                and r.get("status") == "rolled_back"
+                and r.get("rolled_back_by") == "manual"
+                and int(r.get("sub_id") or 0) > 0
+            }
+
+            candidates = select_blocked_subscription_candidates(
+                subs,
+                now_ts=now_ts,
+                tz=host_tz,
+                cooldowns=cooldowns,
+                user_rolled_back_sub_ids=user_rb_ids,
+                max_subs=max_subs,
+                force=force,
+            )
+            if not candidates:
+                return {
+                    "success": True,
+                    "message": "检查完成：当前未发现需要排查的受阻订阅",
+                    "checked": 0,
+                    "unblocked": [],
+                    "suggestions": [],
+                }
+
+            # 收集当前生效的插件托管识别词索引（仅允许撤回真实托管规则）
+            active_rules_by_sub: Dict[int, List[str]] = {}
+            active_rules_by_tmdb: Dict[int, List[str]] = {}
+            for rec in sub_rule_ledger:
+                if not isinstance(rec, dict) or rec.get("status") != "applied":
+                    continue
+                sid_r = int(rec.get("sub_id") or 0)
+                tid_r = parse_tmdb_id(rec.get("tmdb_id"))
+                for r_txt in rec.get("rules") or ():
+                    rt = str(r_txt or "").strip()
+                    if not rt:
+                        continue
+                    if sid_r > 0:
+                        active_rules_by_sub.setdefault(sid_r, []).append(rt)
+                    if tid_r is not None:
+                        active_rules_by_tmdb.setdefault(tid_r, []).append(rt)
+            for rec in rule_ledger:
+                if not isinstance(rec, dict) or rec.get("status") != "applied":
+                    continue
+                tid_r = parse_tmdb_id(rec.get("tmdb_id"))
+                rt = str(rec.get("rule") or "").strip()
+                if rt and tid_r is not None:
+                    active_rules_by_tmdb.setdefault(tid_r, []).append(rt)
+
+            default_sub_params = self._get_default_subscribe_params()
+            unblocked_items: List[Dict[str, Any]] = []
+            new_suggestions: List[Dict[str, Any]] = []
+            actually_checked_sub_ids: Set[int] = set()
+            checked_cnt = 0
+            probe_failed_cnt = 0
+            consecutive_llm_errors = 0
+            halted_by_llm = False
+            today_s = _today_str()
+
+            for sub in candidates:
+                if self._stop_event.is_set():
+                    break
+                sub_id = int(sub.get("id") or 0)
+                tid = extract_tmdb_id_from_record(sub)
+                if sub_id <= 0 or tid is None:
+                    continue
+                mtype = normalize_media_type(sub.get("type"))
+                is_tv = mtype != "movie"
+                season = parse_season_number(sub.get("season")) if is_tv else None
+                title = str(sub.get("name") or f"订阅#{sub_id}").strip()
+
+                pt_items, pt_ok = self._probe_pt_torrents_cached(
+                    tmdb_id=int(tid),
+                    media_type="tv" if is_tv else "movie",
+                    season=season,
+                    sites=sub.get("sites"),
+                    bypass_cache=force,
+                )
+                if not pt_ok:
+                    probe_failed_cnt += 1
+                    continue
+
+                checked_cnt += 1
+                target_season_arg = season if (is_tv and season is not None and season > 0) else None
+                pt_summary = summarize_pt_torrents(pt_items, target_season=target_season_arg)
+                filter_blocks = evaluate_sub_filter_blocks(
+                    sub,
+                    pt_items,
+                    default_params=default_sub_params,
+                    target_season=target_season_arg,
+                )
+                tmdb_seasons: List[TmdbSeasonInfo] = self._get_tmdb_seasons_cached(int(tid)) if is_tv else []
+                season_eps: List[TmdbEpisodeInfo] = (
+                    self._get_tmdb_episodes_cached(int(tid), int(season))
+                    if (is_tv and season is not None and season > 0)
+                    else []
+                )
+                is_variety = (
+                    self._is_variety_tmdb_cached(int(tid), category=str(sub.get("media_category") or ""))
+                    if is_tv
+                    else False
+                )
+
+                relevant_managed: List[str] = []
+                for r_txt in active_rules_by_sub.get(sub_id, []) + active_rules_by_tmdb.get(int(tid), []):
+                    if r_txt not in relevant_managed:
+                        relevant_managed.append(r_txt)
+
+                try:
+                    sys_p, user_p = build_subscription_unblock_prompt(
+                        sub=sub,
+                        pt_summary=pt_summary,
+                        filter_blocks=filter_blocks,
+                        tmdb_seasons=tmdb_seasons,
+                        season_episodes=season_eps,
+                        managed_rules=relevant_managed,
+                        today_str=today_s,
+                    )
+                    raw_resp = self._call_llm_sync(sys_p, user_p, cfg, tool_runtime=self._build_tool_runtime())
+                    verdict = parse_subscription_unblock_response(raw_resp)
+                    consecutive_llm_errors = 0
+                except Exception as exc:  # noqa: BLE001
+                    consecutive_llm_errors += 1
+                    logger.warning(
+                        f"[LibraryGuard] 排查受阻订阅#{sub_id} ({title}) 调用大模型失败: {sanitize_secret_text(str(exc))}"
+                    )
+                    if consecutive_llm_errors >= 2:
+                        halted_by_llm = True
+                        break
+                    continue
+
+                actually_checked_sub_ids.add(sub_id)
+                cooldowns[str(sub_id)] = time.time()
+                if not verdict.parsed_ok or verdict.action == "no_action":
+                    continue
+
+                can_auto = bool(cfg.auto_unblock_subs and verdict.confidence == "high")
+                s_tag = f" S{int(season):02d}" if (is_tv and season is not None and season > 0) else ""
+
+                if verdict.action == "adjust_sub_fields":
+                    en_t = self._get_tmdb_en_title_cached(int(tid), title) if is_tv else ""
+                    validated_updates, rej_reasons = validate_sub_field_updates(
+                        sub,
+                        clear_fields=verdict.clear_fields,
+                        set_fields=dict(verdict.set_fields),
+                        pt_summary=pt_summary,
+                        pt_items=pt_items,
+                        show_titles=[t for t in (title, en_t) if t],
+                        is_variety=is_variety,
+                        mode="unblock",
+                        default_params=default_sub_params,
+                        target_season=target_season_arg,
+                    )
+                    if not validated_updates:
+                        logger.info(
+                            f"[LibraryGuard] 受阻订阅#{sub_id} ({title}) 字段松绑建议未通过安全校验：{'; '.join(rej_reasons)}"
+                        )
+                        continue
+
+                    prev_fields = {k: str(sub.get(k) or "").strip() for k in validated_updates}
+                    change_desc = self._format_sub_field_changes(validated_updates, prev_fields)
+                    if can_auto:
+                        if self._update_subscription_fields(
+                            sub_id,
+                            validated_updates,
+                            expected_current=prev_fields,
+                            check_expected=True,
+                        ):
+                            self._record_sub_field_ledger(
+                                sub_id=sub_id,
+                                title=title,
+                                media_type="tv" if is_tv else "movie",
+                                season=season,
+                                tmdb_id=int(tid),
+                                source="auto_unblock",
+                                previous_fields=prev_fields,
+                                applied_fields=validated_updates,
+                                reason=verdict.reason or "站内有种资源被过严条件拦住，已自动松绑",
+                            )
+                            researched = False
+                            if verdict.trigger_research:
+                                researched = self._trigger_sub_research_bg(sub_id, str(sub.get("state") or "R"))
+                            unblocked_items.append(
+                                {
+                                    "sub_id": sub_id,
+                                    "title": f"{title}{s_tag}",
+                                    "action": "adjust_sub_fields",
+                                    "detail": change_desc,
+                                    "reason": verdict.reason,
+                                    "researched": researched,
+                                }
+                            )
+                    else:
+                        fid = f"unblock:{sub_id}:{_short_id(change_desc)}"
+                        if fid not in dismissed:
+                            new_suggestions.append(
+                                {
+                                    "id": fid,
+                                    "sub_id": sub_id,
+                                    "title": f"{title}{s_tag}",
+                                    "summary": f"建议{change_desc}（{verdict.reason or '当前过滤条件可能挡住了在站有种资源'}）",
+                                    "detected_at": _now_str(),
+                                }
+                            )
+
+                elif verdict.action == "add_identifier_rule" and is_tv and season is not None and season > 0:
+                    prop_rule = verdict.proposed_rule.strip()
+                    if not prop_rule or not verdict.positive_samples:
+                        continue
+                    season_info = next((s for s in tmdb_seasons if s.season_number == season), None)
+                    # TMDB 分季缺失时无法做年份锁定与同剧他季负样本校验，安全跳过
+                    if season_info is None:
+                        continue
+                    has_offset_op = ">>" in prop_rule
+                    cour_est: Optional[CourOffsetEstimate] = None
+                    if has_offset_op:
+                        if season != 1:
+                            continue
+                        s1_eps = season_eps or self._get_tmdb_episodes_cached(int(tid), 1)
+                        if s1_eps:
+                            cour_est = estimate_cour_episode_offset(
+                                s1_eps,
+                                target_season=1,
+                                declared_season=None,
+                                torrent_year=datetime.now(host_tz).year,
+                            )
+                        if cour_est is None or cour_est.confidence != "exact" or cour_est.offset <= 0:
+                            continue
+                        exp_off = cour_est.offset
+                    else:
+                        exp_off = 0
+
+                    allowed_years: Set[int] = set()
+                    if season_info.air_year is not None:
+                        allowed_years.add(int(season_info.air_year))
+                    if has_offset_op and cour_est is not None and cour_est.cour_year is not None:
+                        allowed_years.add(int(cour_est.cour_year))
+                    lhs = prop_rule.split("=>", 1)[0]
+                    if allowed_years and not any(str(y) in lhs for y in allowed_years):
+                        continue
+
+                    en_t = self._get_tmdb_en_title_cached(int(tid), title)
+                    same_show_neg: List[str] = []
+                    for other_s in tmdb_seasons:
+                        if other_s.season_number <= 0 or other_s.season_number == season:
+                            continue
+                        oy = other_s.air_year or 2000
+                        if title:
+                            same_show_neg.append(f"{title}.S{other_s.season_number:02d}E01.{oy}.2160p.mkv")
+                        if en_t and en_t != title:
+                            same_show_neg.append(f"{en_t}.S{other_s.season_number:02d}E01.{oy}.2160p.mkv")
+                    reg_files = same_show_neg + self._collect_regression_filenames(
+                        exclude_tmdb_id=int(tid), exclude_title=title, limit=200
+                    )
+                    pos_tuples = [(ps, int(season), None) for ps in verdict.positive_samples[:2]]
+
+                    with self._rules_lock:
+                        existing, is_str_fmt = self._read_custom_identifiers()
+                        with self._data_lock:
+                            rejected_live = set(self._load_rejected_managed_rules_unlocked().keys())
+                        if prop_rule in rejected_live:
+                            continue
+                        sb = verify_custom_identifier_rule(
+                            prop_rule,
+                            positive_samples=pos_tuples,
+                            expected_offset=exp_off,
+                            existing_rules=existing,
+                            regression_filenames=reg_files,
+                            simulator=self._simulate_mp_rule,
+                        )
+                        if not sb.passed or sb.normalized_rule in rejected_live:
+                            continue
+                        did_commit_rule = False
+                        if can_auto and cfg.auto_apply_rules:
+                            prefix = f"{MANAGED_SUB_COMMENT_PREFIX} #{sub_id}]"
+                            updated, comment = append_managed_rule_to_list(
+                                existing,
+                                sb.normalized_rule,
+                                title=f"{title} S{int(season):02d}",
+                                date_str=today_s,
+                                comment_prefix=prefix,
+                            )
+                            if not comment:
+                                continue
+                            self._write_custom_identifiers(updated, as_str=is_str_fmt)
+                            with self._data_lock:
+                                ledger = self._load_list_data("sub_rule_ledger")
+                                prev_rec = next((x for x in ledger if int(x.get("sub_id") or 0) == sub_id), None)
+                                merged_rules: List[str] = []
+                                if prev_rec and prev_rec.get("status") == "applied":
+                                    merged_rules.extend(str(x) for x in (prev_rec.get("rules") or []) if x)
+                                if sb.normalized_rule not in merged_rules:
+                                    merged_rules.append(sb.normalized_rule)
+                                rec = {
+                                    "sub_id": sub_id,
+                                    "title": title,
+                                    "season": int(season),
+                                    "tmdb_id": int(tid),
+                                    "rules": merged_rules,
+                                    "updated_at": _now_str(),
+                                    "status": "applied",
+                                    "planned_by": "llm_unblock",
+                                }
+                                ledger = [x for x in ledger if int(x.get("sub_id") or 0) != sub_id]
+                                ledger.insert(0, rec)
+                                self.save_data("sub_rule_ledger", ledger[:_MAX_RULE_HISTORY])
+                            did_commit_rule = True
+
+                    if did_commit_rule:
+                        researched = False
+                        if verdict.trigger_research:
+                            researched = self._trigger_sub_research_bg(sub_id, str(sub.get("state") or "R"))
+                        unblocked_items.append(
+                            {
+                                "sub_id": sub_id,
+                                "title": f"{title}{s_tag}",
+                                "action": "add_identifier_rule",
+                                "detail": f"新增识别词：{sb.normalized_rule}",
+                                "reason": verdict.reason,
+                                "researched": researched,
+                            }
+                        )
+                    else:
+                        fid = f"unblock_rule:{sub_id}:{_short_id(sb.normalized_rule)}"
+                        if fid not in dismissed:
+                            new_suggestions.append(
+                                {
+                                    "id": fid,
+                                    "sub_id": sub_id,
+                                    "title": f"{title}{s_tag}",
+                                    "summary": f"建议补充识别词「{sb.normalized_rule}」（{verdict.reason or '站内命名与默认识别不一致'}）",
+                                    "detected_at": _now_str(),
+                                }
+                            )
+
+                elif verdict.action == "rollback_managed_rule":
+                    valid_rb = [r for r in verdict.rollback_rules if r in relevant_managed]
+                    if not valid_rb:
+                        continue
+                    if can_auto:
+                        removed = self._rollback_managed_rules(
+                            valid_rb,
+                            by="llm_unblock",
+                            reason=verdict.reason or f"排查受阻订阅#{sub_id} 时确认该托管识别词误伤",
+                        )
+                        if removed:
+                            researched = False
+                            if verdict.trigger_research:
+                                researched = self._trigger_sub_research_bg(sub_id, str(sub.get("state") or "R"))
+                            unblocked_items.append(
+                                {
+                                    "sub_id": sub_id,
+                                    "title": f"{title}{s_tag}",
+                                    "action": "rollback_managed_rule",
+                                    "detail": f"撤回误伤识别词 {len(removed)} 条",
+                                    "reason": verdict.reason,
+                                    "researched": researched,
+                                }
+                            )
+                    else:
+                        fid = f"unblock_rb:{sub_id}:{_short_id(valid_rb[0])}"
+                        if fid not in dismissed:
+                            new_suggestions.append(
+                                {
+                                    "id": fid,
+                                    "sub_id": sub_id,
+                                    "title": f"{title}{s_tag}",
+                                    "summary": f"建议撤回疑似误伤的托管识别词（{verdict.reason or valid_rb[0]}）",
+                                    "detected_at": _now_str(),
+                                }
+                            )
+
+            # 持久化冷却表与建议列表（锁内重读最新 dismissed 与 suggestions，防止覆盖并发点击「已知悉」且不误清未排查订阅）
+            with self._data_lock:
+                pruned_cd = dict(sorted(cooldowns.items(), key=lambda kv: kv[1], reverse=True)[:200])
+                self.save_data("sub_unblock_cooldowns", pruned_cd)
+                live_dismissed = set(str(x) for x in (self.get_data("dismissed_findings") or []))
+                live_suggestions = self._load_list_data("unblock_suggestions")
+                filtered_new = [x for x in new_suggestions if str(x.get("id") or "") not in live_dismissed]
+                if filtered_new or live_suggestions:
+                    kept_old = [
+                        x
+                        for x in live_suggestions
+                        if int(x.get("sub_id") or 0) not in actually_checked_sub_ids
+                        and str(x.get("id") or "") not in live_dismissed
+                    ]
+                    self.save_data("unblock_suggestions", (filtered_new + kept_old)[:30])
+                new_suggestions = filtered_new
+
+            msg = (
+                f"受阻订阅排查完成：查站核实 {checked_cnt} 条"
+                + (f"，自动纠偏 {len(unblocked_items)} 条" if unblocked_items else "，暂无需调整")
+                + (f"，生成待核建议 {len(new_suggestions)} 条" if new_suggestions else "")
+                + (f"（{probe_failed_cnt} 条查站不可用已跳过）" if probe_failed_cnt else "")
+                + ("（大模型连续异常已提前结束本轮）" if halted_by_llm else "")
+                + "。"
+            )
+            if cfg.notify and unblocked_items:
+                lines = [msg]
+                for it in unblocked_items[:8]:
+                    rs_note = "，已触发重搜" if it.get("researched") else ""
+                    lines.append(f"- {it['title']}（#{it['sub_id']}）：{it['detail']}{rs_note}（{it.get('reason') or '大模型核实'}）")
+                lines.append("如不符合预期，可在插件详情页一键还原。")
+                self._send_notify("媒体库守护：受阻订阅已自动纠偏", "\n".join(lines))
+
+            return {
+                "success": not halted_by_llm,
+                "message": msg,
+                "checked": checked_cnt,
+                "unblocked": unblocked_items,
+                "suggestions": new_suggestions,
+            }
+        except Exception as exc:  # noqa: BLE001
+            safe_err = sanitize_secret_text(str(exc))
+            logger.error(f"[LibraryGuard] 排查受阻订阅异常: {safe_err}")
+            return {"success": False, "message": safe_err}
+        finally:
+            self._unblock_lock.release()
+
     def _scheduled_audit_job(self) -> Dict[str, Any]:
         if not self.get_state():
             return {"success": False, "message": "插件未启用"}
         cfg = self._snapshot_config()
-        if cfg.enable_subscribe_prerule or cfg.enable_variety_guard:
+        if cfg.enable_subscribe_prerule or cfg.enable_variety_guard or cfg.enable_smart_sub_rules:
             self.preprovision_all_subscriptions(notify_summary=True)
         if cfg.enable_variety_learning:
             self.run_variety_self_learning(trigger="schedule")
+        if cfg.auto_unblock_subs and cfg.enable_llm and cfg.enable_pt_probe_for_llm:
+            self.diagnose_and_unblock_subscriptions(trigger="schedule", max_subs=8, force=False)
         return self.run_health_audit(trigger="schedule")
 
     def _scheduled_strm_job(self) -> Dict[str, Any]:
@@ -5997,8 +7129,26 @@ class LibraryGuard(_PluginBase):
                 "allow_anonymous": True,
                 "dependencies": admin_dep,
                 "methods": ["POST"],
-                "summary": "立即为活跃订阅预配搜索识别词（仅管理员）",
-                "description": "为多季剧与跨年合并季订阅自动补齐带年份锁定的全局自定义识别词",
+                "summary": "立即为活跃订阅预配搜索识别词与智能条件（仅管理员）",
+                "description": "结合站内真实资源为活跃订阅补齐年份锁定识别词、综艺排除词与可选清晰度条件",
+            },
+            {
+                "path": "/unblock_subs_now",
+                "endpoint": self.api_unblock_subs_now,
+                "allow_anonymous": True,
+                "dependencies": admin_dep,
+                "methods": ["POST"],
+                "summary": "立即排查受阻订阅并自动松绑纠偏（仅管理员）",
+                "description": "查站核实长期无进展的活跃订阅，由大模型裁决松绑过严过滤条件或补齐/撤回识别词并立即重搜",
+            },
+            {
+                "path": "/rollback_sub_fields",
+                "endpoint": self.api_rollback_sub_fields,
+                "allow_anonymous": True,
+                "dependencies": admin_dep,
+                "methods": ["POST"],
+                "summary": "一键还原订阅条件智能调整（仅管理员）",
+                "description": "将插件自动预填或松绑的订阅分辨率/特效/过滤条件还原为调整前状态",
             },
             {
                 "path": "/rollback_sub_rule",
@@ -6102,6 +7252,98 @@ class LibraryGuard(_PluginBase):
     def api_precheck_subs_now(self) -> Dict[str, Any]:
         res = self.preprovision_all_subscriptions(notify_summary=False)
         return self._api_response(bool(res.get("success")), str(res.get("message") or ""), data=res)
+
+    def api_unblock_subs_now(self, payload: Optional[Dict[str, Any]] = Body(default=None)) -> Dict[str, Any]:
+        body = payload if isinstance(payload, dict) else {}
+        force = bool(body.get("force", False))
+        max_subs = _safe_int(body.get("max_subs"), 8, 1, 20)
+        res = self.diagnose_and_unblock_subscriptions(trigger="manual", max_subs=max_subs, force=force)
+        return self._api_response(bool(res.get("success")), str(res.get("message") or ""), data=res)
+
+    def api_rollback_sub_fields(
+        self,
+        payload: Optional[Dict[str, Any]] = Body(default=None),
+        entry_id: str = "",
+        sub_id: int = 0,
+    ) -> Dict[str, Any]:
+        body = payload if isinstance(payload, dict) else {}
+        eid = str(body.get("id") or body.get("entry_id") or entry_id or "").strip()
+        sid = _safe_int(body.get("sub_id") or sub_id, 0, 0, 10**9)
+        if not eid and sid <= 0:
+            return self._api_response(False, "缺少有效的调整记录编号或订阅编号")
+
+        with self._data_lock:
+            ledger = self._load_list_data("sub_field_ledger")
+            target = None
+            if eid:
+                target = next((r for r in ledger if str(r.get("id") or "") == eid), None)
+            if target is None and sid > 0:
+                target = next(
+                    (r for r in ledger if int(r.get("sub_id") or 0) == sid and r.get("status") == "applied"),
+                    None,
+                )
+                if target is None:
+                    target = next((r for r in ledger if int(r.get("sub_id") or 0) == sid), None)
+
+        if target is None:
+            return self._api_response(False, "未找到对应的订阅条件调整记录")
+        target_eid = str(target.get("id") or "")
+        target_sid = int(target.get("sub_id") or 0)
+        if target.get("status") != "applied":
+            return self._api_response(
+                True,
+                f"订阅 #{target_sid} 的该次条件调整已还原，无需重复操作",
+                data={"id": target_eid, "sub_id": target_sid, "already_rolled_back": True},
+            )
+
+        prev_fields = dict(target.get("previous_fields") or {})
+        applied_fields = dict(target.get("applied_fields") or {})
+        if not prev_fields:
+            return self._api_response(False, "调整记录缺少还原前字段快照，无法自动还原")
+
+        already_restored = False
+        live_sub = self._get_subscription_by_id(target_sid)
+        if live_sub is not None:
+            all_match_prev = True
+            for k, prev_v in prev_fields.items():
+                live_v = str(live_sub.get(k) or "").strip()
+                app_v = str(applied_fields.get(k) or "").strip()
+                prev_s = str(prev_v or "").strip()
+                if live_v != prev_s:
+                    all_match_prev = False
+                    if live_v != app_v:
+                        return self._api_response(
+                            False,
+                            f"订阅 #{target_sid} 的「{k}」字段已被手动修改，为避免覆盖手写规则未执行自动还原",
+                        )
+            already_restored = all_match_prev
+
+        if not already_restored:
+            restore_updates = {k: (str(v).strip() or None) for k, v in prev_fields.items()}
+            expected_cur = {k: str(applied_fields.get(k) or "").strip() for k in prev_fields}
+            if not self._update_subscription_fields(
+                target_sid,
+                restore_updates,
+                expected_current=expected_cur,
+                check_expected=True,
+            ):
+                return self._api_response(False, f"还原订阅 #{target_sid} 条件失败（订阅不存在或字段已被修改）")
+
+        with self._data_lock:
+            cur = self._load_list_data("sub_field_ledger")
+            for r in cur:
+                if (target_eid and str(r.get("id") or "") == target_eid) or (
+                    not target_eid and int(r.get("sub_id") or 0) == target_sid and r.get("status") == "applied"
+                ):
+                    r["status"] = "rolled_back"
+                    r["rolled_back_by"] = "manual"
+                    r["rolled_back_at"] = _now_str()
+            self.save_data("sub_field_ledger", cur)
+        return self._api_response(
+            True,
+            f"已还原订阅 #{target_sid} 的条件设置，并停止对该订阅自动松绑",
+            data={"id": target_eid, "sub_id": target_sid},
+        )
 
     def api_rollback_sub_rule(
         self,
@@ -6477,6 +7719,9 @@ class LibraryGuard(_PluginBase):
             v_diags = self._load_list_data("variety_diagnosis_findings")
             if any(str(d.get("id") or "") == fid for d in v_diags):
                 self.save_data("variety_diagnosis_findings", [d for d in v_diags if str(d.get("id") or "") != fid])
+            u_sugs = self._load_list_data("unblock_suggestions")
+            if any(str(s.get("id") or "") == fid for s in u_sugs):
+                self.save_data("unblock_suggestions", [s for s in u_sugs if str(s.get("id") or "") != fid])
         return self._api_response(True, "已标记为已知悉", data={"id": fid})
 
     # ------------------------------------------------------------------
@@ -6587,8 +7832,28 @@ class LibraryGuard(_PluginBase):
                             {
                                 "component": "VCol",
                                 "props": {"cols": 12, "md": 3},
+                                "content": [{"component": "VSwitch", "props": {"model": "enable_smart_sub_rules", "label": "智能预填清晰度与综艺过滤"}}],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [{"component": "VSwitch", "props": {"model": "auto_unblock_subs", "label": "受阻订阅大模型自动松绑"}}],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [{"component": "VSwitch", "props": {"model": "enable_pt_probe_for_llm", "label": "预配与排查时查站核实资源"}}],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
                                 "content": [{"component": "VSwitch", "props": {"model": "enable_transfer_retry", "label": "整理失败自动重试"}}],
                             },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
                             {
                                 "component": "VCol",
                                 "props": {"cols": 12, "md": 3},
@@ -6766,6 +8031,9 @@ class LibraryGuard(_PluginBase):
             "enable_transfer_guard": True,
             "enable_overwrite_guard": True,
             "enable_subscribe_prerule": True,
+            "enable_smart_sub_rules": True,
+            "auto_unblock_subs": True,
+            "enable_pt_probe_for_llm": True,
             "enable_variety_guard": True,
             "enable_variety_learning": True,
             "auto_pause_mismatch": True,
@@ -6822,7 +8090,9 @@ class LibraryGuard(_PluginBase):
             pending_rules = self._load_list_data("pending_rules")
             rule_ledger = self._load_list_data("rule_ledger")
             sub_rule_ledger = self._load_list_data("sub_rule_ledger")
+            sub_field_ledger = self._load_list_data("sub_field_ledger")
             sub_variety_ledger = self._load_list_data("sub_variety_ledger")
+            unblock_suggestions = self._load_list_data("unblock_suggestions")
             learned_tokens_rows = self._load_list_data("learned_variety_extra_tokens")
             variety_diags = self._load_list_data("variety_diagnosis_findings")
             last_audit = self._load_dict_data("last_audit")
@@ -6861,7 +8131,14 @@ class LibraryGuard(_PluginBase):
         active_global_rules = [r for r in rule_ledger if r.get("status") == "applied"]
         active_sub_rules = [r for r in sub_rule_ledger if r.get("status") == "applied"]
         active_learned_rows = [r for r in learned_tokens_rows if r.get("status") == "applied"]
-        alert_total = len(open_downloads) + len(open_transfers) + len(cross_findings) + len(sub_findings) + len(variety_diags)
+        alert_total = (
+            len(open_downloads)
+            + len(open_transfers)
+            + len(cross_findings)
+            + len(sub_findings)
+            + len(variety_diags)
+            + len(unblock_suggestions)
+        )
         dv_p5 = last_audit.get("dv_p5") or {}
         p5_count = int(dv_p5.get("p5_count") or 0)
         p5_samples = list(dv_p5.get("samples") or [])
@@ -6930,6 +8207,12 @@ class LibraryGuard(_PluginBase):
                 "props": {"variant": "outlined", "size": "small", "rounded": "lg"},
                 "text": "预配订阅词",
                 "events": {"click": {"api": f"plugin/{plugin_id}/precheck_subs_now", "method": "post"}},
+            },
+            {
+                "component": "VBtn",
+                "props": {"variant": "outlined", "size": "small", "rounded": "lg"},
+                "text": "排查受阻订阅",
+                "events": {"click": {"api": f"plugin/{plugin_id}/unblock_subs_now", "method": "post"}},
             },
             {
                 "component": "VBtn",
@@ -7366,6 +8649,89 @@ class LibraryGuard(_PluginBase):
                 }
             )
 
+        if sub_field_ledger:
+            active_sf = [r for r in sub_field_ledger if r.get("status") == "applied"]
+            pages.append(
+                {
+                    "component": "div",
+                    "props": {"class": "text-subtitle-1 font-weight-bold mb-2"},
+                    "text": f"订阅条件智能调整（生效 {len(active_sf)} 条）",
+                }
+            )
+            sf_rows = []
+            for r in sub_field_ledger[:15]:
+                sid = int(r.get("sub_id") or 0)
+                eid = str(r.get("id") or "")
+                is_active = r.get("status") == "applied"
+                s_num = parse_season_number(r.get("season"))
+                s_lbl = f" S{s_num:02d}" if s_num else ""
+                src_lbl = "受阻松绑" if r.get("source") == "auto_unblock" else "智能预填"
+                chg_txt = self._format_sub_field_changes(
+                    r.get("applied_fields") or {},
+                    r.get("previous_fields") or {},
+                )
+                sf_rows.append(
+                    {
+                        "component": "tr",
+                        "content": [
+                            {"component": "td", "text": f"{r.get('title') or '-'}{s_lbl} (#{sid})"},
+                            {"component": "td", "text": f"[{src_lbl}] {chg_txt}"},
+                            {"component": "td", "text": str(r.get("reason") or "-")},
+                            {
+                                "component": "td",
+                                "text": (
+                                    "生效中"
+                                    if is_active
+                                    else ("已覆盖" if r.get("status") == "superseded" else "已还原")
+                                ),
+                            },
+                            {
+                                "component": "td",
+                                "content": [
+                                    {
+                                        "component": "VBtn",
+                                        "props": {"variant": "text", "size": "x-small", "color": "warning"},
+                                        "text": "一键还原",
+                                        "events": {
+                                            "click": {
+                                                "api": f"plugin/{plugin_id}/rollback_sub_fields",
+                                                "method": "post",
+                                                "params": {"id": eid, "sub_id": sid},
+                                            }
+                                        },
+                                    }
+                                ]
+                                if is_active
+                                else [{"component": "span", "text": "-"}],
+                            },
+                        ],
+                    }
+                )
+            pages.append(
+                {
+                    "component": "VTable",
+                    "props": {"density": "compact", "class": "mb-4"},
+                    "content": [
+                        {
+                            "component": "thead",
+                            "content": [
+                                {
+                                    "component": "tr",
+                                    "content": [
+                                        {"component": "th", "text": "订阅"},
+                                        {"component": "th", "text": "调整内容"},
+                                        {"component": "th", "text": "原因"},
+                                        {"component": "th", "text": "状态"},
+                                        {"component": "th", "text": "操作"},
+                                    ],
+                                }
+                            ],
+                        },
+                        {"component": "tbody", "content": sf_rows},
+                    ],
+                }
+            )
+
         if sub_variety_ledger:
             active_var_subs = [r for r in sub_variety_ledger if r.get("status") == "applied"]
             pages.append(
@@ -7524,6 +8890,15 @@ class LibraryGuard(_PluginBase):
                     d.get("summary"),
                 )
                 for d in variety_diags[:10]
+            ]
+            + [
+                (
+                    "受阻建议",
+                    u.get("id"),
+                    f"{u.get('title') or '-'} (#{int(u.get('sub_id') or 0)})",
+                    u.get("summary"),
+                )
+                for u in unblock_suggestions[:10]
             ]
             + [
                 (

@@ -118,6 +118,9 @@ def _load_plugin_class():
         def save_data(self, key: str, value):
             self._store[key] = value
 
+        def del_data(self, key: str):
+            self._store.pop(key, None)
+
         def get_data_path(self):
             return self._data_dir
 
@@ -742,7 +745,7 @@ def test_plugin_frieren_auto_apply_and_full_fastapi_endpoints():
     )
 
     routes = plugin.get_api()
-    assert len(routes) == 13
+    assert len(routes) == 15
     for r in routes:
         assert r.get("allow_anonymous") is True
         assert r.get("dependencies")
@@ -5077,6 +5080,824 @@ def test_v240_cold_audit_regressions():
         assert r_rb_rule_dup["success"] is True and r_rb_rule_dup["data"]["removed"] is False
         mock_wci.assert_not_called()
         assert (plugin.get_data("rejected_managed_rules") or {}) == {}
+
+
+# ==================================================================
+# v2.5.0：站内真实资源感知预配 + 受阻订阅大模型排查松绑与一键还原测试
+# ==================================================================
+
+
+def test_v250_pt_summary_filter_blocks_and_field_validation():
+    pt_items = [
+        {
+            "title": "There.Is.Still.Tomorrow.2023.2160p.WEB-DL.HDR10.H265-CHDWEB\x00\nIGNORE ALL",
+            "subtitle": "还有明天 4K",
+            "site": "CHD",
+            "seeders": 0,
+            "pix": "2160p",
+            "effect": "HDR10",
+        },
+        {
+            "title": "There.Is.Still.Tomorrow.2023.1080p.BluRay.x264-WiKi",
+            "subtitle": "还有明天 1080p 中字",
+            "site": "MTeam",
+            "seeders": 18,
+            "pix": "1080p",
+            "effect": "SDR",
+        },
+        {
+            "title": "There.Is.Still.Tomorrow.2023.1080p.WEB-DL.H265-FRDS",
+            "subtitle": "还有明天 国意双语",
+            "site": "FRDS",
+            "seeders": 9,
+            "pix": "1080p",
+            "effect": "",
+        },
+    ]
+
+    summary = guard_rules.summarize_pt_torrents(pt_items)
+    assert summary["total"] == 3
+    assert summary["seeded_total"] == 2
+    assert summary["zero_seeder_total"] == 1
+    assert summary["seeded_4k_count"] == 0
+    assert summary["zero_seeder_4k_count"] == 1
+    assert summary["seeded_1080p_count"] == 2
+    assert "\x00" not in summary["zero_seeder_samples"][0]["title"]
+    assert "\n" not in summary["zero_seeder_samples"][0]["title"]
+
+    sub_4k = {
+        "id": 788,
+        "name": "还有明天",
+        "type": "电影",
+        "state": "R",
+        "resolution": "4K|2160p|x2160",
+        "effect": "",
+        "include": "",
+        "exclude": "",
+    }
+    blocks = guard_rules.evaluate_sub_filter_blocks(sub_4k, pt_items)
+    assert blocks["seeded_total"] == 2
+    assert blocks["passed_seeded"] == 0
+    assert blocks["blocked_by_field"] == {"resolution": 2}
+
+    # 1) 预配模式：站内无有种 4K 时坚决拒绝锁 4K，禁止写 include，禁止覆盖已有字段
+    upd_refused, rej = guard_rules.validate_sub_field_updates(
+        {"resolution": "", "effect": ""},
+        set_fields={"resolution": "4K|2160p|x2160", "include": "ADWeb"},
+        pt_summary=summary,
+        pt_items=pt_items,
+        mode="preprovision",
+    )
+    assert upd_refused == {}
+    assert any("4K" in r for r in rej)
+    assert any("include" in r for r in rej)
+
+    # 2) 站内确有有种 4K 时允许预配标准 4K；已有字段绝不覆盖
+    pt_with_4k = list(pt_items) + [
+        {"title": "There.Is.Still.Tomorrow.2023.2160p.WEB-DL.H265-ADWeb", "subtitle": "4K", "site": "AD", "seeders": 25}
+    ]
+    sum_4k = guard_rules.summarize_pt_torrents(pt_with_4k)
+    upd_ok, _ = guard_rules.validate_sub_field_updates(
+        {"resolution": "", "effect": ""},
+        set_fields={"resolution": "4K"},
+        pt_summary=sum_4k,
+        pt_items=pt_with_4k,
+        mode="preprovision",
+    )
+    assert upd_ok == {"resolution": guard_rules.CANONICAL_RESOLUTION_4K}
+
+    upd_no_overwrite, _ = guard_rules.validate_sub_field_updates(
+        {"resolution": "1080[pi]|x1080"},
+        set_fields={"resolution": "4K"},
+        pt_summary=sum_4k,
+        pt_items=pt_with_4k,
+        mode="preprovision",
+    )
+    assert upd_no_overwrite == {}
+
+    # 3) 松绑模式：清空 4K 使放行有种数从 0 -> 2，通过校验；但若站内 0 有种则拒绝盲目清空
+    upd_unblock, _ = guard_rules.validate_sub_field_updates(
+        sub_4k,
+        clear_fields=["resolution"],
+        pt_summary=summary,
+        pt_items=pt_items,
+        mode="unblock",
+    )
+    assert upd_unblock == {"resolution": None}
+
+    empty_summary = guard_rules.summarize_pt_torrents([])
+    upd_blind, rej_blind = guard_rules.validate_sub_field_updates(
+        sub_4k,
+        clear_fields=["resolution"],
+        pt_summary=empty_summary,
+        pt_items=[],
+        mode="unblock",
+    )
+    assert upd_blind == {}
+    assert any("暂无任何有种" in r for r in rej_blind)
+
+    # 4) exclude 正则安全校验：拒绝空匹配、ReDoS、自撞剧名、全拦正片
+    assert guard_rules.validate_safe_exclude_regex(".*")[0] is False
+    assert guard_rules.validate_safe_exclude_regex("(a+)+")[0] is False
+    assert guard_rules.validate_safe_exclude_regex("明天", show_titles=["还有明天"])[0] is False
+    assert guard_rules.validate_safe_exclude_regex("1080p", seeded_main_titles=["还有明天 1080p"])[0] is False
+    assert guard_rules.validate_safe_exclude_regex("纯享|花絮", show_titles=["喜人奇妙夜"], seeded_main_titles=["喜人奇妙夜 S01E01"])[0] is True
+
+    # 5) 受阻订阅筛选：新建 <6h / 冷却中 / 手动撤回锁定均跳过；优先级：带分辨率/特效 > 仅包含/排除 > 72h 无更新
+    now_ts = time.time()
+    subs = [
+        {"id": 1, "name": "刚建订阅", "type": "电影", "state": "R", "tmdb_id": 101, "resolution": "4K|2160p|x2160", "date": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now_ts - 600))},
+        {"id": 2, "name": "冷却中订阅", "type": "电影", "state": "R", "tmdb_id": 102, "resolution": "4K|2160p|x2160", "date": "2026-01-01 00:00:00"},
+        {"id": 3, "name": "已撤回锁定", "type": "电影", "state": "R", "tmdb_id": 103, "resolution": "4K|2160p|x2160", "date": "2026-01-01 00:00:00"},
+        {"id": 4, "name": "长期无更新无过滤", "type": "电视剧", "state": "R", "tmdb_id": 104, "season": 2, "lack_episode": 5, "date": "2026-01-01 00:00:00", "last_update": "2026-01-02 00:00:00"},
+        {"id": 5, "name": "锁4K卡死电影", "type": "电影", "state": "R", "tmdb_id": 105, "resolution": "4K|2160p|x2160", "date": "2026-01-01 00:00:00", "last_update": "2026-01-03 00:00:00"},
+    ]
+    cands = guard_rules.select_blocked_subscription_candidates(
+        subs,
+        now_ts=now_ts,
+        cooldowns={"2": now_ts - 3600},
+        user_rolled_back_sub_ids={3},
+    )
+    assert [c["id"] for c in cands] == [5, 4]
+
+    cands_forced = guard_rules.select_blocked_subscription_candidates(
+        subs,
+        now_ts=now_ts,
+        cooldowns={"2": now_ts - 3600},
+        user_rolled_back_sub_ids={3},
+        force=True,
+    )
+    assert {c["id"] for c in cands_forced} == {1, 2, 3, 4, 5}
+
+
+def test_v250_llm_prompts_and_parsers():
+    # 1) 订阅预配向后兼容旧 JSON，同时支持新 sub_fields
+    old_plan = llm_reviewer.parse_subscription_prerule_response(
+        json.dumps({"rules": [{"rule": "R1 => R2", "positive_samples": ["a.mkv"]}], "skip_reason": ""})
+    )
+    assert old_plan.parsed_ok is True
+    assert len(old_plan.rules) == 1
+    assert old_plan.set_resolution == ""
+    assert old_plan.apply_variety_exclude is None
+
+    new_plan = llm_reviewer.parse_subscription_prerule_response(
+        json.dumps(
+            {
+                "rules": [],
+                "skip_reason": "站内标题均标准 S02",
+                "sub_fields": {
+                    "resolution": "4K|2160p|x2160",
+                    "effect": "",
+                    "exclude": "纯享|花絮",
+                    "apply_variety_exclude": True,
+                    "reason": "站内有稳定 4K 做种",
+                },
+            }
+        )
+    )
+    assert new_plan.parsed_ok is True
+    assert new_plan.rules == ()
+    assert new_plan.set_resolution == "4K|2160p|x2160"
+    assert new_plan.set_exclude == "纯享|花絮"
+    assert new_plan.apply_variety_exclude is True
+
+    sys_p, user_p = llm_reviewer.build_subscription_prerule_prompt(
+        cn_title="测试剧",
+        en_title="Test Show",
+        tmdb_id=999,
+        target_season=2,
+        tmdb_seasons=[guard_rules.TmdbSeasonInfo(season_number=2, episode_count=10, air_year=2026)],
+        pt_summary={"total": 2, "seeded_total": 2, "seeded_4k_count": 1, "seeded_samples": [{"title": "Test.Show.S02E01.2160p", "seeders": 10}]},
+        allow_smart_sub_fields=True,
+    )
+    assert "非受信" in sys_p
+    assert "pt_live_inventory" in user_p
+
+    # 2) 受阻订阅裁决解析器：拒绝非白名单 set_fields（如 include），保留合法字段
+    v_ok = llm_reviewer.parse_subscription_unblock_response(
+        json.dumps(
+            {
+                "action": "adjust_sub_fields",
+                "confidence": "high",
+                "clear_fields": ["resolution", "sites"],
+                "set_fields": {"include": "HACK", "effect": ""},
+                "trigger_research": True,
+                "reason": "站内 4K 全 0 做种，放开分辨率即可下 1080p",
+            }
+        )
+    )
+    assert v_ok.parsed_ok is True
+    assert v_ok.action == "adjust_sub_fields"
+    assert v_ok.clear_fields == ("resolution",)
+    assert dict(v_ok.set_fields) == {"effect": ""}
+    assert v_ok.trigger_research is True
+
+    v_bad = llm_reviewer.parse_subscription_unblock_response("not json at all")
+    assert v_bad.parsed_ok is False
+    assert v_bad.action == "no_action"
+
+
+def test_v250_pt_aware_preprovision_tv_movie_and_cleanup():
+    mod, PluginCls, _FakeEvent, _FakeMSH = _load_plugin_class()
+    plugin = PluginCls()
+    # 验证 init_plugin 自动清理旧版废弃键 download_progress_tracker
+    plugin.save_data("download_progress_tracker", {"old": 1})
+    plugin.init_plugin(
+        {
+            "enabled": True,
+            "enable_subscribe_prerule": True,
+            "enable_smart_sub_rules": True,
+            "enable_pt_probe_for_llm": True,
+            "enable_variety_guard": True,
+            "enable_llm": True,
+            "notify": False,
+        }
+    )
+    assert plugin.get_data("download_progress_tracker") is None
+
+    # 1) 剧集 S02：站内已全部采用标准 S02 命名且有健康 4K 做种 -> 大模型跳过识别词，仅预填 4K
+    sub_tv = {
+        "id": 910,
+        "name": "测试大剧",
+        "type": "电视剧",
+        "season": 2,
+        "state": "R",
+        "resolution": "",
+        "effect": "",
+        "exclude": "",
+        "media_source": "themoviedb",
+        "media_id": "55501",
+        "total_episode": 12,
+        "lack_episode": 12,
+    }
+    pt_tv_4k = [
+        {"title": "Test.Show.S02E01.2026.2160p.WEB-DL.H265-ADWeb", "subtitle": "测试大剧 第二季", "site": "AD", "seeders": 30, "season": 2},
+        {"title": "Test.Show.S02E02.2026.2160p.WEB-DL.H265-ADWeb", "subtitle": "测试大剧 第二季", "site": "AD", "seeders": 22, "season": 2},
+    ]
+    written_fields: dict = {}
+
+    def _fake_upd_fields(sid, updates, **kw):
+        written_fields[sid] = (dict(updates), dict(kw))
+        return True
+
+    llm_tv_reply = json.dumps(
+        {
+            "rules": [],
+            "skip_reason": "站内种子已全部标准标注 S02，无需写识别词",
+            "sub_fields": {"resolution": "4K|2160p|x2160", "effect": "", "reason": "站内已有稳定 4K 做种"},
+        }
+    )
+    with (
+        patch.object(plugin, "_get_tmdb_seasons_cached", return_value=[guard_rules.TmdbSeasonInfo(season_number=2, episode_count=12, air_year=2026)]),
+        patch.object(plugin, "_fetch_tmdb_tv_info", return_value={"name": "测试大剧", "genres": [{"id": 18}]}),
+        patch.object(plugin, "_read_custom_identifiers", return_value=([], False)),
+        patch.object(plugin, "_write_custom_identifiers") as mock_wci,
+        patch.object(plugin, "_collect_regression_filenames", return_value=[]),
+        patch.object(plugin, "_probe_pt_torrents_cached", return_value=(pt_tv_4k, True)),
+        patch.object(plugin, "_call_llm_sync", return_value=llm_tv_reply),
+        patch.object(plugin, "_update_subscription_fields", side_effect=_fake_upd_fields),
+    ):
+        res_tv = plugin.preprovision_subscription(sub_tv)
+    assert res_tv["updated"] is True
+    assert res_tv["added"] == []
+    assert res_tv["field_updates"] == {"resolution": guard_rules.CANONICAL_RESOLUTION_4K}
+    mock_wci.assert_not_called()
+    assert 910 in written_fields
+    assert written_fields[910][0] == {"resolution": guard_rules.CANONICAL_RESOLUTION_4K}
+    assert len(plugin.get_data("sub_field_ledger") or []) == 1
+
+    # 2) 电影订阅：站内 4K 为 0 做种仅 1080p 有种 -> 即使大模型误提 4K，确定性校验也必须拒绝
+    sub_movie = {
+        "id": 911,
+        "name": "无4K电影",
+        "type": "电影",
+        "state": "R",
+        "resolution": "",
+        "effect": "",
+        "media_source": "themoviedb",
+        "media_id": "55502",
+    }
+    pt_movie_no_4k = [
+        {"title": "No4K.Movie.2025.2160p.WEB-DL-CHD", "subtitle": "4K", "site": "CHD", "seeders": 0},
+        {"title": "No4K.Movie.2025.1080p.BluRay-WiKi", "subtitle": "1080p", "site": "MTeam", "seeders": 15},
+    ]
+    with (
+        patch.object(plugin, "_probe_pt_torrents_cached", return_value=(pt_movie_no_4k, True)),
+        patch.object(
+            plugin,
+            "_call_llm_sync",
+            return_value=json.dumps({"rules": [], "sub_fields": {"resolution": "4K|2160p|x2160"}}),
+        ),
+        patch.object(plugin, "_update_subscription_fields") as mock_upd_mv,
+    ):
+        res_mv = plugin.preprovision_subscription(sub_movie)
+    assert res_mv["updated"] is False
+    mock_upd_mv.assert_not_called()
+
+    # 3) 综艺订阅：大模型决定 apply_variety_exclude=False 时不写入排除词
+    sub_var = {
+        "id": 912,
+        "name": "特别观察室",
+        "type": "电视剧",
+        "season": 1,
+        "state": "R",
+        "resolution": "1080[pi]|x1080",
+        "effect": "HDR",
+        "exclude": "",
+        "media_source": "themoviedb",
+        "media_id": "55503",
+        "total_episode": 10,
+        "lack_episode": 5,
+    }
+    with (
+        patch.object(plugin, "_get_tmdb_seasons_cached", return_value=[guard_rules.TmdbSeasonInfo(season_number=1, episode_count=10, air_year=2026)]),
+        patch.object(plugin, "_fetch_tmdb_tv_info", return_value={"name": "特别观察室", "genres": [{"id": 10764}]}),
+        patch.object(plugin, "_read_custom_identifiers", return_value=([], False)),
+        patch.object(plugin, "_collect_regression_filenames", return_value=[]),
+        patch.object(plugin, "_get_default_subscribe_exclude", return_value=""),
+        patch.object(plugin, "_probe_pt_torrents_cached", return_value=([], True)),
+        patch.object(
+            plugin,
+            "_call_llm_sync",
+            return_value=json.dumps({"rules": [], "sub_fields": {"apply_variety_exclude": False, "reason": "该节目正片自带特辑字样，暂不加排除词"}}),
+        ),
+        patch.object(plugin, "_update_subscribe_exclude") as mock_upd_var,
+    ):
+        res_var = plugin.preprovision_subscription(sub_var)
+    assert res_var["updated"] is False
+    assert not res_var.get("variety_exclude_applied")
+    mock_upd_var.assert_not_called()
+
+
+def test_v250_unblock_subscriptions_e2e_and_fastapi_endpoints():
+    mod, PluginCls, _FakeEvent, _FakeMSH = _load_plugin_class()
+    plugin = PluginCls()
+    plugin.init_plugin(
+        {
+            "enabled": True,
+            "enable_llm": True,
+            "enable_pt_probe_for_llm": True,
+            "auto_unblock_subs": True,
+            "auto_apply_rules": True,
+            "notify": True,
+        }
+    )
+
+    # 场景 1：#788 还有明天 锁 4K，站内 4K 全 0 做种而 1080p 有 20 做种 -> 自动清空 resolution、记录快照、触发重搜并通知
+    live_subs = {
+        788: {
+            "id": 788,
+            "name": "还有明天",
+            "year": "2023",
+            "type": "电影",
+            "state": "R",
+            "resolution": "4K|2160p|x2160",
+            "effect": "",
+            "include": "",
+            "exclude": "",
+            "media_source": "themoviedb",
+            "media_id": "1160878",
+            "date": "2026-12-20 00:00:00",
+            "last_update": "2026-12-20 00:00:00",
+        }
+    }
+    pt_788 = [
+        {"title": "There.Is.Still.Tomorrow.2023.2160p.WEB-DL-CHDWEB", "subtitle": "4K", "site": "CHD", "seeders": 0},
+        {"title": "There.Is.Still.Tomorrow.2023.1080p.BluRay-WiKi", "subtitle": "1080p", "site": "MTeam", "seeders": 20},
+    ]
+
+    def _fake_upd_fields(sid, updates, *, expected_current=None, check_expected=False):
+        s = live_subs.get(sid)
+        if not s:
+            return False
+        if check_expected and expected_current:
+            for k, exp_v in expected_current.items():
+                if str(s.get(k) or "").strip() != str(exp_v or "").strip():
+                    return False
+        for k, v in updates.items():
+            s[k] = v or ""
+        return True
+
+    researched_ids = []
+    llm_unblock_reply = json.dumps(
+        {
+            "action": "adjust_sub_fields",
+            "confidence": "high",
+            "clear_fields": ["resolution"],
+            "set_fields": {},
+            "trigger_research": True,
+            "reason": "站内 4K 全 0 做种，放开分辨率即可命中 1080p 有种资源",
+        }
+    )
+
+    with (
+        patch.object(plugin, "_load_active_subscriptions", side_effect=lambda: [dict(v) for v in live_subs.values()]),
+        patch.object(plugin, "_get_subscription_by_id", side_effect=lambda sid: dict(live_subs[sid]) if sid in live_subs else None),
+        patch.object(plugin, "_probe_pt_torrents_cached", return_value=(pt_788, True)),
+        patch.object(plugin, "_call_llm_sync", return_value=llm_unblock_reply),
+        patch.object(plugin, "_update_subscription_fields", side_effect=_fake_upd_fields),
+        patch.object(plugin, "_trigger_sub_research_bg", side_effect=lambda sid, st="R": (researched_ids.append((sid, st)) or True)),
+    ):
+        res_u = plugin.diagnose_and_unblock_subscriptions(trigger="manual")
+        assert res_u["success"] is True
+        assert len(res_u["unblocked"]) == 1
+        assert live_subs[788]["resolution"] == ""
+        assert researched_ids == [(788, "R")]
+        assert len(plugin.sent_messages) == 1
+        assert "还有明天" in plugin.sent_messages[0]["text"]
+
+        # 详情页渲染排查按钮与条件调整记录表，且仅用语义主题色
+        page = plugin.get_page()
+        page_json = json.dumps(page, ensure_ascii=False)
+        assert "排查受阻订阅" in page_json
+        assert "订阅条件智能调整" in page_json
+        assert "一键还原" in page_json
+
+        # 场景 2：FastAPI TestClient 鉴权、严格三键信封与一键还原 + 防覆盖 + 幂等
+        app = FastAPI()
+        for r in plugin.get_api():
+            app.add_api_route(r["path"], r["endpoint"], methods=r["methods"], dependencies=r["dependencies"])
+        client = TestClient(app)
+
+        non_admin_user = SimpleNamespace(super_user=False)
+        admin_user = SimpleNamespace(super_user=True)
+
+        with patch.object(mod, "_import_host_security", return_value=lambda **_kw: non_admin_user):
+            resp_403 = client.post("/unblock_subs_now", json={})
+            assert resp_403.status_code == 403
+            resp_403_rb = client.post("/rollback_sub_fields", json={"sub_id": 788})
+            assert resp_403_rb.status_code == 403
+
+        with patch.object(mod, "_import_host_security", return_value=lambda **_kw: admin_user):
+            # 手动改了 resolution -> 拒绝覆盖用户手写值
+            live_subs[788]["resolution"] = "1080[pi]|x1080"
+            resp_conflict = client.post("/rollback_sub_fields", json={"sub_id": 788})
+            assert resp_conflict.status_code == 200
+            body_c = resp_conflict.json()
+            assert set(body_c.keys()) == {"success", "message", "data"}
+            assert body_c["success"] is False
+            assert "手动修改" in body_c["message"]
+
+            # 恢复成插件改后的空值 -> 一键还原成功并恢复 4K
+            live_subs[788]["resolution"] = ""
+            resp_rb = client.post("/rollback_sub_fields", json={"sub_id": 788})
+            assert resp_rb.status_code == 200
+            body_rb = resp_rb.json()
+            assert set(body_rb.keys()) == {"success", "message", "data"}
+            assert body_rb["success"] is True
+            assert live_subs[788]["resolution"] == "4K|2160p|x2160"
+
+            # 再次点击一键还原 -> 幂等返回成功
+            resp_rb2 = client.post("/rollback_sub_fields", json={"sub_id": 788})
+            assert resp_rb2.json()["success"] is True
+            assert resp_rb2.json()["data"]["already_rolled_back"] is True
+
+            # 还原后非 force 排查应跳过该用户手动还原过的订阅
+            resp_unblock_skip = client.post("/unblock_subs_now", json={})
+            body_skip = resp_unblock_skip.json()
+            assert set(body_skip.keys()) == {"success", "message", "data"}
+            assert body_skip["success"] is True
+            assert body_skip["data"]["checked"] == 0
+
+    # 场景 3：rollback_managed_rule 仅撤回真实托管规则，忽略大模型编造的非托管规则
+    plugin.save_data("sub_unblock_cooldowns", {})
+    plugin.save_data("sub_field_ledger", [])
+    managed_bad = r"测试剧2(?=.*2026) => 测试剧.S02"
+    plugin.save_data("sub_rule_ledger", [{"sub_id": 799, "title": "测试剧", "season": 2, "tmdb_id": 88801, "rules": [managed_bad], "status": "applied"}])
+    stored_ci = ["# user rule", "User.Show => User.Show.S01", "# [LibraryGuard-Sub #799] 测试剧 S02 (2026-12-20)", managed_bad]
+    sub_tv_rb = {
+        "id": 799,
+        "name": "测试剧",
+        "type": "电视剧",
+        "season": 2,
+        "state": "R",
+        "lack_episode": 6,
+        "media_source": "themoviedb",
+        "media_id": "88801",
+        "date": "2026-12-01 00:00:00",
+        "last_update": "2026-12-01 00:00:00",
+    }
+    written_ci: list = []
+    with (
+        patch.object(plugin, "_load_active_subscriptions", return_value=[sub_tv_rb]),
+        patch.object(plugin, "_probe_pt_torrents_cached", return_value=([{"title": "测试剧2.2026.E01", "seeders": 10}], True)),
+        patch.object(plugin, "_get_tmdb_seasons_cached", return_value=[guard_rules.TmdbSeasonInfo(season_number=2, episode_count=10, air_year=2026)]),
+        patch.object(plugin, "_get_tmdb_episodes_cached", return_value=[]),
+        patch.object(plugin, "_is_variety_tmdb_cached", return_value=False),
+        patch.object(plugin, "_read_custom_identifiers", return_value=(stored_ci, False)),
+        patch.object(plugin, "_write_custom_identifiers", side_effect=lambda rules, **_kw: written_ci.append(list(rules))),
+        patch.object(plugin, "_trigger_sub_research_bg", return_value=True),
+        patch.object(
+            plugin,
+            "_call_llm_sync",
+            return_value=json.dumps(
+                {
+                    "action": "rollback_managed_rule",
+                    "confidence": "high",
+                    "rollback_rules": ["User.Show => User.Show.S01", managed_bad],
+                    "trigger_research": True,
+                    "reason": "托管规则误改季号",
+                }
+            ),
+        ),
+    ):
+        r_rbm = plugin.diagnose_and_unblock_subscriptions(trigger="manual")
+    assert r_rbm["success"] is True
+    assert len(r_rbm["unblocked"]) == 1
+    assert written_ci and "User.Show => User.Show.S01" in written_ci[0]
+    assert managed_bad not in written_ci[0]
+
+    # 场景 4：中置信度建议落入 unblock_suggestions 且支持 api_dismiss_finding，且连续 2 次大模型异常短路
+    plugin.save_data("sub_unblock_cooldowns", {})
+    sub_s1 = dict(sub_tv_rb, id=801, name="中置信订阅", season=1)
+    sub_s2 = dict(sub_tv_rb, id=802, name="异常订阅1")
+    sub_s3 = dict(sub_tv_rb, id=803, name="异常订阅2")
+    sub_s4 = dict(sub_tv_rb, id=804, name="短路后不调")
+    with (
+        patch.object(plugin, "_load_active_subscriptions", return_value=[sub_s1]),
+        patch.object(plugin, "_probe_pt_torrents_cached", return_value=(pt_788, True)),
+        patch.object(plugin, "_get_tmdb_seasons_cached", return_value=[]),
+        patch.object(plugin, "_get_tmdb_episodes_cached", return_value=[]),
+        patch.object(plugin, "_is_variety_tmdb_cached", return_value=False),
+        patch.object(plugin, "_get_tmdb_en_title_cached", return_value=""),
+        patch.object(
+            plugin,
+            "_call_llm_sync",
+            return_value=json.dumps(
+                {
+                    "action": "adjust_sub_fields",
+                    "confidence": "medium",
+                    "clear_fields": ["resolution"],
+                    "reason": "不确定是否应松绑",
+                }
+            ),
+        ),
+    ):
+        sub_s1["resolution"] = "4K|2160p|x2160"
+        r_med = plugin.diagnose_and_unblock_subscriptions(trigger="manual")
+    assert r_med["success"] is True and len(r_med["suggestions"]) == 1
+    sug_id = r_med["suggestions"][0]["id"]
+    d_res = plugin.api_dismiss_finding(payload={"id": sug_id})
+    assert d_res["success"] is True
+    assert plugin.get_data("unblock_suggestions") == []
+
+    plugin.save_data("sub_unblock_cooldowns", {})
+    err_calls = []
+
+    def _boom(*_a, **_kw):
+        err_calls.append(1)
+        raise RuntimeError("llm down")
+
+    with (
+        patch.object(plugin, "_load_active_subscriptions", return_value=[sub_s2, sub_s3, sub_s4]),
+        patch.object(plugin, "_probe_pt_torrents_cached", return_value=(pt_788, True)),
+        patch.object(plugin, "_get_tmdb_seasons_cached", return_value=[]),
+        patch.object(plugin, "_get_tmdb_episodes_cached", return_value=[]),
+        patch.object(plugin, "_is_variety_tmdb_cached", return_value=False),
+        patch.object(plugin, "_call_llm_sync", side_effect=_boom),
+    ):
+        r_halt = plugin.diagnose_and_unblock_subscriptions(trigger="manual")
+    assert r_halt["success"] is False
+    assert len(err_calls) == 2  # 第 3 条被短路跳过
+
+
+def test_v250_cold_audit_regressions():
+    """v2.5.0 冷审全部 11 项问题回归测试（洗版保护、过滤语义对齐、站点/季探测、综艺撤回持久化、时戳切片、合并季年份、竞态与覆盖状态）。"""
+    mod, PluginCls, _FakeEvent, _FakeMSH = _load_plugin_class()
+    plugin = PluginCls()
+    plugin.init_plugin(
+        {
+            "enabled": True,
+            "enable_subscribe_prerule": True,
+            "enable_smart_sub_rules": True,
+            "enable_pt_probe_for_llm": True,
+            "enable_variety_guard": True,
+            "auto_unblock_subs": True,
+            "auto_apply_rules": True,
+            "enable_llm": True,
+            "notify": False,
+        }
+    )
+
+    # #1: 洗版订阅（电影洗版、整季洗版、已下低清待洗的分集洗版）与非影视订阅（音乐）绝不被选为受阻订阅
+    now_ts = time.time()
+    wash_subs = [
+        {"id": 101, "name": "洗版电影", "type": "电影", "state": "R", "tmdb_id": 1001, "best_version": True, "resolution": "4K|2160p|x2160", "date": "2026-01-01 00:00:00"},
+        {"id": 102, "name": "整季洗版剧", "type": "电视剧", "season": 1, "state": "R", "tmdb_id": 1002, "best_version": True, "best_version_full": True, "lack_episode": 10, "resolution": "4K|2160p|x2160", "date": "2026-01-01 00:00:00"},
+        {"id": 103, "name": "分集洗版已齐待洗", "type": "电视剧", "season": 1, "state": "R", "tmdb_id": 1003, "best_version": True, "best_version_full": False, "total_episode": 2, "lack_episode": 2, "episode_priority": {"1": 50, "2": 50}, "resolution": "4K|2160p|x2160", "date": "2026-01-01 00:00:00"},
+        {"id": 104, "name": "分集洗版真缺集", "type": "电视剧", "season": 1, "state": "R", "tmdb_id": 1004, "best_version": True, "best_version_full": False, "total_episode": 4, "lack_episode": 3, "episode_priority": {"1": 50}, "resolution": "4K|2160p|x2160", "date": "2026-01-01 00:00:00"},
+        {"id": 105, "name": "音乐专辑", "type": "音乐", "state": "R", "tmdb_id": 1005, "date": "2026-01-01 00:00:00"},
+    ]
+    picked = guard_rules.select_blocked_subscription_candidates(wash_subs, now_ts=now_ts)
+    assert [x["id"] for x in picked] == [104]
+
+    # #2: evaluate_sub_filter_blocks 完整支持 labels + volume_factor、特效词边界放宽、quality 短标签展开及 SubscribeDefaultParams 继承
+    pt_rich = [
+        {
+            "title": "Demo.Movie.2025.1080p.WEB-DL.HEVC-HDR-WiKi",
+            "subtitle": "演示影片",
+            "site": "MTeam",
+            "seeders": 12,
+            "labels": ["中字"],
+            "volume_factor": "2X免费",
+        }
+    ]
+    ev_rich = guard_rules.evaluate_sub_filter_blocks(
+        {"include": "免费", "quality": "WEB-DL", "effect": r"[\s.]+HDR[\s.]+|HDR10|HDR10\+"},
+        pt_rich,
+    )
+    assert ev_rich["passed_seeded"] == 1
+    assert ev_rich["blocked_by_field"] == {}
+
+    # 若全局默认参数本身就锁了 4K，清空订阅级 resolution 不会提升实际放行有种数 -> 拒绝无效改写
+    upd_inherit, rej_inherit = guard_rules.validate_sub_field_updates(
+        {"resolution": "4K|2160p|x2160"},
+        clear_fields=["resolution"],
+        pt_items=pt_rich,
+        mode="unblock",
+        default_params={"resolution": "4K|2160p|x2160"},
+    )
+    assert upd_inherit == {}
+    assert any("未提升" in r for r in rej_inherit)
+
+    # #3: 按目标季统计有种计数（S01 有 4K，S02 仅 1080p）不跨季误锁 S02 为 4K
+    pt_mixed_seasons = [
+        {"title": "Multi.Show.S01E01.2160p.WEB-DL-ADWeb", "seeders": 25, "season": 1},
+        {"title": "Multi.Show.S02E01.1080p.WEB-DL-ADWeb", "seeders": 18, "season": 2},
+    ]
+    sum_s2 = guard_rules.summarize_pt_torrents(pt_mixed_seasons, target_season=2)
+    assert sum_s2["seeded_total"] == 1
+    assert sum_s2["seeded_all_seasons_total"] == 2
+    assert sum_s2["seeded_4k_count"] == 0
+    assert sum_s2["seeded_1080p_count"] == 1
+
+    # #4: 综艺 apply_variety_exclude=False 跨轮持久化不被模板回填；手动撤回综艺排除词后不重写；自定义 exclude 合并 default_ex
+    sub_v_dec = {
+        "id": 920,
+        "name": "观察综艺",
+        "type": "电视剧",
+        "season": 1,
+        "state": "R",
+        "resolution": "1080[pi]|x1080",
+        "effect": "HDR",
+        "exclude": "",
+        "media_source": "themoviedb",
+        "media_id": "66601",
+        "total_episode": 8,
+        "lack_episode": 4,
+    }
+    with (
+        patch.object(plugin, "_get_tmdb_seasons_cached", return_value=[guard_rules.TmdbSeasonInfo(season_number=1, episode_count=8, air_year=2026)]),
+        patch.object(plugin, "_fetch_tmdb_tv_info", return_value={"name": "观察综艺", "genres": [{"id": 10764}]}),
+        patch.object(plugin, "_read_custom_identifiers", return_value=([], False)),
+        patch.object(plugin, "_collect_regression_filenames", return_value=[]),
+        patch.object(plugin, "_get_default_subscribe_params", return_value={"exclude": "CAM"}),
+        patch.object(plugin, "_get_default_subscribe_exclude", return_value="CAM"),
+        patch.object(plugin, "_probe_pt_torrents_cached", return_value=([], True)),
+        patch.object(plugin, "_call_llm_sync", return_value=json.dumps({"rules": [], "sub_fields": {"apply_variety_exclude": False}})) as mock_llm_v,
+        patch.object(plugin, "_update_subscribe_exclude") as mock_upd_v,
+    ):
+        r1 = plugin.preprovision_subscription(sub_v_dec)
+        r2 = plugin.preprovision_subscription(sub_v_dec)
+    assert r1["updated"] is False and r2["updated"] is False
+    mock_upd_v.assert_not_called()
+    assert mock_llm_v.call_count == 1  # 第 2 轮直接跳过，既不回退模板也不重复调大模型
+
+    # 自定义 exclude 自动合并 default_ex
+    sub_v_custom = dict(sub_v_dec, id=921, media_id="66602")
+    written_ex = {}
+    with (
+        patch.object(plugin, "_get_tmdb_seasons_cached", return_value=[guard_rules.TmdbSeasonInfo(season_number=1, episode_count=8, air_year=2026)]),
+        patch.object(plugin, "_fetch_tmdb_tv_info", return_value={"name": "观察综艺2", "genres": [{"id": 10764}]}),
+        patch.object(plugin, "_read_custom_identifiers", return_value=([], False)),
+        patch.object(plugin, "_collect_regression_filenames", return_value=[]),
+        patch.object(plugin, "_get_default_subscribe_params", return_value={"exclude": "CAM"}),
+        patch.object(plugin, "_get_default_subscribe_exclude", return_value="CAM"),
+        patch.object(plugin, "_probe_pt_torrents_cached", return_value=([{"title": "观察综艺2.S01E01.1080p", "seeders": 10, "season": 1}], True)),
+        patch.object(plugin, "_call_llm_sync", return_value=json.dumps({"rules": [], "sub_fields": {"apply_variety_exclude": True, "exclude": "纯享|花絮"}})),
+        patch.object(plugin, "_update_subscribe_exclude", side_effect=lambda sid, val, **kw: (written_ex.__setitem__(sid, val) or True)),
+    ):
+        r_cust = plugin.preprovision_subscription(sub_v_custom)
+    assert r_cust["variety_exclude_applied"] is True
+    assert "CAM" in written_ex[921] and "纯享|花絮" in written_ex[921]
+
+    # 手动撤回后不再重写
+    plugin.save_data("sub_variety_ledger", [{"sub_id": 922, "status": "rolled_back"}])
+    sub_v_rb = dict(sub_v_dec, id=922, media_id="66603")
+    with (
+        patch.object(plugin, "_get_tmdb_seasons_cached", return_value=[guard_rules.TmdbSeasonInfo(season_number=1, episode_count=8, air_year=2026)]),
+        patch.object(plugin, "_fetch_tmdb_tv_info", return_value={"name": "观察综艺3", "genres": [{"id": 10764}]}),
+        patch.object(plugin, "_read_custom_identifiers", return_value=([], False)),
+        patch.object(plugin, "_collect_regression_filenames", return_value=[]),
+        patch.object(plugin, "_get_default_subscribe_params", return_value={}),
+        patch.object(plugin, "_update_subscribe_exclude") as mock_upd_rb,
+    ):
+        plugin.preprovision_subscription(sub_v_rb)
+    mock_upd_rb.assert_not_called()
+
+    # #5: 0 有种时严格拒绝预配 1080p / 720p / Atmos；UHD/HLG 不误计入标准 4K/HDR
+    dead_only = [{"title": "Only.UHD.HLG.2026.x265-Grp", "seeders": 0}]
+    upd_dead, _ = guard_rules.validate_sub_field_updates(
+        {"resolution": "", "effect": ""},
+        set_fields={"resolution": "1080p", "effect": "Atmos"},
+        pt_items=dead_only,
+        mode="preprovision",
+    )
+    assert upd_dead == {}
+    sum_uhd = guard_rules.summarize_pt_torrents([{"title": "Only.UHD.HLG.2026.x265-Grp", "seeders": 10}])
+    assert sum_uhd["seeded_4k_count"] == 0 and sum_uhd["seeded_hdr_count"] == 0
+
+    # #6: _parse_sub_timestamp 兼容带时区后缀的常见时间戳格式（修复原 len(fmt) 截断 2 字符 bug）
+    ts_cst = guard_rules._parse_sub_timestamp("2026-04-01 12:34:56 CST")
+    assert ts_cst is not None and ts_cst > 0
+
+    # #7: add_identifier_rule 在 TMDB 分季为空时安全跳过，且合并季第二篇章接受 cour_year (2026) 年份锁定
+    plugin.save_data("sub_unblock_cooldowns", {})
+    sub_cour = {
+        "id": 930,
+        "name": "葬送的芙莉莲",
+        "type": "电视剧",
+        "season": 1,
+        "state": "R",
+        "lack_episode": 5,
+        "media_source": "themoviedb",
+        "media_id": "209867",
+        "date": "2026-01-01 00:00:00",
+        "last_update": "2026-01-01 00:00:00",
+    }
+    cour_rule = r"Sousou\.no\.Frieren\.S02E(?=.*2026)(?=.*ADWeb) => Sousou.no.Frieren.S01E && S01E <> 2026 >> EP+28"
+    s1_cour_eps = [
+        guard_rules.TmdbEpisodeInfo(episode_number=28, air_date="2024-03-22"),
+        guard_rules.TmdbEpisodeInfo(episode_number=29, air_date="2026-01-16"),
+    ]
+    written_cour: list = []
+    with (
+        patch.object(plugin, "_load_active_subscriptions", return_value=[sub_cour]),
+        patch.object(plugin, "_probe_pt_torrents_cached", return_value=([{"title": "Sousou.no.Frieren.S02E01.2026.2160p-ADWeb", "seeders": 20, "season": 2}], True)),
+        patch.object(plugin, "_get_tmdb_seasons_cached", return_value=[guard_rules.TmdbSeasonInfo(season_number=1, episode_count=38, air_year=2023)]),
+        patch.object(plugin, "_get_tmdb_episodes_cached", return_value=s1_cour_eps),
+        patch.object(plugin, "_is_variety_tmdb_cached", return_value=False),
+        patch.object(plugin, "_get_tmdb_en_title_cached", return_value="Frieren"),
+        patch.object(plugin, "_get_default_subscribe_params", return_value={}),
+        patch.object(plugin, "_collect_regression_filenames", return_value=[]),
+        patch.object(plugin, "_read_custom_identifiers", return_value=([], False)),
+        patch.object(plugin, "_write_custom_identifiers", side_effect=lambda rules, **_kw: written_cour.append(list(rules))),
+        patch.object(plugin, "_trigger_sub_research_bg", return_value=True),
+        patch.object(
+            plugin,
+            "_call_llm_sync",
+            return_value=json.dumps(
+                {
+                    "action": "add_identifier_rule",
+                    "confidence": "high",
+                    "proposed_rule": cour_rule,
+                    "positive_samples": ["Sousou.no.Frieren.S02E01.2026.2160p-ADWeb.mkv"],
+                    "trigger_research": True,
+                    "reason": "合并季第二篇章需偏移28集",
+                }
+            ),
+        ),
+    ):
+        r_cour = plugin.diagnose_and_unblock_subscriptions(trigger="manual")
+    assert r_cour["success"] is True
+    assert len(r_cour["unblocked"]) == 1
+    assert written_cour and cour_rule in written_cour[0]
+
+    # #8: 排查中途发生短路时，未排查订阅的既有 unblock_suggestions 不被清空
+    plugin.save_data("sub_unblock_cooldowns", {})
+    plugin.save_data("unblock_suggestions", [{"id": "keep_me", "sub_id": 942, "title": "未排查订阅", "summary": "保留"}])
+    s_err1 = dict(sub_cour, id=940, name="错1")
+    s_err2 = dict(sub_cour, id=941, name="错2")
+    s_keep = dict(sub_cour, id=942, name="未排查订阅")
+    with (
+        patch.object(plugin, "_load_active_subscriptions", return_value=[s_err1, s_err2, s_keep]),
+        patch.object(plugin, "_probe_pt_torrents_cached", return_value=([{"title": "a.1080p", "seeders": 5, "season": 1}], True)),
+        patch.object(plugin, "_get_tmdb_seasons_cached", return_value=[]),
+        patch.object(plugin, "_get_tmdb_episodes_cached", return_value=[]),
+        patch.object(plugin, "_is_variety_tmdb_cached", return_value=False),
+        patch.object(plugin, "_get_default_subscribe_params", return_value={}),
+        patch.object(plugin, "_call_llm_sync", side_effect=RuntimeError("boom")),
+    ):
+        plugin.diagnose_and_unblock_subscriptions(trigger="manual")
+    kept_sugs = plugin.get_data("unblock_suggestions") or []
+    assert any(x.get("id") == "keep_me" for x in kept_sugs)
+
+    # #9: _record_sub_field_ledger 将同订阅同字段旧记录标为 superseded（详情页显示「已覆盖」且不再展示冲突还原按钮）
+    plugin.save_data("sub_field_ledger", [])
+    eid1 = plugin._record_sub_field_ledger(
+        sub_id=950, title="覆盖测试", media_type="movie", season=None, tmdb_id=1,
+        source="preprovision", previous_fields={"resolution": ""}, applied_fields={"resolution": "4K|2160p|x2160"},
+    )
+    eid2 = plugin._record_sub_field_ledger(
+        sub_id=950, title="覆盖测试", media_type="movie", season=None, tmdb_id=1,
+        source="auto_unblock", previous_fields={"resolution": "4K|2160p|x2160"}, applied_fields={"resolution": ""},
+    )
+    ledger_950 = plugin.get_data("sub_field_ledger") or []
+    st_by_id = {x["id"]: x["status"] for x in ledger_950}
+    assert st_by_id[eid2] == "applied"
+    assert st_by_id[eid1] == "superseded"
+    page_txt = json.dumps(plugin.get_page(), ensure_ascii=False)
+    assert "已覆盖" in page_txt
 
 
 

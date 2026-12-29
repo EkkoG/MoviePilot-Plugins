@@ -404,6 +404,9 @@ class GuardConfig:
     enable_transfer_guard: bool = True
     enable_overwrite_guard: bool = True
     enable_subscribe_prerule: bool = True
+    enable_smart_sub_rules: bool = True
+    auto_unblock_subs: bool = True
+    enable_pt_probe_for_llm: bool = True
     enable_variety_guard: bool = True
     enable_variety_learning: bool = True
     auto_pause_mismatch: bool = True
@@ -2912,3 +2915,688 @@ def audit_subscriptions(
                 )
 
     return findings
+
+
+# ------------------------------------------------------------------
+# 8. PT 站内真实资源分析、规范化订阅规则校验与受阻订阅候选筛选（v2.5.0）
+# ------------------------------------------------------------------
+
+CANONICAL_RESOLUTION_4K = "4K|2160p|x2160"
+CANONICAL_RESOLUTION_1080P = "1080[pi]|x1080"
+CANONICAL_RESOLUTION_720P = "720[pi]|x720"
+
+CANONICAL_EFFECT_DV = r"Dolby[\s.]+Vision|DOVI|[\s.]+DV[\s.]+"
+CANONICAL_EFFECT_ATMOS = r"Dolby[\s.]*\+?Atmos|Atmos"
+CANONICAL_EFFECT_HDR = r"[\s.]+HDR[\s.]+|HDR10|HDR10\+"
+CANONICAL_EFFECT_SDR = r"[\s.]+SDR[\s.]+"
+
+_RESOLUTION_ALIAS_MAP: Dict[str, str] = {
+    "": "",
+    "all": "",
+    "any": "",
+    "不限": "",
+    "全部": "",
+    "4k": CANONICAL_RESOLUTION_4K,
+    "2160p": CANONICAL_RESOLUTION_4K,
+    "uhd": CANONICAL_RESOLUTION_4K,
+    CANONICAL_RESOLUTION_4K.lower(): CANONICAL_RESOLUTION_4K,
+    "1080p": CANONICAL_RESOLUTION_1080P,
+    "1080i": CANONICAL_RESOLUTION_1080P,
+    "1080": CANONICAL_RESOLUTION_1080P,
+    CANONICAL_RESOLUTION_1080P.lower(): CANONICAL_RESOLUTION_1080P,
+    "720p": CANONICAL_RESOLUTION_720P,
+    "720": CANONICAL_RESOLUTION_720P,
+    CANONICAL_RESOLUTION_720P.lower(): CANONICAL_RESOLUTION_720P,
+}
+
+_EFFECT_ALIAS_MAP: Dict[str, str] = {
+    "": "",
+    "all": "",
+    "any": "",
+    "不限": "",
+    "全部": "",
+    "dv": CANONICAL_EFFECT_DV,
+    "dovi": CANONICAL_EFFECT_DV,
+    "dolby vision": CANONICAL_EFFECT_DV,
+    "杜比视界": CANONICAL_EFFECT_DV,
+    CANONICAL_EFFECT_DV.lower(): CANONICAL_EFFECT_DV,
+    "atmos": CANONICAL_EFFECT_ATMOS,
+    "dolby atmos": CANONICAL_EFFECT_ATMOS,
+    "杜比全景声": CANONICAL_EFFECT_ATMOS,
+    CANONICAL_EFFECT_ATMOS.lower(): CANONICAL_EFFECT_ATMOS,
+    "hdr": CANONICAL_EFFECT_HDR,
+    "hdr10": CANONICAL_EFFECT_HDR,
+    "hdr10+": CANONICAL_EFFECT_HDR,
+    CANONICAL_EFFECT_HDR.lower(): CANONICAL_EFFECT_HDR,
+    "sdr": CANONICAL_EFFECT_SDR,
+    CANONICAL_EFFECT_SDR.lower(): CANONICAL_EFFECT_SDR,
+}
+
+_RE_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]+")
+_ALLOWED_CLEAR_SUB_FIELDS = frozenset({"resolution", "effect", "include", "exclude"})
+_ALLOWED_SET_SUB_FIELDS = frozenset({"resolution", "effect", "exclude"})
+
+# 与 MoviePilot app/domain/torrent.py 对齐的运行期短标签与边界放宽映射（纯 Python 兜底）
+_MP_QUALITY_ALIASES: Dict[str, str] = {
+    "蓝光原盘": "Blu-?Ray.+VC-?1|Blu-?Ray.+AVC|UHD.+blu-?ray.+HEVC|MiniBD",
+    "藍光原盤": "Blu-?Ray.+VC-?1|Blu-?Ray.+AVC|UHD.+blu-?ray.+HEVC|MiniBD",
+    "blu-ray original": "Blu-?Ray.+VC-?1|Blu-?Ray.+AVC|UHD.+blu-?ray.+HEVC|MiniBD",
+    "bluray original": "Blu-?Ray.+VC-?1|Blu-?Ray.+AVC|UHD.+blu-?ray.+HEVC|MiniBD",
+    "remux": "Remux",
+    "bluray": "Blu-?Ray",
+    "blu-ray": "Blu-?Ray",
+    "uhd": "UHD|UltraHD",
+    "web-dl": "WEB-?DL|WEB-?RIP",
+    "webdl": "WEB-?DL|WEB-?RIP",
+    "hdtv": "HDTV",
+    "h265": "[Hx].?265|HEVC",
+    "h.265": "[Hx].?265|HEVC",
+    "hevc": "[Hx].?265|HEVC",
+    "h264": "[Hx].?264|AVC",
+    "h.264": "[Hx].?264|AVC",
+    "avc": "[Hx].?264|AVC",
+}
+_MP_RUNTIME_EFFECT_OVERRIDES: Dict[str, str] = {
+    CANONICAL_EFFECT_DV: r"Dolby[\s.]+Vision|DOVI|(?<![A-Za-z0-9])DV(?![A-Za-z0-9])",
+    CANONICAL_EFFECT_HDR: r"(?<![A-Za-z0-9])HDR(?![A-Za-z0-9])|HDR10|HDR10\+",
+    CANONICAL_EFFECT_SDR: r"(?<![A-Za-z0-9])SDR(?![A-Za-z0-9])",
+}
+_RE_CANON_4K = re.compile(r"(?<![A-Za-z0-9])(?:4K|2160p|x2160)(?![A-Za-z0-9])", re.IGNORECASE)
+_RE_CANON_1080 = re.compile(r"(?<![A-Za-z0-9])(?:1080[pi]|x1080)(?![A-Za-z0-9])", re.IGNORECASE)
+_RE_CANON_720 = re.compile(r"(?<![A-Za-z0-9])(?:720[pi]|x720)(?![A-Za-z0-9])", re.IGNORECASE)
+_RE_CANON_HDR = re.compile(_MP_RUNTIME_EFFECT_OVERRIDES[CANONICAL_EFFECT_HDR], re.IGNORECASE)
+_RE_CANON_DV = re.compile(_MP_RUNTIME_EFFECT_OVERRIDES[CANONICAL_EFFECT_DV], re.IGNORECASE)
+_RE_CANON_SDR = re.compile(_MP_RUNTIME_EFFECT_OVERRIDES[CANONICAL_EFFECT_SDR], re.IGNORECASE)
+_RE_CANON_ATMOS = re.compile(r"(?<![A-Za-z0-9])(?:Dolby[\s.]*\+?Atmos|Atmos)(?![A-Za-z0-9])", re.IGNORECASE)
+
+
+def sanitize_pt_text(raw: Any, max_len: int = 180) -> str:
+    """清洗来自外部 PT 站点的非受信标题/副标题文本：剥离控制字符并折叠空白。"""
+    text = _RE_CONTROL_CHARS.sub(" ", str(raw or ""))
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:max_len]
+
+
+def normalize_canonical_resolution(raw: Any) -> Optional[str]:
+    """将分辨率标签规范化为 MoviePilot v3 标准下拉正则；无法识别时返回 None（拒绝写入）。"""
+    if raw is None or isinstance(raw, bool):
+        return None
+    norm = str(raw).strip().lower()
+    return _RESOLUTION_ALIAS_MAP.get(norm)
+
+
+def normalize_canonical_effect(raw: Any) -> Optional[str]:
+    """将特效标签规范化为 MoviePilot v3 标准下拉正则；无法识别时返回 None（拒绝写入）。"""
+    if raw is None or isinstance(raw, bool):
+        return None
+    norm = str(raw).strip().lower()
+    return _EFFECT_ALIAS_MAP.get(norm)
+
+
+def resolve_mp_runtime_filter_pattern(field: str, raw_pattern: str) -> str:
+    """按 MoviePilot 运行期规则展开短标签并应用特效非字母数字边界放宽（优先复用宿主函数，失败回退纯 Python 等价实现）。"""
+    pat = str(raw_pattern or "").strip()
+    if not pat:
+        return ""
+    try:
+        from app.domain.torrent import resolve_runtime_filter_pattern as _host_resolve
+
+        resolved = _host_resolve(field, pat)
+        if isinstance(resolved, str) and resolved:
+            return resolved
+    except Exception:  # noqa: BLE001
+        pass
+
+    if field == "resolution":
+        canon = normalize_canonical_resolution(pat)
+        return canon if canon is not None else pat
+    if field == "effect":
+        canon = normalize_canonical_effect(pat)
+        eff = canon if canon is not None else pat
+        return _MP_RUNTIME_EFFECT_OVERRIDES.get(eff, eff)
+    if field == "quality":
+        return _MP_QUALITY_ALIASES.get(pat.casefold(), pat)
+    return pat
+
+
+def _item_matches_target_season(item: Dict[str, Any], target_season: Optional[int]) -> bool:
+    """判断检索条目是否属于目标季（target_season 为 None 时不过滤；无季号条目仅按 MoviePilot 约定归入第 1 季）。"""
+    if target_season is None or int(target_season) <= 0:
+        return True
+    item_season = parse_season_number(item.get("season"))
+    if item_season is None:
+        return int(target_season) == 1
+    return item_season == int(target_season)
+
+
+def _match_mp_sub_filter(pattern: str, text: str) -> Optional[bool]:
+    """按 MoviePilot 订阅过滤语义做不区分大小写的正则匹配；正则语法错误时返回 None。"""
+    if not pattern:
+        return True
+    if _has_nested_quantifier_risk(pattern):
+        return None
+    try:
+        return bool(re.search(pattern, text or "", re.IGNORECASE))
+    except re.error:
+        return None
+
+
+def summarize_pt_torrents(
+    pt_items: Sequence[Dict[str, Any]],
+    *,
+    max_samples: int = 18,
+    target_season: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    汇总 PT 站内真实检索结果：
+      - 样本列表保留全部检索结果（含跨季/错标命名供大模型规划识别词）；
+      - 分辨率与特效有种计数严格按 MoviePilot 标准标题匹配正则统计，并在指定 target_season 时只统计归属目标季的有种资源。
+    """
+    seeded: List[Dict[str, Any]] = []
+    zero_seeded: List[Dict[str, Any]] = []
+
+    seeded_target_total = 0
+    seeded_4k = 0
+    zero_4k = 0
+    seeded_1080p = 0
+    seeded_720p = 0
+    seeded_hdr = 0
+    seeded_dv = 0
+    seeded_sdr = 0
+    seeded_atmos = 0
+
+    for item in pt_items or ():
+        if not isinstance(item, dict):
+            continue
+        title = sanitize_pt_text(item.get("title"), max_len=180)
+        if not title:
+            continue
+        subtitle = sanitize_pt_text(item.get("subtitle"), max_len=120)
+        site = sanitize_pt_text(item.get("site"), max_len=40)
+        raw_labels = item.get("labels")
+        labels = [
+            sanitize_pt_text(lb, max_len=32)
+            for lb in (raw_labels if isinstance(raw_labels, (list, tuple)) else ())
+            if sanitize_pt_text(lb, max_len=32)
+        ][:8]
+        volume_factor = sanitize_pt_text(item.get("volume_factor"), max_len=32)
+        try:
+            seeders = int(item.get("seeders") or 0)
+        except (TypeError, ValueError):
+            seeders = 0
+        seeders = max(0, seeders)
+        pix_hint = sanitize_pt_text(item.get("pix"), max_len=24)
+        eff_hint = sanitize_pt_text(item.get("effect"), max_len=40)
+
+        # 严格对齐 MoviePilot resolution/effect 仅匹配 torrent.title 的标准正则
+        is_4k = bool(_RE_CANON_4K.search(title))
+        is_1080 = (not is_4k) and bool(_RE_CANON_1080.search(title))
+        is_720 = (not is_4k and not is_1080) and bool(_RE_CANON_720.search(title))
+        is_hdr = bool(_RE_CANON_HDR.search(title))
+        is_dv = bool(_RE_CANON_DV.search(title))
+        is_sdr = bool(_RE_CANON_SDR.search(title))
+        is_atmos = bool(_RE_CANON_ATMOS.search(title))
+        in_target_season = _item_matches_target_season(item, target_season)
+
+        compact = {
+            "title": title,
+            "subtitle": subtitle,
+            "site": site,
+            "seeders": seeders,
+            "pix": pix_hint or ("2160p" if is_4k else ("1080p" if is_1080 else ("720p" if is_720 else ""))),
+            "effect": eff_hint,
+            "season": item.get("season"),
+            "episodes": str(item.get("episodes") or "")[:32],
+            "size_gb": item.get("size_gb"),
+            "labels": labels,
+            "volume_factor": volume_factor,
+        }
+        if seeders > 0:
+            seeded.append(compact)
+            if in_target_season:
+                seeded_target_total += 1
+                if is_4k:
+                    seeded_4k += 1
+                elif is_1080:
+                    seeded_1080p += 1
+                elif is_720:
+                    seeded_720p += 1
+                if is_hdr:
+                    seeded_hdr += 1
+                if is_dv:
+                    seeded_dv += 1
+                if is_sdr:
+                    seeded_sdr += 1
+                if is_atmos:
+                    seeded_atmos += 1
+        else:
+            zero_seeded.append(compact)
+            if in_target_season and is_4k:
+                zero_4k += 1
+
+    seeded.sort(key=lambda x: (-int(x["seeders"]), x["title"]))
+    zero_seeded.sort(key=lambda x: (0 if _RE_CANON_4K.search(x["title"]) else 1, x["title"]))
+
+    return {
+        "total": len(seeded) + len(zero_seeded),
+        "seeded_total": seeded_target_total if target_season is not None else len(seeded),
+        "seeded_all_seasons_total": len(seeded),
+        "zero_seeder_total": len(zero_seeded),
+        "seeded_4k_count": seeded_4k,
+        "zero_seeder_4k_count": zero_4k,
+        "seeded_1080p_count": seeded_1080p,
+        "seeded_720p_count": seeded_720p,
+        "seeded_hdr_count": seeded_hdr,
+        "seeded_dv_count": seeded_dv,
+        "seeded_sdr_count": seeded_sdr,
+        "seeded_atmos_count": seeded_atmos,
+        "seeded_samples": seeded[:max_samples],
+        "zero_seeder_samples": zero_seeded[:6],
+    }
+
+
+def evaluate_sub_filter_blocks(
+    sub: Dict[str, Any],
+    pt_items: Sequence[Dict[str, Any]],
+    *,
+    default_params: Optional[Dict[str, Any]] = None,
+    target_season: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    精确模拟 MoviePilot 订阅文本过滤条件（include / exclude / quality / resolution / effect，
+    含 labels + volume_factor、SubscribeDefaultParams 继承、短标签展开与运行期边界放宽），
+    统计目标季站内有种资源有多少被当前订阅规则挡住、分别被哪个字段挡住。
+    """
+    defaults = default_params if isinstance(default_params, dict) else {}
+    field_specs = (
+        ("include", True, True),
+        ("exclude", False, True),
+        ("quality", True, False),
+        ("resolution", True, False),
+        ("effect", True, False),
+    )
+    active_filters: Dict[str, str] = {}
+    invalid_regex_fields: List[str] = []
+    for key, _exp, _use_content in field_specs:
+        raw_pat = str(sub.get(key) or defaults.get(key) or "").strip()
+        if not raw_pat:
+            continue
+        eff_pat = resolve_mp_runtime_filter_pattern(key, raw_pat) if key in ("quality", "resolution", "effect") else raw_pat
+        if _has_nested_quantifier_risk(eff_pat):
+            invalid_regex_fields.append(key)
+            continue
+        try:
+            re.compile(eff_pat, re.IGNORECASE)
+        except re.error:
+            invalid_regex_fields.append(key)
+            continue
+        active_filters[key] = eff_pat
+
+    seeded_total = 0
+    passed_seeded = 0
+    blocked_by_field: Dict[str, int] = {}
+    blocked_samples: List[Dict[str, Any]] = []
+
+    for item in pt_items or ():
+        if not isinstance(item, dict):
+            continue
+        if not _item_matches_target_season(item, target_season):
+            continue
+        try:
+            seeders = int(item.get("seeders") or 0)
+        except (TypeError, ValueError):
+            seeders = 0
+        if seeders <= 0:
+            continue
+        title = sanitize_pt_text(item.get("title"), max_len=180)
+        if not title:
+            continue
+        seeded_total += 1
+        subtitle = sanitize_pt_text(item.get("subtitle"), max_len=120)
+        raw_labels = item.get("labels")
+        labels_str = " ".join(
+            sanitize_pt_text(lb, max_len=32)
+            for lb in (raw_labels if isinstance(raw_labels, (list, tuple)) else ())
+            if sanitize_pt_text(lb, max_len=32)
+        )
+        vol = sanitize_pt_text(item.get("volume_factor"), max_len=32)
+        content = f"{title} {subtitle} {labels_str} {vol}".strip()
+
+        blocked_key = ""
+        for key, expected, use_content in field_specs:
+            pat = active_filters.get(key)
+            if not pat:
+                continue
+            subject = content if use_content else title
+            matched = _match_mp_sub_filter(pat, subject)
+            if matched is None:
+                continue
+            if matched != expected:
+                blocked_key = key
+                break
+        if not blocked_key:
+            passed_seeded += 1
+        else:
+            blocked_by_field[blocked_key] = blocked_by_field.get(blocked_key, 0) + 1
+            if len(blocked_samples) < 8:
+                blocked_samples.append({"field": blocked_key, "title": title[:120], "seeders": seeders})
+
+    return {
+        "seeded_total": seeded_total,
+        "passed_seeded": passed_seeded,
+        "blocked_by_field": blocked_by_field,
+        "blocked_samples": blocked_samples,
+        "invalid_regex_fields": invalid_regex_fields,
+    }
+
+
+def validate_safe_exclude_regex(
+    pattern: str,
+    *,
+    show_titles: Sequence[str] = (),
+    seeded_main_titles: Sequence[str] = (),
+    max_len: int = 500,
+) -> Tuple[bool, str]:
+    """校验订阅 exclude 正则的安全性：语法合法、无回溯风险、不匹配空串、不自撞剧名且不把站内正片全拦死。"""
+    pat = str(pattern or "").strip()
+    if not pat:
+        return False, "排除词不能为空"
+    if len(pat) > max_len:
+        return False, f"排除词过长（超过 {max_len} 字符）"
+    if _has_nested_quantifier_risk(pat):
+        return False, "排除词包含嵌套量词或重叠通配，存在回溯风险"
+    try:
+        compiled = re.compile(pat, re.IGNORECASE)
+    except re.error as exc:
+        return False, f"排除词正则语法错误：{exc}"
+    if compiled.search("") is not None:
+        return False, "排除词匹配空字符串，会拦截所有资源"
+
+    for st in show_titles or ():
+        t = str(st or "").strip()
+        if len(t) >= 2 and compiled.search(t) is not None:
+            return False, f"排除词命中剧集自身片名「{t}」，存在自屏蔽风险"
+
+    clean_mains = [str(x).strip() for x in (seeded_main_titles or ()) if str(x or "").strip()]
+    if clean_mains:
+        surviving = [t for t in clean_mains if compiled.search(t) is None]
+        if not surviving:
+            return False, "排除词命中了所有在站有种正片标题，会彻底卡死下载"
+    return True, ""
+
+
+def validate_sub_field_updates(
+    sub: Dict[str, Any],
+    *,
+    clear_fields: Sequence[str] = (),
+    set_fields: Optional[Dict[str, Any]] = None,
+    pt_summary: Optional[Dict[str, Any]] = None,
+    pt_items: Sequence[Dict[str, Any]] = (),
+    show_titles: Sequence[str] = (),
+    is_variety: bool = False,
+    mode: str = "unblock",
+    default_params: Optional[Dict[str, Any]] = None,
+    target_season: Optional[int] = None,
+) -> Tuple[Dict[str, Optional[str]], List[str]]:
+    """
+    对大模型提议的订阅字段改动执行严格确定性校验：
+      - 仅允许白名单字段（清空：resolution/effect/include/exclude；设置：resolution/effect/exclude，禁止随意写 include）；
+      - resolution / effect 强制落入 MoviePilot 标准正则，且目标清晰度/特效必须在站内确有对应有种资源佐证（含 4K/1080p/720p/HDR/DV/SDR/Atmos）；
+      - preprovision 模式只填充当前为空的字段，绝不覆盖用户手写配置；
+      - unblock 模式结合 SubscribeDefaultParams 继承计算真实放行提升，杜绝盲目清空或无效改写。
+    """
+    rejections: List[str] = []
+    proposed: Dict[str, Optional[str]] = {}
+    summary = pt_summary if pt_summary is not None else summarize_pt_torrents(pt_items, target_season=target_season)
+    seeded_total = int(summary.get("seeded_total") or 0)
+
+    clean_clear: List[str] = []
+    for raw_k in clear_fields or ():
+        k = str(raw_k or "").strip().lower()
+        if not k:
+            continue
+        if mode == "preprovision":
+            rejections.append(f"预配阶段不允许清空字段 {k}")
+            continue
+        if k not in _ALLOWED_CLEAR_SUB_FIELDS:
+            rejections.append(f"不允许清空受保护字段 {k}")
+            continue
+        if not str(sub.get(k) or "").strip():
+            continue
+        if k not in clean_clear:
+            clean_clear.append(k)
+            proposed[k] = None
+
+    # 汇总站内目标季有种正片标题（综艺先剔除已知非正片样本）用于验证 exclude 不误拦正片
+    seeded_main_titles: List[str] = []
+    for item in pt_items or ():
+        if not isinstance(item, dict):
+            continue
+        if not _item_matches_target_season(item, target_season):
+            continue
+        try:
+            sd = int(item.get("seeders") or 0)
+        except (TypeError, ValueError):
+            sd = 0
+        if sd <= 0:
+            continue
+        t_txt = sanitize_pt_text(item.get("title"), max_len=180)
+        sub_txt = sanitize_pt_text(item.get("subtitle"), max_len=120)
+        if not t_txt:
+            continue
+        if is_variety and classify_variety_extra_tag(f"{t_txt} {sub_txt}", show_titles=show_titles):
+            continue
+        seeded_main_titles.append(f"{t_txt} {sub_txt}".strip())
+
+    for raw_k, raw_v in (set_fields or {}).items():
+        k = str(raw_k or "").strip().lower()
+        if k not in _ALLOWED_SET_SUB_FIELDS:
+            rejections.append(f"不允许自动写入字段 {k}")
+            continue
+        v_str = str(raw_v or "").strip()
+        cur_val = str(sub.get(k) or "").strip()
+        if mode == "preprovision" and cur_val:
+            rejections.append(f"预配不覆盖用户已有 {k}")
+            continue
+        if not v_str:
+            if mode == "unblock" and cur_val:
+                proposed[k] = None
+            continue
+
+        if k == "resolution":
+            canon = normalize_canonical_resolution(v_str)
+            if canon is None:
+                rejections.append(f"分辨率「{v_str}」不在标准选项中")
+                continue
+            if canon == CANONICAL_RESOLUTION_4K and int(summary.get("seeded_4k_count") or 0) <= 0:
+                rejections.append("站内当前无有种 4K 资源，拒绝锁定 4K")
+                continue
+            if canon == CANONICAL_RESOLUTION_1080P and int(summary.get("seeded_1080p_count") or 0) <= 0:
+                rejections.append("站内当前无有种 1080p 资源，拒绝锁定 1080p")
+                continue
+            if canon == CANONICAL_RESOLUTION_720P and int(summary.get("seeded_720p_count") or 0) <= 0:
+                rejections.append("站内当前无有种 720p 资源，拒绝锁定 720p")
+                continue
+            if canon != cur_val:
+                proposed[k] = canon or None
+        elif k == "effect":
+            canon = normalize_canonical_effect(v_str)
+            if canon is None:
+                rejections.append(f"特效「{v_str}」不在标准选项中")
+                continue
+            if canon == CANONICAL_EFFECT_HDR and int(summary.get("seeded_hdr_count") or 0) <= 0:
+                rejections.append("站内当前无有种 HDR 资源，拒绝锁定 HDR")
+                continue
+            if canon == CANONICAL_EFFECT_DV and int(summary.get("seeded_dv_count") or 0) <= 0:
+                rejections.append("站内当前无有种杜比视界资源，拒绝锁定杜比视界")
+                continue
+            if canon == CANONICAL_EFFECT_SDR and int(summary.get("seeded_sdr_count") or 0) <= 0:
+                rejections.append("站内当前无有种 SDR 资源，拒绝锁定 SDR")
+                continue
+            if canon == CANONICAL_EFFECT_ATMOS and int(summary.get("seeded_atmos_count") or 0) <= 0:
+                rejections.append("站内当前无有种全景声资源，拒绝锁定全景声")
+                continue
+            if canon != cur_val:
+                proposed[k] = canon or None
+        elif k == "exclude":
+            ok_ex, err_ex = validate_safe_exclude_regex(
+                v_str,
+                show_titles=show_titles,
+                seeded_main_titles=seeded_main_titles,
+            )
+            if not ok_ex:
+                rejections.append(err_ex)
+                continue
+            if v_str != cur_val:
+                proposed[k] = v_str
+
+    if not proposed:
+        return {}, rejections
+
+    # 结合站内真实有种资源与全局默认参数继承校验改动后的真实放行效果
+    if mode == "unblock" and (pt_items or pt_summary is not None):
+        before_eval = evaluate_sub_filter_blocks(
+            sub, pt_items, default_params=default_params, target_season=target_season
+        )
+        merged_sub = dict(sub)
+        for k, v in proposed.items():
+            merged_sub[k] = v or ""
+        after_eval = evaluate_sub_filter_blocks(
+            merged_sub, pt_items, default_params=default_params, target_season=target_season
+        )
+        before_passed = int(before_eval.get("passed_seeded") or 0)
+        after_passed = int(after_eval.get("passed_seeded") or 0)
+        fixed_invalid = bool(
+            set(before_eval.get("invalid_regex_fields") or ()) - set(after_eval.get("invalid_regex_fields") or ())
+        )
+        if seeded_total <= 0 and not fixed_invalid:
+            rejections.append("站内暂无任何有种资源，暂不盲目清空订阅条件")
+            return {}, rejections
+        if seeded_total > 0 and after_passed <= before_passed and not fixed_invalid:
+            rejections.append(
+                f"调整后通过筛选的有种数未提升（{before_passed} -> {after_passed}），拒绝无效改写"
+            )
+            return {}, rejections
+    elif mode == "preprovision" and pt_items:
+        before_eval = evaluate_sub_filter_blocks(
+            sub, pt_items, default_params=default_params, target_season=target_season
+        )
+        merged_sub = dict(sub)
+        for k, v in proposed.items():
+            merged_sub[k] = v or ""
+        after_eval = evaluate_sub_filter_blocks(
+            merged_sub, pt_items, default_params=default_params, target_season=target_season
+        )
+        before_passed = int(before_eval.get("passed_seeded") or 0)
+        after_passed = int(after_eval.get("passed_seeded") or 0)
+        if before_passed > 0 and after_passed <= 0:
+            rejections.append("预配规则会拦掉站内全部有种资源，已取消写入")
+            return {}, rejections
+
+    return proposed, rejections
+
+
+def _parse_sub_timestamp(raw: Any, *, tz: Any = None) -> Optional[float]:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    norm = text.replace("T", " ").replace("Z", "+00:00")
+    try:
+        dt = datetime.fromisoformat(norm)
+        if dt.tzinfo is None and tz is not None:
+            dt = dt.replace(tzinfo=tz)
+        return dt.timestamp()
+    except ValueError:
+        pass
+    for fmt, width in (("%Y-%m-%d %H:%M:%S", 19), ("%Y-%m-%d %H:%M", 16), ("%Y-%m-%d", 10)):
+        if len(text) < width:
+            continue
+        try:
+            dt = datetime.strptime(text[:width], fmt)
+            if tz is not None:
+                dt = dt.replace(tzinfo=tz)
+            return dt.timestamp()
+        except ValueError:
+            continue
+    return None
+
+
+def select_blocked_subscription_candidates(
+    subscriptions: Sequence[Dict[str, Any]],
+    *,
+    now_ts: float,
+    tz: Any = None,
+    cooldowns: Optional[Dict[str, float]] = None,
+    user_rolled_back_sub_ids: Optional[Set[int]] = None,
+    min_age_hours: float = 6.0,
+    stale_hours: float = 24.0,
+    long_stale_hours: float = 72.0,
+    cooldown_hours: float = 24.0,
+    max_subs: int = 8,
+    force: bool = False,
+) -> List[Dict[str, Any]]:
+    """
+    筛选疑似下载受阻的活跃订阅供大模型核查：
+      1. 仅限活跃影视订阅（state in R/N，排除音乐/其他类型、已暂停/待定及电影/整季洗版订阅，绝不拆掉用户刻意等待高画质洗版的过滤锁）；
+      2. 分集洗版剧集仅当真实缺失集数 > 0 时纳入排查，已下低清晰度待洗版的不算受阻；
+      3. 尊重新建保护期（默认 6 小时）、单订阅排查冷却（默认 24 小时）与用户已手动撤回锁定（force=True 时可人工复查）；
+      4. 优先挑选带自定义过滤条件（分辨率/特效/包含/排除）且超过 24 小时无更新的订阅，其次挑选超过 72 小时无更新的缺集/电影订阅。
+    """
+    cd_map = cooldowns or {}
+    rb_ids = user_rolled_back_sub_ids or set()
+    scored: List[Tuple[int, float, Dict[str, Any]]] = []
+
+    for sub in subscriptions or ():
+        if not isinstance(sub, dict):
+            continue
+        try:
+            sub_id = int(sub.get("id") or 0)
+        except (TypeError, ValueError):
+            continue
+        if sub_id <= 0:
+            continue
+        state = str(sub.get("state") or "").strip().upper()
+        if state not in ("R", "N"):
+            continue
+        mtype = normalize_media_type(sub.get("type"))
+        if mtype != "movie" and not is_tv_or_unspecified_media_type(sub.get("type")):
+            continue
+        if is_full_or_non_tv_wash_subscription(sub):
+            continue
+        tid = extract_tmdb_id_from_record(sub)
+        if tid is None:
+            continue
+
+        if not force and sub_id in rb_ids:
+            continue
+        if not force:
+            last_cd = float(cd_map.get(str(sub_id)) or 0.0)
+            if last_cd > 0 and (now_ts - last_cd) < cooldown_hours * 3600.0:
+                continue
+
+        created_ts = _parse_sub_timestamp(sub.get("date"), tz=tz)
+        if not force and created_ts is not None and (now_ts - created_ts) < min_age_hours * 3600.0:
+            continue
+
+        is_tv = mtype != "movie"
+        if is_tv:
+            if compute_effective_missing_episodes(sub) <= 0:
+                continue
+
+        has_filters = any(
+            bool(str(sub.get(k) or "").strip())
+            for k in ("resolution", "effect", "include", "exclude")
+        )
+        upd_ts = _parse_sub_timestamp(sub.get("last_update"), tz=tz)
+        age_since_update = (now_ts - upd_ts) if upd_ts is not None else (
+            (now_ts - created_ts) if created_ts is not None else (long_stale_hours * 3600.0 + 1.0)
+        )
+
+        if has_filters and (force or age_since_update >= stale_hours * 3600.0):
+            priority = 0 if (sub.get("resolution") or sub.get("effect")) else 1
+            scored.append((priority, -age_since_update, sub))
+        elif force or age_since_update >= long_stale_hours * 3600.0:
+            scored.append((2, -age_since_update, sub))
+
+    scored.sort(key=lambda x: (x[0], x[1]))
+    return [row for _p, _age, row in scored[: max(1, int(max_subs))]]
