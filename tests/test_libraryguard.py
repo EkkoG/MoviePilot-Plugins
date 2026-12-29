@@ -613,6 +613,11 @@ def test_dv_profile5_strict_profile_and_emby_refresh_stop():
     assert strm_sync.is_dv_profile5_stream({"Type": "Video", "DvProfile": 5}) is True
     # 明确声明 DvProfile=8 时即使 DisplayTitle 有混淆词也返回 False
     assert strm_sync.is_dv_profile5_stream({"Type": "Video", "DvProfile": 8, "DisplayTitle": "PROFILE 5"}) is False
+    # 实机 Emby 4.10 字段：无 DvProfile，纯 P5 为 VideoRangeType=DOVI 且无 smpte2084/HDR 兼容层
+    assert strm_sync.is_dv_profile5_stream({"Type": "Video", "VideoRange": "HDR", "VideoRangeType": "DOVI", "ColorTransfer": ""}) is True
+    assert strm_sync.is_dv_profile5_stream({"Type": "Video", "VideoRange": "HDR", "VideoRangeType": "DOVIWithHDR10", "ColorTransfer": "smpte2084"}) is False
+    assert strm_sync.is_dv_profile5_stream({"Type": "Video", "VideoRange": "HDR", "VideoRangeType": "DOVI", "ColorTransfer": "smpte2084"}) is False
+    assert strm_sync.is_dv_profile5_stream({"Type": "Video", "VideoRange": "HDR", "VideoRangeType": "HDR10", "ColorTransfer": "smpte2084"}) is False
 
     client = strm_sync.EmbyGuardClient("192.168.1.2:8096/emby/", "secret_key_xyz")
     stop = threading.Event()

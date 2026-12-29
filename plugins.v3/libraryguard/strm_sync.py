@@ -223,32 +223,35 @@ def scan_strm_candidates(
     return candidates, next_state, is_initial_baseline, False
 
 
+_HDR_TRANSFERS = {"smpte2084", "arib-std-b67"}
+
+
 def is_dv_profile5_stream(stream: Dict[str, Any]) -> bool:
-    """判断单条视频流是否为无 HDR10 兼容层的杜比视界 Profile 5。"""
+    """判断单条 Emby 视频流是否为无 HDR10/HLG/SDR 兼容层的纯杜比视界 Profile 5。"""
     if str(stream.get("Type") or "") != "Video":
         return False
+    # 若服务端明确提供了 DvProfile（如 Jellyfin 或部分 Emby 版本），优先以 DvProfile 为准
     dv_profile = stream.get("DvProfile")
     if dv_profile is not None and not isinstance(dv_profile, bool):
         try:
             return int(dv_profile) == 5
         except (TypeError, ValueError):
             pass
-    vrange_type = str(stream.get("VideoRangeType") or "").upper()
-    vrange = str(stream.get("VideoRange") or "").upper()
-    codec_tag = str(stream.get("CodecTag") or "").lower()
-    display = str(stream.get("DisplayTitle") or "").upper()
-    if "HDR10" in vrange_type or "HLG" in vrange_type or "DOVIWITHHDR10" in vrange_type:
+
+    vrt = str(stream.get("VideoRangeType") or "").strip().upper()
+    transfer = str(stream.get("ColorTransfer") or "").strip().lower()
+    title = str(stream.get("DisplayTitle") or stream.get("Title") or "").upper()
+
+    is_dv = vrt.startswith("DOVI") or "DOLBY" in vrt or "DOVI" in vrt
+    if not is_dv and not vrt and ("DOLBY VISION" in title or "DOVI" in title):
+        is_dv = True
+    if not is_dv:
         return False
-    if "PROFILE 5" in display or "DOVI.05" in display:
-        return True
-    if ("DOVI" in vrange_type or "DOLBY" in vrange) and codec_tag in ("dvh1", "dvhe"):
-        bl_compat = stream.get("DvBlSignalCompatibilityId")
-        if bl_compat is not None and not isinstance(bl_compat, bool):
-            try:
-                return int(bl_compat) == 0
-            except (TypeError, ValueError):
-                pass
-    return False
+
+    # Emby 4.8-4.11 通过 VideoRangeType（DOVIWithHDR10 / DOVIWithHLG / DOVIWithSDR）与 ColorTransfer 区分兼容层
+    if any(tok in vrt for tok in ("HDR", "HLG", "SDR")) or transfer in _HDR_TRANSFERS:
+        return False
+    return True
 
 
 class EmbyGuardClient:
