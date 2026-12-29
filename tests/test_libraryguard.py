@@ -1,0 +1,1022 @@
+"""LibraryGuard 插件全面单元测试（覆盖下载预检、TMDB 分段偏移、四层校验安全防护、只读工具辅助决策、.strm 刷新与防饥饿、Emby P5、FastAPI 鉴权与严格三键信封）。"""
+
+from __future__ import annotations
+
+import asyncio
+from enum import Enum
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+import types
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+from fastapi import FastAPI, HTTPException, status
+from fastapi.testclient import TestClient
+import pytest
+
+_PLUGIN_DIR = Path(__file__).resolve().parents[1] / "plugins.v3" / "libraryguard"
+
+
+def _load_pkg_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_pkg = types.ModuleType("libraryguard_testpkg")
+_pkg.__path__ = [str(_PLUGIN_DIR)]  # type: ignore[attr-defined]
+sys.modules["libraryguard_testpkg"] = _pkg
+
+guard_rules = _load_pkg_module("libraryguard_testpkg.guard_rules", _PLUGIN_DIR / "guard_rules.py")
+guard_tools = _load_pkg_module("libraryguard_testpkg.guard_tools", _PLUGIN_DIR / "guard_tools.py")
+llm_reviewer = _load_pkg_module("libraryguard_testpkg.llm_reviewer", _PLUGIN_DIR / "llm_reviewer.py")
+strm_sync = _load_pkg_module("libraryguard_testpkg.strm_sync", _PLUGIN_DIR / "strm_sync.py")
+
+
+def _load_plugin_class():
+    """注入轻量 MoviePilot SDK 与 apscheduler 桩模块并加载 LibraryGuard 插件主类。"""
+    saved_modules = {
+        k: sys.modules.get(k)
+        for k in list(sys.modules)
+        if k == "app" or k.startswith("app.") or k == "apscheduler" or k.startswith("apscheduler.")
+    }
+
+    class _FakeCronTrigger:
+        def __init__(self, expr, timezone=None):
+            self.expr = expr
+            self.timezone = timezone
+
+        @classmethod
+        def from_crontab(cls, expr, timezone=None):
+            return cls(expr, timezone=timezone)
+
+    class _FakeIntervalTrigger:
+        def __init__(self, minutes=30, timezone=None):
+            self.minutes = minutes
+            self.timezone = timezone
+
+    class _FakeEventType(Enum):
+        DownloadAdded = "download.added"
+        TransferComplete = "transfer.complete"
+
+    class _FakeMessageType(Enum):
+        Plugin = "Plugin"
+
+    class _FakeSystemConfigKey(Enum):
+        CustomIdentifiers = "CustomIdentifiers"
+
+    class _FakeEvent:
+        def __init__(self, event_data=None):
+            self.event_data = event_data
+
+    class _FakeEventManager:
+        @staticmethod
+        def register(_etype):
+            def _dec(fn):
+                return fn
+
+            return _dec
+
+    class _FakeLogger:
+        def info(self, *_a, **_kw):
+            pass
+
+        def warning(self, *_a, **_kw):
+            pass
+
+        def error(self, *_a, **_kw):
+            pass
+
+    class _FakePluginBase:
+        def __init__(self):
+            self._store = {}
+            self.sent_messages = []
+            self._data_dir = None
+
+        def get_data(self, key: str):
+            return self._store.get(key)
+
+        def save_data(self, key: str, value):
+            self._store[key] = value
+
+        def get_data_path(self):
+            return self._data_dir
+
+        def post_message(self, **kwargs):
+            self.sent_messages.append(kwargs)
+
+    class _FakeMediaServerHelper:
+        _services = {}
+
+        def get_services(self):
+            return self._services
+
+    aps_mod = types.ModuleType("apscheduler")
+    aps_trig = types.ModuleType("apscheduler.triggers")
+    aps_cron = types.ModuleType("apscheduler.triggers.cron")
+    aps_cron.CronTrigger = _FakeCronTrigger
+    aps_int = types.ModuleType("apscheduler.triggers.interval")
+    aps_int.IntervalTrigger = _FakeIntervalTrigger
+
+    app_mod = types.ModuleType("app")
+    schemas_mod = types.ModuleType("app.schemas")
+    schemas_types_mod = types.ModuleType("app.schemas.types")
+    schemas_types_mod.EventType = _FakeEventType
+    schemas_types_mod.MessageType = _FakeMessageType
+    schemas_types_mod.SystemConfigKey = _FakeSystemConfigKey
+
+    sdk_mod = types.ModuleType("app.sdk")
+    sdk_cfg = types.ModuleType("app.sdk.config")
+    sdk_cfg.settings = SimpleNamespace(
+        TZ="Asia/Shanghai",
+        LLM_PROVIDER="",
+        LLM_MODEL="gemini-2.5-pro",
+    )
+    sdk_events = types.ModuleType("app.sdk.events")
+    sdk_events.Event = _FakeEvent
+    sdk_events.eventmanager = _FakeEventManager()
+    sdk_logging = types.ModuleType("app.sdk.logging")
+    sdk_logging.logger = _FakeLogger()
+    sdk_plugin = types.ModuleType("app.sdk.plugin")
+    sdk_plugin._PluginBase = _FakePluginBase
+    sdk_services = types.ModuleType("app.sdk.services")
+    sdk_services.MediaServerHelper = _FakeMediaServerHelper
+
+    stub_map = {
+        "apscheduler": aps_mod,
+        "apscheduler.triggers": aps_trig,
+        "apscheduler.triggers.cron": aps_cron,
+        "apscheduler.triggers.interval": aps_int,
+        "app": app_mod,
+        "app.schemas": schemas_mod,
+        "app.schemas.types": schemas_types_mod,
+        "app.sdk": sdk_mod,
+        "app.sdk.config": sdk_cfg,
+        "app.sdk.events": sdk_events,
+        "app.sdk.logging": sdk_logging,
+        "app.sdk.plugin": sdk_plugin,
+        "app.sdk.services": sdk_services,
+    }
+    sys.modules.update(stub_map)
+
+    try:
+        mod = _load_pkg_module("libraryguard_testpkg.__init__", _PLUGIN_DIR / "__init__.py")
+        return mod, mod.LibraryGuard, _FakeEvent, _FakeMediaServerHelper
+    finally:
+        for k in stub_map:
+            if saved_modules.get(k) is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = saved_modules[k]
+
+
+# ------------------------------------------------------------------
+# 1. 年份解析与路径防误判（C1）
+# ------------------------------------------------------------------
+
+
+def test_parse_year_ignores_resolutions_and_bitrates_and_parent_dirs():
+    assert guard_rules.parse_year("Show.S01E01.1920x1080.x265-GRP") is None
+    assert guard_rules.parse_year("Show.S01E01.2048x1080.2000kbps.mkv") is None
+    assert guard_rules.parse_year("Show.S01E01.1920p.2000fps.mkv") is None
+    assert guard_rules.parse_year("Show.S01E01.2026.1920x1080.mkv") == 2026
+    assert guard_rules.parse_year("Show.S01E01.2099.mkv", max_year=2028) is None
+
+    # 优先取文件名中的年份，不被上级目录的 2016 遮蔽
+    assert guard_rules.parse_year_from_media_path("/downloads/2016/Show (2016)/Show.2020.S01E01.mkv") == 2020
+    # 文件名无年份时才回退直接父目录
+    assert guard_rules.parse_year_from_media_path("/downloads/2025/Show (2019)/S01E01.mkv") == 2019
+    # 根目录年份不会污染无年份的父目录
+    assert guard_rules.parse_year_from_media_path("/downloads/2025/Show/S01E01.mkv") is None
+
+
+# ------------------------------------------------------------------
+# 2. 下载前预检与合并季偏移测算（M2 / M3 / M6）
+# ------------------------------------------------------------------
+
+
+def test_precheck_frieren_and_skips_when_rule_already_applied():
+    tmdb_seasons = [
+        guard_rules.TmdbSeasonInfo(season_number=0, episode_count=12, air_year=2023, name="特别篇"),
+        guard_rules.TmdbSeasonInfo(season_number=1, episode_count=38, air_year=2023, name="第 1 季"),
+    ]
+    cand_first = guard_rules.TorrentCandidate(
+        download_hash="abc123",
+        downloader="qb",
+        torrent_title="Sousou.no.Frieren.S02E01.2026.2160p.WEB-DL.H265.AAC-ADWeb",
+        torrent_subtitle="葬送的芙莉莲 第二季 第01集",
+        media_type="tv",
+        tmdb_id=209867,
+        media_title="葬送的芙莉莲",
+        media_year=2023,
+        meta_season=2,
+        meta_begin_episode=1,
+        meta_year=2026,
+        episodes=(1,),
+    )
+    signals = guard_rules.precheck_torrent_candidate(cand_first, tmdb_seasons)
+    assert "season_not_in_tmdb" in {s.code for s in signals}
+
+    # 已写入识别词后的后续集（E02 -> 已映射为 S01E30 且 applied_words 非空）：不再重复触发预检与 LLM
+    cand_next = guard_rules.TorrentCandidate(
+        download_hash="abc124",
+        downloader="qb",
+        torrent_title="Sousou.no.Frieren.S02E02.2026.2160p.WEB-DL.H265.AAC-ADWeb",
+        media_type="tv",
+        tmdb_id=209867,
+        media_title="葬送的芙莉莲",
+        media_year=2023,
+        meta_season=1,
+        meta_begin_episode=30,
+        meta_year=2026,
+        episodes=(30,),
+        applied_words=("Sousou\\.no\\.Frieren\\.S02E(?=.*ADWeb) => Sousou.no.Frieren.S01E && S01E <> \\.2026 >> EP+28",),
+    )
+    assert guard_rules.precheck_torrent_candidate(cand_next, tmdb_seasons) == []
+
+
+def test_precheck_earlier_year_does_not_claim_later():
+    cand = guard_rules.TorrentCandidate(
+        download_hash="early1",
+        downloader="qb",
+        torrent_title="SingleSeason.S01E01.2020.1080p-GRP",
+        media_type="tv",
+        tmdb_id=5555,
+        media_title="测试番剧",
+        meta_season=1,
+        meta_begin_episode=1,
+        meta_year=2020,
+        episodes=(1,),
+    )
+    tmdb_seasons = [guard_rules.TmdbSeasonInfo(season_number=1, episode_count=30, air_year=2023)]
+    signals = guard_rules.precheck_torrent_candidate(cand, tmdb_seasons)
+    assert "year_gap_merged_season" not in {s.code for s in signals}
+
+
+def test_precheck_episode_overflow_and_year_gap_better_season():
+    cand_overflow = guard_rules.TorrentCandidate(
+        download_hash="h1",
+        downloader="qb",
+        torrent_title="Detective.Dee.S01E44.2010.1080p.WEB-DL-ADWeb",
+        torrent_subtitle="神断狄仁杰 第44集",
+        media_type="tv",
+        tmdb_id=44277,
+        media_title="神探狄仁杰",
+        media_year=2004,
+        meta_season=1,
+        meta_begin_episode=44,
+        meta_year=2010,
+        episodes=(44,),
+    )
+    tmdb_seasons = [
+        guard_rules.TmdbSeasonInfo(season_number=1, episode_count=30, air_year=2004),
+        guard_rules.TmdbSeasonInfo(season_number=4, episode_count=44, air_year=2010),
+    ]
+    signals = guard_rules.precheck_torrent_candidate(cand_overflow, tmdb_seasons)
+    codes = {s.code for s in signals}
+    assert "episode_overflow" in codes
+    assert "year_gap_better_season" in codes
+
+
+def test_estimate_cour_episode_offset_requires_consecutive_episodes_and_rejects_sparse():
+    # 真实连续断层：E28 -> E29 间隔 600+ 天，即使无年份也精准算出 EP+28
+    eps_exact = [
+        guard_rules.TmdbEpisodeInfo(episode_number=1, air_date="2023-09-29"),
+        guard_rules.TmdbEpisodeInfo(episode_number=28, air_date="2024-03-22"),
+        guard_rules.TmdbEpisodeInfo(episode_number=29, air_date="2026-01-16"),
+        guard_rules.TmdbEpisodeInfo(episode_number=30, air_date="2026-01-23"),
+    ]
+    est = guard_rules.estimate_cour_episode_offset(eps_exact, target_season=1, declared_season=2, torrent_year=None)
+    assert est is not None
+    assert est.offset == 28
+    assert est.confidence == "exact"
+
+    # 稀疏缺日期：E1 -> E20 跨 180 天但中间集数不相邻，不得产生假断层！
+    eps_sparse = [
+        guard_rules.TmdbEpisodeInfo(episode_number=1, air_date="2023-01-01"),
+        guard_rules.TmdbEpisodeInfo(episode_number=20, air_date="2023-07-01"),
+    ]
+    assert guard_rules.estimate_cour_episode_offset(eps_sparse, target_season=1, declared_season=2, torrent_year=None) is None
+
+    # 连续周更跨年无停播断层：仅返回 probable，gap_days=0
+    eps_weekly = [
+        guard_rules.TmdbEpisodeInfo(episode_number=1, air_date="2025-12-20"),
+        guard_rules.TmdbEpisodeInfo(episode_number=2, air_date="2025-12-27"),
+        guard_rules.TmdbEpisodeInfo(episode_number=3, air_date="2026-01-03"),
+    ]
+    est_w = guard_rules.estimate_cour_episode_offset(eps_weekly, target_season=1, declared_season=2, torrent_year=2026)
+    assert est_w is not None and est_w.confidence == "probable" and est_w.gap_days == 0
+
+
+# ------------------------------------------------------------------
+# 3. 四层校验安全防护：反向引用、绕过锚点、ReDoS、捕获组与规则合成（C2 / M4 / M5）
+# ------------------------------------------------------------------
+
+
+def test_four_layer_sandbox_blocks_backref_bypass_and_redos():
+    # 非法反向引用 \1 / 悬空反斜杠
+    r_ref = guard_rules.verify_custom_identifier_rule(
+        "My\\.Show\\.S02E(?=.*ADWeb) => My.Show.S01E\\1",
+        positive_samples=[("My.Show.S02E01.2026-ADWeb.mkv", 1, 1)],
+    )
+    assert not r_ref.passed and r_ref.stage_failed == "syntax"
+
+    r_bs = guard_rules.verify_custom_identifier_rule(
+        "My\\.Show\\.S02E(?=.*ADWeb) => My.Show.S01E\\",
+        positive_samples=[("My.Show.S02E01.2026-ADWeb.mkv", 1, 1)],
+    )
+    assert not r_bs.passed and r_bs.stage_failed == "syntax"
+
+    # 顶层 | 分支绕过锚点检查
+    r_alt = guard_rules.verify_custom_identifier_rule(
+        "Sousou\\.no\\.Frieren\\.S02E|S02E => Sousou.no.Frieren.S01E",
+        positive_samples=[("Sousou.no.Frieren.S02E01.mkv", 1, 1)],
+    )
+    assert not r_alt.passed and r_alt.stage_failed == "syntax"
+
+    # 可选组绕过锚点检查
+    r_opt = guard_rules.verify_custom_identifier_rule(
+        "(?:Sousou\\.no\\.Frieren\\.)?S02E => Sousou.no.Frieren.S01E",
+        positive_samples=[("Sousou.no.Frieren.S02E01.mkv", 1, 1)],
+    )
+    assert not r_opt.passed and r_opt.stage_failed == "syntax"
+
+    # 负向前瞻绕过锚点检查
+    r_neg = guard_rules.verify_custom_identifier_rule(
+        "(?!BreakingBad)S02E => S01E",
+        positive_samples=[("Show.S02E01.mkv", 1, 1)],
+    )
+    assert not r_neg.passed and r_neg.stage_failed == "syntax"
+
+    # 嵌套量词 ReDoS 拒绝
+    r_redos = guard_rules.verify_custom_identifier_rule(
+        "(Sousou+)+\\.S02E => Sousou.S01E",
+        positive_samples=[("Sousou.S02E01.mkv", 1, 1)],
+    )
+    assert not r_redos.passed and r_redos.stage_failed == "syntax"
+
+    # 捕获组在 front/back 中不会错位（M5）
+    r_cap = guard_rules.verify_custom_identifier_rule(
+        "My\\.Show\\.S02E(?=.*ADWeb) => My.Show.S01E && (S01E) <> (\\.2026) >> EP+10",
+        positive_samples=[("My.Show.S02E01.2026.1080p-ADWeb.mkv", 1, 11)],
+        expected_offset=10,
+    )
+    assert r_cap.passed is True
+    assert r_cap.sample_outputs[0]["episode"] == 11
+
+    # expected_offset 不一致时拒绝
+    r_off_mismatch = guard_rules.verify_custom_identifier_rule(
+        "My\\.Show\\.S02E(?=.*ADWeb) => My.Show.S01E && S01E <> \\.2026 >> EP+10",
+        positive_samples=[("My.Show.S02E01.2026.1080p-ADWeb.mkv", 1, 11)],
+        expected_offset=0,
+    )
+    assert not r_off_mismatch.passed and r_off_mismatch.stage_failed == "syntax"
+
+
+def test_synthesize_candidate_rule_edge_cases_year_before_no_year_and_single_digit():
+    # 1) 年份在 S02E01 之前
+    t1 = "Frieren.2026.S02E01.1080p.WEB-DL-ADWeb.mkv"
+    r1 = guard_rules.synthesize_candidate_rule(t1, source_season=2, target_season=1, episode_offset=28, torrent_year=2026)
+    assert r1 is not None
+    sb1 = guard_rules.verify_custom_identifier_rule(
+        r1,
+        positive_samples=guard_rules.build_positive_samples_for_torrent(t1, source_season=2, target_season=1, episode_offset=28),
+        expected_offset=28,
+        regression_filenames=["Other.2026.S02E01.1080p-ADWeb.mkv"],
+    )
+    assert sb1.passed and "1080p" in sb1.sample_outputs[0]["output"]
+
+    # 2) 无年份标题：绝不篡改 2160p / H265 数字！
+    t2 = "Sousou.no.Frieren.S02E01.2160p.WEB-DL.H265-ADWeb.mkv"
+    r2 = guard_rules.synthesize_candidate_rule(t2, source_season=2, target_season=1, episode_offset=28, torrent_year=None)
+    assert r2 is not None
+    sb2 = guard_rules.verify_custom_identifier_rule(
+        r2,
+        positive_samples=guard_rules.build_positive_samples_for_torrent(t2, source_season=2, target_season=1, episode_offset=28),
+        expected_offset=28,
+    )
+    assert sb2.passed
+    assert "2160p" in sb2.sample_outputs[0]["output"]
+    assert "H265" in sb2.sample_outputs[0]["output"]
+    assert sb2.sample_outputs[0]["episode"] == 29
+
+    # 3) 单位数季号 S2E01
+    t3 = "Sousou.no.Frieren.S2E01.2026.1080p-ADWeb.mkv"
+    r3 = guard_rules.synthesize_candidate_rule(t3, source_season=2, target_season=1, episode_offset=28, torrent_year=2026)
+    assert r3 is not None
+    sb3 = guard_rules.verify_custom_identifier_rule(
+        r3,
+        positive_samples=guard_rules.build_positive_samples_for_torrent(t3, source_season=2, target_season=1, episode_offset=28),
+        expected_offset=28,
+    )
+    assert sb3.passed and sb3.sample_outputs[0]["episode"] == 29
+
+
+# ------------------------------------------------------------------
+# 4. 非 TMDB media_source 隔离、跨季/超集巡检与 LLM JSON 稳健解析（M1 / M9）
+# ------------------------------------------------------------------
+
+
+def test_non_tmdb_media_source_is_ignored_and_episode_out_of_range_detected():
+    rows = [
+        # Douban 源不得误当 TMDB ID
+        {"status": True, "type": "电视剧", "media_source": "douban", "media_id": "104", "title": "豆瓣剧", "seasons": "S05", "episodes": "E01", "src": "/dl/Douban.2020.S05E01.mkv"},
+        # 合法 TMDB 源：跨年混入 + 季越界（2 条）+ 集越界
+        {"status": True, "type": "电视剧", "media_source": "themoviedb", "media_id": "67063", "title": "一人之下", "seasons": "S01", "episodes": "E01", "src": "/dl/The.Outcast.2016.S01E01.mkv"},
+        {"status": True, "type": "电视剧", "media_source": "themoviedb", "media_id": "67063", "title": "一人之下", "seasons": "S01", "episodes": "E44", "src": "/dl/The.Outcast.2020.S01E44.mp4"},
+        {"status": True, "type": "电视剧", "media_source": "themoviedb", "media_id": "104", "title": "射雕英雄传", "seasons": "S05", "episodes": "E11", "src": "/dl/LOCH.S05E11.mkv"},
+        {"status": True, "type": "电视剧", "media_source": "themoviedb", "media_id": "104", "title": "射雕英雄传", "seasons": "S05", "episodes": "E13", "src": "/dl/LOCH.S05E13.mkv"},
+    ]
+    tmdb_map = {
+        104: [guard_rules.TmdbSeasonInfo(season_number=1, episode_count=59, air_year=1983)],
+        67063: [
+            guard_rules.TmdbSeasonInfo(season_number=1, episode_count=12, air_year=2016),
+            guard_rules.TmdbSeasonInfo(season_number=3, episode_count=8, air_year=2020),
+        ],
+    }
+    findings = guard_rules.audit_transfer_history_rows(rows, tmdb_seasons_by_id=tmdb_map)
+    assert not any(f.title == "豆瓣剧" for f in findings)
+    sor = next(f for f in findings if f.kind == "season_out_of_range")
+    assert sor.transfer_count == 2
+    assert any(f.kind == "episode_out_of_range" and f.tmdb_id == 67063 for f in findings)
+    assert any(f.kind == "multi_year_same_season" and f.tmdb_id == 67063 for f in findings)
+
+    # 订阅巡检：豆瓣订阅与连续周更无断层订阅不误报 multi_cour_offset_hint
+    subs = [
+        {"id": 1, "name": "豆瓣剧", "season": 1, "effect": "", "state": "R", "best_version": False, "lack_episode": 5, "total_episode": 30, "media_source": "douban", "media_id": "209867"},
+        {"id": 2, "name": "连更周番", "season": 1, "effect": "", "state": "R", "best_version": False, "lack_episode": 5, "total_episode": 30, "media_source": "themoviedb", "media_id": "777"},
+        {"id": 3, "name": "芙莉莲", "season": 1, "effect": "", "state": "R", "best_version": False, "lack_episode": 10, "total_episode": 38, "media_source": "themoviedb", "media_id": "209867"},
+    ]
+    s1_eps = {
+        209867: [
+            guard_rules.TmdbEpisodeInfo(episode_number=28, air_date="2024-03-22"),
+            guard_rules.TmdbEpisodeInfo(episode_number=29, air_date="2026-01-16"),
+        ],
+        777: [
+            guard_rules.TmdbEpisodeInfo(episode_number=1, air_date="2025-12-27"),
+            guard_rules.TmdbEpisodeInfo(episode_number=2, air_date="2026-01-03"),
+        ],
+    }
+    sub_f = guard_rules.audit_subscriptions(subs, season1_episodes_by_tmdb=s1_eps, current_year=2026)
+    assert len(sub_f) == 1 and sub_f[0].sub_id == 3 and sub_f[0].suggested_offset == 28
+
+
+def test_llm_parser_handles_regex_braces_in_prose_and_string_false():
+    prose = '建议匹配 S02E\\d{1,2}，结论如下：{"verdict": "offset_rule", "confidence": "high", "target_season": 1, "episode_offset": 28, "reason": "合并季"}'
+    v = llm_reviewer.parse_download_verdict_response(prose)
+    assert v.verdict == "offset_rule" and v.episode_offset == 28
+
+    a = llm_reviewer.parse_transfer_anomaly_response('{"is_real_misroute": "false", "confidence": "high", "reason": "正常洗版"}')
+    assert a.is_real_misroute is False
+
+
+# ------------------------------------------------------------------
+# 5. 只读大模型决策辅助工具测试（guard_tools.py）
+# ------------------------------------------------------------------
+
+
+def test_guard_tools_runtime_and_multi_round_loop():
+    runtime = guard_tools.GuardToolRuntime(
+        fetch_tmdb_episodes=lambda tid, s: [
+            guard_rules.TmdbEpisodeInfo(episode_number=28, air_date="2024-03-22", name="E28"),
+            guard_rules.TmdbEpisodeInfo(episode_number=29, air_date="2026-01-16", name="E29"),
+        ],
+        search_tmdb_tv=lambda q: [{"tmdb_id": 209867, "title": "葬送的芙莉莲", "year": "2023"}],
+        list_torrent_files=lambda h, d: ["Sousou.no.Frieren.S02E01.2026-ADWeb.mkv"],
+        list_show_transfers=lambda tid: [{"seasons": "S01", "src": "/dl/Frieren.2023.S01E01.mkv"}],
+        read_custom_rules=lambda: ["Old => New"],
+        simulate_rule=guard_rules.fallback_simulate_mp_rule,
+        default_download_hash="h1",
+        default_downloader="qb",
+        max_total_calls=5,
+    )
+
+    out_files = json.loads(runtime.dispatch_sync("list_torrent_files", {}))
+    assert out_files["total_files"] == 1
+    out_test = json.loads(
+        runtime.dispatch_sync(
+            "test_custom_rule",
+            {
+                "rule": "Sousou\\.no\\.Frieren\\.S02E(?=.*ADWeb) => Sousou.no.Frieren.S01E && S01E <> \\.2026 >> EP+28",
+                "sample_filenames": ["Sousou.no.Frieren.S02E01.2026-ADWeb.mkv"],
+            },
+        )
+    )
+    assert out_test["valid"] is True and out_test["results"][0]["episode"] == 29
+
+    # 模拟多轮工具调用 + 终轮输出 JSON
+    class _FakeBoundLLM:
+        def __init__(self):
+            self.calls = 0
+
+        async def ainvoke(self, messages):
+            self.calls += 1
+            if self.calls == 1:
+                return SimpleNamespace(
+                    content="",
+                    tool_calls=[{"id": "tc1", "name": "get_tmdb_season_episodes", "args": {"tmdb_id": 209867, "season": 1}}],
+                )
+            return SimpleNamespace(
+                content='{"verdict": "offset_rule", "confidence": "high", "target_season": 1, "episode_offset": 28, "reason": "核实为合并季"}',
+                tool_calls=[],
+            )
+
+    class _FakeLLM:
+        def bind_tools(self, tools):
+            assert len(tools) == 6
+            return _FakeBoundLLM()
+
+    res = asyncio.run(guard_tools.run_tool_assisted_review(_FakeLLM(), "sys", "user", runtime))
+    assert res.tool_supported is True
+    assert res.rounds_used == 2
+    assert "offset_rule" in res.content
+
+    # 不支持 bind_tools 的模型无缝返回 tool_supported=False
+    res_no = asyncio.run(guard_tools.run_tool_assisted_review(SimpleNamespace(), "sys", "user", runtime))
+    assert res_no.tool_supported is False
+
+
+# ------------------------------------------------------------------
+# 6. .strm 刷新安全：中断不覆写基线、未索引防饥饿、防符号链接/超大文件（C4 / M7 / M8）
+# ------------------------------------------------------------------
+
+
+def test_strm_stop_abort_preserves_state_and_unresolved_backoff(tmp_path: Path):
+    strm_dir = tmp_path / "strms" / "Show"
+    strm_dir.mkdir(parents=True)
+    f1 = strm_dir / "Show.S01E01.strm"
+    f2 = strm_dir / "Show.S01E02.strm"
+    f1.write_text("http://115/old1\n", encoding="utf-8")
+    f2.write_text("http://115/old2\n", encoding="utf-8")
+    old_t = time.time() - 3600
+    os.utime(f1, (old_t, old_t))
+    os.utime(f2, (old_t, old_t))
+
+    # 符号链接和超大文件应跳过
+    sym = strm_dir / "Link.S01E03.strm"
+    sym.symlink_to(f1)
+    big = strm_dir / "Huge.S01E04.strm"
+    big.write_bytes(b"A" * (strm_sync.MAX_STRM_FILE_BYTES + 10))
+    os.utime(big, (old_t, old_t))
+
+    # 1) 提前置 stop_event -> aborted=True，不丢弃旧基线
+    stop = threading.Event()
+    stop.set()
+    orig_state = {"Show/Show.S01E01.strm": {"sha": "keep_me", "attempts": 0}}
+    cands_ab, state_ab, _, aborted = strm_sync.scan_strm_candidates(tmp_path / "strms", orig_state, now=time.time(), stop_event=stop)
+    assert aborted is True
+    assert cands_ab == []
+    assert state_ab == orig_state
+
+    # 2) 正常建基线（忽略符号链接与超大文件）
+    cands1, state1, is_init, aborted1 = strm_sync.scan_strm_candidates(tmp_path / "strms", {}, now=time.time())
+    assert is_init is True and aborted1 is False and len(state1) == 2
+
+    # 3) 同路径覆盖 + run_strm_sync 未索引防饥饿验证
+    mod, PluginCls, _FakeEvent, _FakeMSH = _load_plugin_class()
+    plugin = PluginCls()
+    plugin._data_dir = tmp_path / "pdata"
+    plugin.init_plugin({"enabled": True, "enable_strm_sync": True, "strm_root": str(tmp_path / "strms"), "strm_max_per_run": 1})
+    strm_sync.save_strm_state(plugin._get_strm_state_file(), state1)
+
+    now_t = time.time()
+    f1.write_text("http://115/new1\n", encoding="utf-8")
+    f2.write_text("http://115/new2\n", encoding="utf-8")
+    os.utime(f1, (now_t - 120, now_t - 120))  # 更新更近（排第 1）但故意不在 Emby 中
+    os.utime(f2, (now_t - 240, now_t - 240))  # 更新稍早（排第 2）在 Emby 中
+
+    fake_client = MagicMock()
+    fake_client.build_path_to_id_map.return_value = {f"{tmp_path / 'strms'}/Show/Show.S01E02.strm": "emby_2"}
+    fake_client.refresh_mediainfo_batch.return_value = (True, "ok")
+
+    with patch.object(plugin, "_create_emby_client", return_value=(fake_client, "Emby")):
+        # 第 1 轮处理排第 1 的未索引 f1，并记录退避；不会永久饿死 f2
+        r1 = plugin.run_strm_sync(trigger="manual")
+        assert r1["summary"]["unresolved_count"] == 1
+        assert r1["summary"]["refreshed_count"] == 0
+
+        # 第 2 轮 f1 进入冷却退避，立刻轮到 f2 并成功刷新！
+        r2 = plugin.run_strm_sync(trigger="manual")
+        assert r2["summary"]["refreshed_count"] == 1
+        fake_client.refresh_mediainfo_batch.assert_called_once()
+
+
+def test_dv_profile5_strict_profile_and_emby_refresh_stop():
+    assert strm_sync.is_dv_profile5_stream({"Type": "Video", "DvProfile": 5}) is True
+    # 明确声明 DvProfile=8 时即使 DisplayTitle 有混淆词也返回 False
+    assert strm_sync.is_dv_profile5_stream({"Type": "Video", "DvProfile": 8, "DisplayTitle": "PROFILE 5"}) is False
+
+    client = strm_sync.EmbyGuardClient("192.168.1.2:8096/emby/", "secret_key_xyz")
+    stop = threading.Event()
+    stop.set()
+    with patch.object(client, "_post_json", side_effect=[(200, "ok"), (204, "")]):
+        ok, msg = client.refresh_mediainfo_batch([({"rel": "a.strm"}, "/m/a.strm", "id1")], settle_delay=5.0, stop_event=stop)
+        assert ok is False and "停止信号" in msg
+    client.close()
+
+
+# ------------------------------------------------------------------
+# 7. 插件端到端：_simulate_mp_rule 失败不回退、自动写规则+撤回、全路由 FastAPI 鉴权与三键信封（C3 / M10 / M11）
+# ------------------------------------------------------------------
+
+
+def test_simulate_mp_rule_does_not_swallow_host_runtime_errors():
+    mod, PluginCls, _FakeEvent, _FakeMSH = _load_plugin_class()
+    plugin = PluginCls()
+
+    fake_words = types.ModuleType("app.core.meta.words")
+    fake_meta = types.ModuleType("app.core.metainfo")
+
+    class _BoomWords:
+        def prepare(self, *_a, **_kw):
+            raise RuntimeError("boom in host WordsMatcher")
+
+    fake_words.WordsMatcher = _BoomWords
+    fake_meta.MetaInfo = lambda *a, **kw: None
+
+    with patch.dict(
+        sys.modules,
+        {
+            "app.core": types.ModuleType("app.core"),
+            "app.core.meta": types.ModuleType("app.core.meta"),
+            "app.core.meta.words": fake_words,
+            "app.core.metainfo": fake_meta,
+        },
+    ):
+        res = plugin._simulate_mp_rule("Show\\.S02E => Show.S01E", "Show.S02E01.mkv")
+        assert res.applied_words == ()
+        assert "boom in host WordsMatcher" in res.error
+
+
+def test_extract_download_candidate_does_not_default_unknown_to_tv_and_handles_s00():
+    mod, PluginCls, _FakeEvent, _FakeMSH = _load_plugin_class()
+    cand_unknown = PluginCls._extract_download_candidate(
+        {
+            "hash": "h0",
+            "context": {
+                "torrent_info": {"title": "Some.Movie.2025.2160p"},
+                "media_info": {"tmdb_id": 12345},
+            },
+        }
+    )
+    assert cand_unknown is not None and cand_unknown.media_type == ""
+
+    cand_s00 = PluginCls._extract_download_candidate(
+        {
+            "hash": "h1",
+            "context": {
+                "torrent_info": {"title": "Show.S00E01.2025.1080p", "description": "第2季特别篇"},
+                "meta_info": {"begin_season": 0},
+                "media_info": {"type": "电视剧", "media_source": "themoviedb", "media_id": "209867"},
+            },
+        }
+    )
+    assert cand_s00 is not None and cand_s00.meta_season == 0 and cand_s00.tmdb_id == 209867
+
+
+def test_plugin_frieren_auto_apply_and_full_fastapi_endpoints():
+    mod, PluginCls, _FakeEvent, _FakeMSH = _load_plugin_class()
+    plugin = PluginCls()
+    plugin.init_plugin({"enabled": True, "enable_download_guard": True, "enable_llm": True, "notify": True})
+
+    # 默认即开启自主决策（自动写识别词 + 错配暂停，绝不自动删文件）
+    _, defaults = plugin.get_form()
+    assert defaults["auto_apply_rules"] is True
+    assert defaults["auto_pause_mismatch"] is True
+
+    stored_rules = ["# existing", "Old.Show => New.Show"]
+    cand = guard_rules.TorrentCandidate(
+        download_hash="frieren_hash_1",
+        downloader="qb",
+        torrent_title="Sousou.no.Frieren.S02E01.2026.2160p.WEB-DL.H265.AAC-ADWeb",
+        torrent_subtitle="葬送的芙莉莲 第二季 第01集",
+        media_type="tv",
+        tmdb_id=209867,
+        media_title="葬送的芙莉莲",
+        media_year=2023,
+        meta_season=2,
+        meta_begin_episode=1,
+        meta_year=2026,
+        episodes=(1,),
+    )
+    tmdb_seasons = [guard_rules.TmdbSeasonInfo(season_number=1, episode_count=38, air_year=2023)]
+    tmdb_eps = [
+        guard_rules.TmdbEpisodeInfo(episode_number=28, air_date="2024-03-22"),
+        guard_rules.TmdbEpisodeInfo(episode_number=29, air_date="2026-01-16"),
+    ]
+    llm_reply = json.dumps(
+        {
+            "verdict": "offset_rule",
+            "confidence": "high",
+            "target_season": 1,
+            "episode_offset": 99,  # 故意错数，验证强锚定 TMDB 算出的 28
+            "proposed_rule": "",
+            "reason": "合并季第二篇章，需偏移28集",
+        },
+        ensure_ascii=False,
+    )
+
+    routes = plugin.get_api()
+    assert len(routes) == 7
+    for r in routes:
+        assert r.get("allow_anonymous") is True
+        assert r.get("dependencies")
+
+    app = FastAPI()
+    for r in routes:
+        app.add_api_route(
+            f"/plugin/LibraryGuard{r['path']}",
+            r["endpoint"],
+            methods=r["methods"],
+            dependencies=r["dependencies"],
+        )
+
+    def _fake_verify_token(request, response, jwt_token=None, api_key=None, api_token=None):
+        if jwt_token == "admin-jwt":
+            return SimpleNamespace(super_user=True, username="admin")
+        if jwt_token == "user-jwt":
+            return SimpleNamespace(super_user=False, username="guest")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="未认证")
+
+    with (
+        patch.object(mod, "_import_host_security", return_value=_fake_verify_token),
+        patch.object(plugin, "_fetch_tmdb_seasons", return_value=tmdb_seasons),
+        patch.object(plugin, "_fetch_tmdb_episodes", return_value=tmdb_eps),
+        patch.object(plugin, "_call_llm_sync", return_value=llm_reply),
+        patch.object(plugin, "_read_custom_identifiers", side_effect=lambda: (list(stored_rules), False)),
+        patch.object(plugin, "_write_custom_identifiers", side_effect=lambda rules, as_str=False: stored_rules.__setitem__(slice(None), list(rules))),
+        patch.object(plugin, "_collect_regression_filenames", return_value=["Breaking.Bad.S02E01.2009-GROUP.mkv"]),
+        patch.object(plugin, "_pause_torrent", return_value=True) as mock_pause,
+        patch.object(plugin, "_resume_torrent", return_value=True),
+        patch.object(plugin, "_remove_torrent", return_value=True),
+        patch.object(plugin, "_load_recent_transfer_rows", return_value=[]),
+        patch.object(plugin, "_load_active_subscriptions", return_value=[]),
+        patch.object(plugin, "_create_emby_client", side_effect=strm_sync.EmbyGuardError("未配置 Emby")),
+    ):
+        # 自动写识别词（无需暂停种子）
+        res = plugin.inspect_download_candidate(cand)
+        assert res["action"] == "rule_applied"
+        assert "EP+28" in res["rule"]
+        mock_pause.assert_not_called()
+
+        client = TestClient(app)
+        assert client.post("/plugin/LibraryGuard/audit_now").status_code == 401
+        assert client.post("/plugin/LibraryGuard/audit_now", headers={"Authorization": "Bearer user-jwt"}).status_code == 403
+
+        headers = {"Authorization": "Bearer admin-jwt"}
+        # 1) rollback_rule
+        ledger = plugin.get_data("rule_ledger")
+        r_rb = client.post("/plugin/LibraryGuard/rollback_rule", json={"id": ledger[0]["id"]}, headers=headers)
+        assert r_rb.status_code == 200 and set(r_rb.json().keys()) == {"success", "message", "data"}
+        assert r_rb.json()["success"] is True
+        assert stored_rules == ["# existing", "Old.Show => New.Show"]
+
+        # 2) apply_rule & dismiss_rule
+        plugin.save_data(
+            "pending_rules",
+            [
+                {
+                    "id": "p_apply",
+                    "title": "一人之下",
+                    "rule": "The\\.Outcast\\.S01(?=.*ADWeb) => The.Outcast.S03",
+                    "reason": "第3季错标S01",
+                    "expected_offset": 0,
+                    "positive_samples": [["The.Outcast.S01E01.2020.WEB-DL-ADWeb.mkv", 3, 1]],
+                },
+                {"id": "p_dismiss", "title": "忽略测试", "rule": "A => B", "reason": "test"},
+            ],
+        )
+        r_ap = client.post("/plugin/LibraryGuard/apply_rule", json={"id": "p_apply"}, headers=headers)
+        assert r_ap.status_code == 200 and set(r_ap.json().keys()) == {"success", "message", "data"}
+        assert r_ap.json()["success"] is True
+
+        r_dm = client.post("/plugin/LibraryGuard/dismiss_rule", json={"id": "p_dismiss"}, headers=headers)
+        assert r_dm.status_code == 200 and set(r_dm.json().keys()) == {"success", "message", "data"}
+        assert r_dm.json()["success"] is True
+
+        # 3) torrent_action (resume / delete / ignore)
+        plugin.save_data(
+            "intercepted_downloads",
+            [
+                {"id": "t1", "title": "错配1", "download_hash": "h1", "downloader": "qb", "status": "paused"},
+                {"id": "t2", "title": "错配2", "download_hash": "h2", "downloader": "qb", "status": "paused"},
+                {"id": "t3", "title": "错配3", "download_hash": "h3", "downloader": "qb", "status": "open"},
+            ],
+        )
+        for tid, act in (("t1", "resume"), ("t2", "delete"), ("t3", "ignore")):
+            rt = client.post("/plugin/LibraryGuard/torrent_action", json={"id": tid, "action": act}, headers=headers)
+            assert rt.status_code == 200 and set(rt.json().keys()) == {"success", "message", "data"}
+            assert rt.json()["success"] is True
+
+        # 4) audit_now, sync_strm_now, dismiss_finding
+        for ep, body in (
+            ("/plugin/LibraryGuard/audit_now", None),
+            ("/plugin/LibraryGuard/sync_strm_now", {"dry_run": True}),
+            ("/plugin/LibraryGuard/dismiss_finding", {"id": "eff:1"}),
+        ):
+            rr = client.post(ep, json=body, headers=headers)
+            assert rr.status_code == 200 and set(rr.json().keys()) == {"success", "message", "data"}
+
+
+def test_plugin_ui_semantic_colors_dv_samples_and_services():
+    mod, PluginCls, _FakeEvent, _FakeMSH = _load_plugin_class()
+    plugin = PluginCls()
+    plugin.init_plugin({"enabled": True, "enable_strm_sync": True, "strm_root": "/media/strm"})
+
+    services = plugin.get_service()
+    assert len(services) == 2
+    assert all(s["trigger"].timezone == "Asia/Shanghai" for s in services)
+
+    plugin.save_data(
+        "intercepted_downloads",
+        [{"id": "d1", "time": "2026-12-29 11:00:00", "title": "测试剧", "status": "paused", "download_hash": "h1", "reason": "错季"}],
+    )
+    plugin.save_data(
+        "last_audit",
+        {
+            "time": "2026-12-29 11:00:00",
+            "dv_p5": {"p5_count": 1, "samples": [{"title": "测试片", "type": "Movie", "year": 2025}]},
+        },
+    )
+    pages = plugin.get_page()
+    allowed_colors = {"primary", "secondary", "success", "info", "warning", "error"}
+    page_json = json.dumps(pages, ensure_ascii=False)
+    assert "删除种子和文件" in page_json
+    assert "测试片" in page_json
+
+    def _walk_colors(node):
+        if isinstance(node, dict):
+            props = node.get("props")
+            if isinstance(props, dict) and "color" in props:
+                assert props["color"] in allowed_colors, f"发现非原生语义色: {props['color']}"
+            for v in node.values():
+                _walk_colors(v)
+        elif isinstance(node, list):
+            for x in node:
+                _walk_colors(x)
+
+    _walk_colors(pages)
+
+
+def test_sdk_queries_typed_objects_media_chain_and_stop_event_short_circuit():
+    mod, PluginCls, _FakeEvent, _FakeMSH = _load_plugin_class()
+
+    # 1) app.sdk.queries 强类型调用（TransferHistoryFilter / SubscriptionFilter / QueryPageRequest / has_next）
+    calls = {"transfer": [], "sub": []}
+
+    class _TF:
+        def __init__(self, status=None):
+            self.status = status
+
+    class _SF:
+        pass
+
+    class _PR:
+        def __init__(self, page=1, count=50):
+            self.page = page
+            self.count = count
+
+    def _fake_list_transfer(flt, req):
+        assert isinstance(flt, _TF) and flt.status is True
+        assert isinstance(req, _PR) and req.count == 100
+        calls["transfer"].append(req.page)
+        return SimpleNamespace(
+            items=[SimpleNamespace(id=1, status=True, type="电视剧", title="测试", media_source="themoviedb", media_id="100", seasons="S01", episodes="E01", src="/a.mkv", dest="/b.mkv", date="2099-01-01 00:00:00")],
+            has_next=False,
+        )
+
+    def _fake_list_sub(flt, req):
+        assert isinstance(flt, _SF)
+        assert isinstance(req, _PR) and req.count == 100
+        calls["sub"].append(req.page)
+        return SimpleNamespace(
+            items=[SimpleNamespace(id=9, name="订阅", season=1, effect="", state="R", best_version=False, lack_episode=1, total_episode=20, media_source="themoviedb", media_id="100")],
+            has_next=False,
+        )
+
+    fake_queries = types.ModuleType("app.sdk.queries")
+    fake_queries.MAX_QUERY_PAGE_SIZE = 100
+    fake_queries.QueryPageRequest = _PR
+    fake_queries.TransferHistoryFilter = _TF
+    fake_queries.SubscriptionFilter = _SF
+    fake_queries.list_transfer_history = _fake_list_transfer
+    fake_queries.list_subscriptions = _fake_list_sub
+
+    with patch.dict(sys.modules, {"app": types.ModuleType("app"), "app.sdk": types.ModuleType("app.sdk"), "app.sdk.queries": fake_queries}):
+        t_rows = PluginCls._load_recent_transfer_rows(30)
+        s_rows = PluginCls._load_active_subscriptions()
+        assert len(t_rows) == 1 and calls["transfer"] == [1]
+        assert len(s_rows) == 1 and calls["sub"] == [1]
+
+    # 2) _search_tmdb_tv 调用 MediaChain().search_medias(meta=..., media_source=MediaSource.TMDB)
+    captured = {}
+
+    class _FakeMediaChain:
+        def search_medias(self, *, meta=None, media_source=None):
+            captured["meta"] = meta
+            captured["media_source"] = media_source
+            return [SimpleNamespace(type="tv", tmdb_id=209867, title="葬送的芙莉莲", year="2023", overview="简介")]
+
+    class _FakeMediaSource(Enum):
+        TMDB = "themoviedb"
+
+    class _FakeMediaType(Enum):
+        TV = "电视剧"
+
+    fake_chain_media = types.ModuleType("app.chain.media")
+    fake_chain_media.MediaChain = _FakeMediaChain
+    fake_types = types.ModuleType("app.schemas.types")
+    fake_types.MediaSource = _FakeMediaSource
+    fake_types.MediaType = _FakeMediaType
+    fake_sdk_media = types.ModuleType("app.sdk.media")
+    fake_sdk_media.MetaInfo = lambda q, force_video=False, mtype=None: SimpleNamespace(name="", cn_name="", type=mtype)
+
+    with patch.dict(
+        sys.modules,
+        {
+            "app": types.ModuleType("app"),
+            "app.chain": types.ModuleType("app.chain"),
+            "app.chain.media": fake_chain_media,
+            "app.schemas": types.ModuleType("app.schemas"),
+            "app.schemas.types": fake_types,
+            "app.sdk": types.ModuleType("app.sdk"),
+            "app.sdk.media": fake_sdk_media,
+        },
+    ):
+        found = PluginCls._search_tmdb_tv("葬送的芙莉莲")
+        assert len(found) == 1 and found[0]["tmdb_id"] == 209867
+        assert captured["media_source"] == _FakeMediaSource.TMDB
+        assert captured["meta"].cn_name == "葬送的芙莉莲"
+
+    # 3) stop_event 置位时 _invoke_host_llm 不得继续降级调用第二次 llm.ainvoke
+    ainvoke_calls = []
+
+    class _FakeStopLLM:
+        def bind_tools(self, _tools):
+            return self
+
+        async def ainvoke(self, _msgs):
+            ainvoke_calls.append(1)
+            return SimpleNamespace(content="should not run", tool_calls=[])
+
+    class _FakeLLMHelper:
+        @staticmethod
+        async def get_llm(**_kw):
+            return _FakeStopLLM()
+
+        @staticmethod
+        async def close_llm(_llm):
+            pass
+
+        @staticmethod
+        def extract_text_content(x):
+            return str(x or "")
+
+    fake_llm_helper = types.ModuleType("app.agent.llm.helper")
+    fake_llm_helper.LLMHelper = _FakeLLMHelper
+    stop = threading.Event()
+    stop.set()
+    rt = guard_tools.GuardToolRuntime(
+        fetch_tmdb_episodes=lambda *a: [],
+        search_tmdb_tv=lambda *a: [],
+        list_torrent_files=lambda *a: [],
+        list_show_transfers=lambda *a: [],
+        read_custom_rules=lambda: [],
+        simulate_rule=guard_rules.fallback_simulate_mp_rule,
+    )
+    with patch.dict(
+        sys.modules,
+        {
+            "app": types.ModuleType("app"),
+            "app.agent": types.ModuleType("app.agent"),
+            "app.agent.llm": types.ModuleType("app.agent.llm"),
+            "app.agent.llm.helper": fake_llm_helper,
+        },
+    ):
+        out = asyncio.run(PluginCls._invoke_host_llm("sys", "user", tool_runtime=rt, stop_event=stop))
+        assert out == ""
+        assert ainvoke_calls == []
+
+    # 4) guard_tools 拒绝 bool 参数 + 长季保留末尾最新集数
+    assert "error" in json.loads(rt.dispatch_sync("get_tmdb_season_episodes", {"tmdb_id": True, "season": 1}))
+    long_eps = [guard_rules.TmdbEpisodeInfo(episode_number=i, air_date=f"{2020 + (i // 10)}-01-01") for i in range(1, 101)]
+    rt_long = guard_tools.GuardToolRuntime(
+        fetch_tmdb_episodes=lambda *a: long_eps,
+        search_tmdb_tv=lambda *a: [],
+        list_torrent_files=lambda *a: [],
+        list_show_transfers=lambda *a: [],
+        read_custom_rules=lambda: [],
+        simulate_rule=guard_rules.fallback_simulate_mp_rule,
+    )
+    ep_res = json.loads(rt_long.dispatch_sync("get_tmdb_season_episodes", {"tmdb_id": 1, "season": 1}))
+    ep_nums = [e["ep"] for e in ep_res["episodes"]]
+    assert 1 in ep_nums and 100 in ep_nums
+
