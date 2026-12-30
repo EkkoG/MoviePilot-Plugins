@@ -6618,17 +6618,103 @@ def test_v260_cold_audit_regressions(tmp_path):
     assert sdk_calls[0][1]["count"] == 100
 
 
+def test_v261_form_and_page_layout_refactor():
+    """v2.6.1: 验证配置页分层与折叠面板（全量 32 键无遗漏/无模型键碰撞）以及详情页首屏精简与归档折叠。"""
+    _mod, PluginCls, _FakeEvent, _FakeMSH = _load_plugin_class()
+    plugin = PluginCls()
+    plugin.init_plugin({"enabled": True, "notify": True})
 
+    allowed_colors = {"primary", "secondary", "success", "info", "warning", "error"}
 
+    def _walk_nodes(node):
+        if isinstance(node, dict):
+            yield node
+            for v in node.values():
+                yield from _walk_nodes(v)
+        elif isinstance(node, list):
+            for x in node:
+                yield from _walk_nodes(x)
 
+    # 1) 配置页 get_form() 校验：32 个配置键全部唯一绑定、折叠面板 value 不与 defaults 键碰撞、仅用语义色
+    form, defaults = plugin.get_form()
+    bound_models = []
+    panel_values = []
+    for n in _walk_nodes(form):
+        props = n.get("props") if isinstance(n.get("props"), dict) else {}
+        if "model" in props:
+            bound_models.append(props["model"])
+        if "color" in props:
+            assert props["color"] in allowed_colors, f"配置页发现非语义色: {props['color']}"
+        if n.get("component") == "VExpansionPanel":
+            val = props.get("value")
+            panel_values.append(val)
+            assert val not in defaults, f"面板 value 与 FormRender model 键冲突: {val}"
+        # 检查非 model 的普通字符串 props 均不会与 defaults 键意外碰撞（FormRender.vue line 79 契约）
+        for pk, pv in props.items():
+            if pk != "model" and isinstance(pv, str):
+                assert pv not in defaults, f"属性 {pk}={pv!r} 与 defaults 键重名，会被 FormRender 误绑定"
 
+    assert len(bound_models) == len(set(bound_models)), "存在重复绑定的表单 model 键"
+    assert set(bound_models) == set(defaults.keys()), f"表单与默认配置键不一致: diff={set(bound_models) ^ set(defaults.keys())}"
+    assert panel_values == ["sec_llm", "sec_retry", "sec_strm"]
 
+    # 2) 详情页 get_page() 校验：待处理项留在首屏顶层，历史/规则/流水/P5 全部收纳进默认折叠面板
+    plugin.save_data(
+        "intercepted_transfers",
+        [
+            {"id": "tr_open", "time": "2026-12-30 08:00:00", "kind": "transfer_guard", "title": "待核剧集", "status": "blocked", "reason": "错季"},
+            {"id": "tr_done", "time": "2026-12-30 07:00:00", "kind": "overwrite_guard", "title": "已保护剧集", "status": "protected", "reason": "拒绝降级"},
+        ],
+    )
+    plugin.save_data(
+        "intercepted_downloads",
+        [
+            {"id": "dl_open", "time": "2026-12-30 08:10:00", "title": "待核种子", "status": "paused", "download_hash": "abc", "reason": "跨季"},
+            {"id": "dl_done", "time": "2026-12-30 07:10:00", "title": "已忽略种子", "status": "ignored", "download_hash": "def", "reason": "旧记录"},
+        ],
+    )
+    plugin.save_data("pending_rules", [{"id": "pr1", "title": "待确认剧", "rule": "A => B", "reason": "建议"}])
+    plugin.save_data("sub_rule_ledger", [{"sub_id": 101, "title": "生效订阅", "season": 1, "rules": ["X => Y"], "status": "applied"}])
+    plugin.save_data("rule_ledger", [{"id": "g1", "title": "全局剧", "rule": "G => H", "status": "applied"}])
+    plugin.save_data(
+        "sub_field_ledger",
+        [{"id": "sf1", "sub_id": 102, "title": "调参剧", "season": 1, "source": "preprovision", "applied_fields": {"resolution": "4K"}, "previous_fields": {"resolution": ""}, "reason": "有4K", "status": "applied"}],
+    )
+    plugin.save_data("sub_variety_ledger", [{"sub_id": 103, "title": "某综艺", "season": 1, "allow_plus": True, "status": "applied"}])
+    plugin.save_data("learned_variety_extra_tokens", [{"token": "陪聊版", "reason": "高频", "samples": ["a"], "status": "applied"}])
+    plugin.save_data("recent_rename_aligns", [{"time": "2026-12-30 08:30:00", "media_type": "tv", "rendered_folder": "A (2026)", "aligned_folder": "A·B (2026)"}])
+    plugin.save_data("recent_transfer_retries", [{"time": "2026-12-30 08:20:00", "history_id": 500, "title": "重试剧", "storage": "local->u115", "status": "submitted", "attempt": 1, "note": "ok"}])
+    plugin.save_data("recent_strm_refreshes", [{"time": "2026-12-30 08:25:00", "reason": "覆盖", "rel": "tv/a.strm"}])
+    plugin.save_data(
+        "last_audit",
+        {
+            "time": "2026-12-30 08:50:00",
+            "duplicate_tmdb_findings": [{"id": "dupf:tv:1", "title": "重复剧", "summary": "存在 2 个目录"}],
+            "dv_p5": {"p5_count": 1, "samples": [{"title": "P5样例片", "type": "Movie", "year": 2025}]},
+        },
+    )
 
+    pages = plugin.get_page()
+    for n in _walk_nodes(pages):
+        props = n.get("props") if isinstance(n.get("props"), dict) else {}
+        if "color" in props:
+            assert props["color"] in allowed_colors, f"详情页发现非语义色: {props['color']}"
 
+    # 顶层最后一个组件应为折叠归档区，顶层非折叠部分保留所有待处理项，不含已归档的流水和规则表
+    exp_blocks = [c for c in pages if c.get("component") == "VExpansionPanels"]
+    assert len(exp_blocks) == 1
+    top_non_archive_json = json.dumps([c for c in pages if c.get("component") != "VExpansionPanels"], ensure_ascii=False)
+    archive_json = json.dumps(exp_blocks[0], ensure_ascii=False)
 
+    for must_be_top in ("重复剧", "待确认剧", "待核剧集", "待核种子", "立即巡检"):
+        assert must_be_top in top_non_archive_json
+    for must_be_archived in ("生效订阅", "全局剧", "调参剧", "某综艺", "陪聊版", "已保护剧集", "已忽略种子", "A·B (2026)", "重试剧", "tv/a.strm", "P5样例片"):
+        assert must_be_archived not in top_non_archive_json
+        assert must_be_archived in archive_json
 
-
-
-
-
-
+    archive_panel_vals = [
+        (p.get("props") or {}).get("value")
+        for p in (exp_blocks[0].get("content") or [])
+        if p.get("component") == "VExpansionPanel"
+    ]
+    assert archive_panel_vals == ["pg_rules", "pg_intercept_hist", "pg_runtime_logs", "pg_dv_p5"]

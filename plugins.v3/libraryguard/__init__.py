@@ -485,7 +485,7 @@ class LibraryGuard(_PluginBase):
         "自动重试文件转移临时失败、刷新已覆盖的 .strm 媒体信息。"
     )
     plugin_icon = "Emby_A.png"
-    plugin_version = "2.6.0"
+    plugin_version = "2.6.1"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "libraryguard_"
@@ -8269,6 +8269,68 @@ class LibraryGuard(_PluginBase):
     # Vuetify 配置表单与详情页（maoyanrank 扁平风格 + 仅原生语义色 + 平实中文）
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _build_form_switch(model: str, label: str, *, md: int = 4) -> dict:
+        return {
+            "component": "VCol",
+            "props": {"cols": 12, "md": md},
+            "content": [
+                {
+                    "component": "VSwitch",
+                    "props": {
+                        "model": model,
+                        "label": label,
+                        "color": "primary",
+                        "density": "compact",
+                        "hide-details": True,
+                    },
+                }
+            ],
+        }
+
+    @staticmethod
+    def _build_form_section_header(title: str, subtitle: str = "", *, top_divider: bool = True) -> List[dict]:
+        nodes: List[dict] = []
+        if top_divider:
+            nodes.append({"component": "VDivider", "props": {"class": "my-3"}})
+        nodes.append(
+            {
+                "component": "div",
+                "props": {"class": "d-flex flex-wrap align-baseline ga-2 mb-2"},
+                "content": [
+                    {"component": "div", "props": {"class": "text-subtitle-2 font-weight-bold"}, "text": title},
+                    *(
+                        [{"component": "div", "props": {"class": "text-caption text-medium-emphasis"}, "text": subtitle}]
+                        if subtitle
+                        else []
+                    ),
+                ],
+            }
+        )
+        return nodes
+
+    @staticmethod
+    def _build_compact_table(headers: Sequence[str], rows: List[dict], *, table_class: str = "mb-4") -> dict:
+        props: Dict[str, Any] = {"density": "compact"}
+        if table_class:
+            props["class"] = table_class
+        return {
+            "component": "VTable",
+            "props": props,
+            "content": [
+                {
+                    "component": "thead",
+                    "content": [
+                        {
+                            "component": "tr",
+                            "content": [{"component": "th", "text": h} for h in headers],
+                        }
+                    ],
+                },
+                {"component": "tbody", "content": rows},
+            ],
+        }
+
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
         server_items: List[Dict[str, str]] = [{"title": "自动选择（第一个 Emby 服务器）", "value": ""}]
         try:
@@ -8288,294 +8350,334 @@ class LibraryGuard(_PluginBase):
             else "留空跟随主程序模型，可下拉选择或手动输入"
         )
 
-        form = [
+        form_content: List[dict] = [
+            # 1. 基础总控与连接
+            *self._build_form_section_header("基础设置", "开启守护、通知与每日巡检目标", top_divider=False),
             {
-                "component": "VForm",
+                "component": "VRow",
+                "props": {"dense": True, "class": "mb-2"},
+                "content": [
+                    self._build_form_switch("enabled", "启用媒体库守护", md=6),
+                    self._build_form_switch("notify", "异常或自动处理后发通知", md=6),
+                ],
+            },
+            {
+                "component": "VRow",
+                "props": {"dense": True},
                 "content": [
                     {
-                        "component": "VRow",
+                        "component": "VCol",
+                        "props": {"cols": 12, "md": 4},
                         "content": [
                             {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 3},
-                                "content": [{"component": "VSwitch", "props": {"model": "enabled", "label": "启用媒体库守护"}}],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 3},
-                                "content": [{"component": "VSwitch", "props": {"model": "enable_subscribe_prerule", "label": "订阅自动预配识别词"}}],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 3},
-                                "content": [{"component": "VSwitch", "props": {"model": "enable_transfer_guard", "label": "整理前同步拦截错季"}}],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 3},
-                                "content": [{"component": "VSwitch", "props": {"model": "enable_overwrite_guard", "label": "拒绝画质降级与跨年覆写"}}],
-                            },
+                                "component": "VSelect",
+                                "props": {"model": "media_server", "label": "目标 Emby 服务器", "items": server_items, "density": "compact"},
+                            }
                         ],
                     },
                     {
-                        "component": "VRow",
+                        "component": "VCol",
+                        "props": {"cols": 12, "md": 4},
                         "content": [
                             {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 3},
-                                "content": [{"component": "VSwitch", "props": {"model": "enable_download_guard", "label": "启用下载前预检"}}],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 3},
-                                "content": [{"component": "VSwitch", "props": {"model": "auto_apply_rules", "label": "校验通过自动写识别词"}}],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 3},
-                                "content": [{"component": "VSwitch", "props": {"model": "auto_retransfer_healed", "label": "修正后自动重整入库"}}],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 3},
-                                "content": [{"component": "VSwitch", "props": {"model": "auto_pause_mismatch", "label": "错配自动暂停种子"}}],
-                            },
+                                "component": "VTextField",
+                                "props": {"model": "cron", "label": "每日巡检时间（Cron）", "placeholder": "0 5 * * *", "density": "compact"},
+                            }
                         ],
                     },
                     {
-                        "component": "VRow",
+                        "component": "VCol",
+                        "props": {"cols": 12, "md": 4},
                         "content": [
                             {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 3},
-                                "content": [{"component": "VSwitch", "props": {"model": "enable_variety_guard", "label": "启用综艺正片与策略护栏"}}],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 3},
-                                "content": [{"component": "VSwitch", "props": {"model": "enable_variety_learning", "label": "启用综艺样本学习与缺集自诊"}}],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 3},
-                                "content": [{"component": "VSwitch", "props": {"model": "enable_strm_sync", "label": "启用 .strm 覆盖自动刷新"}}],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 3},
-                                "content": [{"component": "VSwitch", "props": {"model": "enable_llm", "label": "启用大模型工具辅助决策"}}],
-                            },
-                        ],
-                    },
-                    {
-                        "component": "VRow",
-                        "content": [
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 3},
-                                "content": [{"component": "VSwitch", "props": {"model": "enable_smart_sub_rules", "label": "智能预填清晰度与综艺过滤"}}],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 3},
-                                "content": [{"component": "VSwitch", "props": {"model": "auto_unblock_subs", "label": "受阻订阅大模型自动松绑"}}],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 3},
-                                "content": [{"component": "VSwitch", "props": {"model": "enable_pt_probe_for_llm", "label": "预配与排查时查站核实资源"}}],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 3},
-                                "content": [{"component": "VSwitch", "props": {"model": "enable_transfer_retry", "label": "整理失败自动重试"}}],
-                            },
-                        ],
-                    },
-                    {
-                        "component": "VRow",
-                        "content": [
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 3},
-                                "content": [{"component": "VSwitch", "props": {"model": "enable_rename_align", "label": "译名变动时自动对齐已有目录"}}],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 3},
-                                "content": [{"component": "VSwitch", "props": {"model": "enable_duplicate_folder_guard", "label": "监控并巡检同 ID 重复目录"}}],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 3},
-                                "content": [{"component": "VSwitch", "props": {"model": "notify", "label": "异常或自动处理后发通知"}}],
-                            },
-                        ],
-                    },
-                    {
-                        "component": "VRow",
-                        "content": [
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {"model": "transfer_retry_interval_minutes", "label": "失败整理检查间隔（分钟）", "type": "number"},
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {"model": "transfer_retry_max_attempts", "label": "单条最多自动重试次数", "type": "number"},
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {"model": "transfer_retry_max_per_run", "label": "单轮最多重排条数", "type": "number"},
-                                    }
-                                ],
-                            },
-                        ],
-                    },
-                    {
-                        "component": "VRow",
-                        "content": [
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VSelect",
-                                        "props": {"model": "media_server", "label": "目标 Emby 服务器", "items": server_items},
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {"model": "cron", "label": "每日巡检时间（Cron）", "placeholder": "0 5 * * *"},
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {"model": "audit_lookback_days", "label": "整理记录回溯天数", "type": "number"},
-                                    }
-                                ],
-                            },
-                        ],
-                    },
-                    {
-                        "component": "VRow",
-                        "content": [
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {"model": "strm_root", "label": ".strm 监控目录（留空关闭）", "placeholder": "如：/media/strm"},
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {"model": "emby_strm_prefix", "label": "Emby 内 .strm 路径前缀（留空同左）", "placeholder": "留空则与监控目录路径一致"},
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {"model": "mediainfo_json_dir", "label": "MediaInfoKeeper 缓存目录（选填）", "placeholder": "留空仅按 .strm 内容指纹检测"},
-                                    }
-                                ],
-                            },
-                        ],
-                    },
-                    {
-                        "component": "VRow",
-                        "content": [
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {"model": "strm_sync_interval_minutes", "label": ".strm 检查间隔（分钟）", "type": "number"},
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {"model": "strm_max_per_run", "label": "单次最多刷新 .strm 数", "type": "number"},
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VSelect",
-                                        "props": {"model": "llm_thinking_level", "label": "大模型思考档位", "items": _LLM_THINKING_ITEMS},
-                                    }
-                                ],
-                            },
-                        ],
-                    },
-                    {
-                        "component": "VRow",
-                        "content": [
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12},
-                                "content": [
-                                    {
-                                        "component": "VCombobox",
-                                        "props": {
-                                            "model": "llm_model",
-                                            "label": "指定大模型（留空跟随主程序）",
-                                            "items": model_items,
-                                            "clearable": True,
-                                            "placeholder": model_placeholder,
-                                        },
-                                    }
-                                ],
+                                "component": "VTextField",
+                                "props": {"model": "audit_lookback_days", "label": "整理记录回溯天数", "type": "number", "density": "compact"},
                             }
                         ],
                     },
                 ],
-            }
+            },
+            # 2. 订阅与选片护航
+            *self._build_form_section_header("订阅护航", "新订阅自动配规，并定期松绑长期无进展的订阅"),
+            {
+                "component": "VRow",
+                "props": {"dense": True},
+                "content": [
+                    self._build_form_switch("enable_subscribe_prerule", "订阅自动预配识别词"),
+                    self._build_form_switch("enable_smart_sub_rules", "智能预填清晰度与综艺过滤"),
+                    self._build_form_switch("auto_unblock_subs", "受阻订阅自动松绑"),
+                ],
+            },
+            # 3. 下载、整理与目录守护
+            *self._build_form_section_header("下载、整理与目录守护", "拦截错季、画质降级与译名变动分裂，失败临时自动重试"),
+            {
+                "component": "VRow",
+                "props": {"dense": True},
+                "content": [
+                    self._build_form_switch("enable_download_guard", "启用下载前预检"),
+                    self._build_form_switch("enable_transfer_guard", "整理前同步拦截错季"),
+                    self._build_form_switch("enable_overwrite_guard", "拒绝画质降级与跨年覆写"),
+                    self._build_form_switch("enable_rename_align", "译名变动时自动对齐已有目录"),
+                    self._build_form_switch("enable_duplicate_folder_guard", "监控并巡检同 ID 重复目录"),
+                    self._build_form_switch("enable_transfer_retry", "整理失败自动重试"),
+                ],
+            },
+            # 4. 综艺专项守护
+            *self._build_form_section_header("综艺守护", "过滤纯享、花絮等非正片，并定期学习新词与缺集自诊"),
+            {
+                "component": "VRow",
+                "props": {"dense": True, "class": "mb-3"},
+                "content": [
+                    self._build_form_switch("enable_variety_guard", "启用综艺正片与策略保护", md=6),
+                    self._build_form_switch("enable_variety_learning", "启用综艺样本学习与缺集自诊", md=6),
+                ],
+            },
+            # 5. 高级与选配参数（默认折叠，按需展开）
+            {
+                "component": "VExpansionPanels",
+                "props": {"variant": "accordion", "multiple": True, "class": "mt-2"},
+                "content": [
+                    {
+                        "component": "VExpansionPanel",
+                        "props": {"value": "sec_llm"},
+                        "content": [
+                            {"component": "VExpansionPanelTitle", "text": "大模型设置（辅助决策、查站核实与模型覆盖）"},
+                            {
+                                "component": "VExpansionPanelText",
+                                "content": [
+                                    {
+                                        "component": "VRow",
+                                        "props": {"dense": True, "class": "mb-2"},
+                                        "content": [
+                                            self._build_form_switch("enable_llm", "启用大模型工具辅助决策", md=6),
+                                            self._build_form_switch("enable_pt_probe_for_llm", "预配与排查时查站核实资源", md=6),
+                                        ],
+                                    },
+                                    {
+                                        "component": "VRow",
+                                        "props": {"dense": True},
+                                        "content": [
+                                            {
+                                                "component": "VCol",
+                                                "props": {"cols": 12, "md": 8},
+                                                "content": [
+                                                    {
+                                                        "component": "VCombobox",
+                                                        "props": {
+                                                            "model": "llm_model",
+                                                            "label": "指定大模型（留空跟随主程序）",
+                                                            "items": model_items,
+                                                            "clearable": True,
+                                                            "density": "compact",
+                                                            "placeholder": model_placeholder,
+                                                        },
+                                                    }
+                                                ],
+                                            },
+                                            {
+                                                "component": "VCol",
+                                                "props": {"cols": 12, "md": 4},
+                                                "content": [
+                                                    {
+                                                        "component": "VSelect",
+                                                        "props": {
+                                                            "model": "llm_thinking_level",
+                                                            "label": "大模型思考档位",
+                                                            "items": _LLM_THINKING_ITEMS,
+                                                            "density": "compact",
+                                                        },
+                                                    }
+                                                ],
+                                            },
+                                        ],
+                                    },
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VExpansionPanel",
+                        "props": {"value": "sec_retry"},
+                        "content": [
+                            {"component": "VExpansionPanelTitle", "text": "自动处置与失败重试参数"},
+                            {
+                                "component": "VExpansionPanelText",
+                                "content": [
+                                    {
+                                        "component": "VRow",
+                                        "props": {"dense": True, "class": "mb-2"},
+                                        "content": [
+                                            self._build_form_switch("auto_apply_rules", "校验通过自动写识别词"),
+                                            self._build_form_switch("auto_retransfer_healed", "修正后自动重整入库"),
+                                            self._build_form_switch("auto_pause_mismatch", "错配自动暂停种子"),
+                                        ],
+                                    },
+                                    {
+                                        "component": "VRow",
+                                        "props": {"dense": True},
+                                        "content": [
+                                            {
+                                                "component": "VCol",
+                                                "props": {"cols": 12, "md": 4},
+                                                "content": [
+                                                    {
+                                                        "component": "VTextField",
+                                                        "props": {
+                                                            "model": "transfer_retry_interval_minutes",
+                                                            "label": "失败整理检查间隔（分钟）",
+                                                            "type": "number",
+                                                            "density": "compact",
+                                                        },
+                                                    }
+                                                ],
+                                            },
+                                            {
+                                                "component": "VCol",
+                                                "props": {"cols": 12, "md": 4},
+                                                "content": [
+                                                    {
+                                                        "component": "VTextField",
+                                                        "props": {
+                                                            "model": "transfer_retry_max_attempts",
+                                                            "label": "单条最多自动重试次数",
+                                                            "type": "number",
+                                                            "density": "compact",
+                                                        },
+                                                    }
+                                                ],
+                                            },
+                                            {
+                                                "component": "VCol",
+                                                "props": {"cols": 12, "md": 4},
+                                                "content": [
+                                                    {
+                                                        "component": "VTextField",
+                                                        "props": {
+                                                            "model": "transfer_retry_max_per_run",
+                                                            "label": "单轮最多重排条数",
+                                                            "type": "number",
+                                                            "density": "compact",
+                                                        },
+                                                    }
+                                                ],
+                                            },
+                                        ],
+                                    },
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VExpansionPanel",
+                        "props": {"value": "sec_strm"},
+                        "content": [
+                            {"component": "VExpansionPanelTitle", "text": ".strm 覆盖刷新设置（选配）"},
+                            {
+                                "component": "VExpansionPanelText",
+                                "content": [
+                                    {
+                                        "component": "VRow",
+                                        "props": {"dense": True, "class": "mb-2"},
+                                        "content": [
+                                            self._build_form_switch("enable_strm_sync", "启用 .strm 覆盖自动刷新", md=6),
+                                        ],
+                                    },
+                                    {
+                                        "component": "VRow",
+                                        "props": {"dense": True},
+                                        "content": [
+                                            {
+                                                "component": "VCol",
+                                                "props": {"cols": 12, "md": 4},
+                                                "content": [
+                                                    {
+                                                        "component": "VTextField",
+                                                        "props": {
+                                                            "model": "strm_root",
+                                                            "label": ".strm 监控目录（留空关闭）",
+                                                            "placeholder": "如：/media/strm",
+                                                            "density": "compact",
+                                                        },
+                                                    }
+                                                ],
+                                            },
+                                            {
+                                                "component": "VCol",
+                                                "props": {"cols": 12, "md": 4},
+                                                "content": [
+                                                    {
+                                                        "component": "VTextField",
+                                                        "props": {
+                                                            "model": "emby_strm_prefix",
+                                                            "label": "Emby 内 .strm 路径前缀（留空同左）",
+                                                            "placeholder": "留空则与监控目录路径一致",
+                                                            "density": "compact",
+                                                        },
+                                                    }
+                                                ],
+                                            },
+                                            {
+                                                "component": "VCol",
+                                                "props": {"cols": 12, "md": 4},
+                                                "content": [
+                                                    {
+                                                        "component": "VTextField",
+                                                        "props": {
+                                                            "model": "mediainfo_json_dir",
+                                                            "label": "MediaInfoKeeper 缓存目录（选填）",
+                                                            "placeholder": "留空仅按 .strm 内容指纹检测",
+                                                            "density": "compact",
+                                                        },
+                                                    }
+                                                ],
+                                            },
+                                        ],
+                                    },
+                                    {
+                                        "component": "VRow",
+                                        "props": {"dense": True},
+                                        "content": [
+                                            {
+                                                "component": "VCol",
+                                                "props": {"cols": 12, "md": 6},
+                                                "content": [
+                                                    {
+                                                        "component": "VTextField",
+                                                        "props": {
+                                                            "model": "strm_sync_interval_minutes",
+                                                            "label": ".strm 检查间隔（分钟）",
+                                                            "type": "number",
+                                                            "density": "compact",
+                                                        },
+                                                    }
+                                                ],
+                                            },
+                                            {
+                                                "component": "VCol",
+                                                "props": {"cols": 12, "md": 6},
+                                                "content": [
+                                                    {
+                                                        "component": "VTextField",
+                                                        "props": {
+                                                            "model": "strm_max_per_run",
+                                                            "label": "单次最多刷新 .strm 数",
+                                                            "type": "number",
+                                                            "density": "compact",
+                                                        },
+                                                    }
+                                                ],
+                                            },
+                                        ],
+                                    },
+                                ],
+                            },
+                        ],
+                    },
+                ],
+            },
         ]
+
+        form = [{"component": "VForm", "content": form_content}]
         defaults = {
             "enabled": False,
             "enable_download_guard": True,
@@ -8678,7 +8780,7 @@ class LibraryGuard(_PluginBase):
             )
         active_backoffs = active_backoff_summary(page_backoff, now_ts=now_page_ts)
 
-        open_downloads = [x for x in intercepted_dl if x.get("status") in ("paused", "open")]
+        open_downloads = [x for x in intercepted_dl if str(x.get("status") or "open") in ("paused", "open")]
         open_transfers = [x for x in intercepted_tr if x.get("status") == "blocked"]
         cross_findings = list(last_audit.get("cross_season_findings") or [])
         dup_findings = list(last_audit.get("duplicate_tmdb_findings") or [])
@@ -8796,25 +8898,114 @@ class LibraryGuard(_PluginBase):
             },
         ]
 
-        # 区块 1：入库/覆写拦截与下载预检
+        # 首屏主区：健康巡检发现 + 待处理拦截与规则建议（需要人工关注的事项直接置顶展示）
+        combined_findings = (
+            [
+                (
+                    "重复目录",
+                    d.get("id"),
+                    str(d.get("title") or "-"),
+                    d.get("summary"),
+                )
+                for d in dup_findings[:15]
+            ]
+            + [
+                (
+                    "综艺非正片" if f.get("kind") == "variety_extra_in_main_season" else "跨季",
+                    f.get("id"),
+                    f"{f.get('title')} S{int(f.get('season') or 0):02d}",
+                    f.get("summary"),
+                )
+                for f in cross_findings[:15]
+            ]
+            + [
+                (
+                    "综艺自诊",
+                    d.get("id"),
+                    f"{d.get('title')} S{int(d.get('season') or 0):02d}",
+                    d.get("summary"),
+                )
+                for d in variety_diags[:10]
+            ]
+            + [
+                (
+                    "受阻建议",
+                    u.get("id"),
+                    f"{u.get('title') or '-'} (#{int(u.get('sub_id') or 0)})",
+                    u.get("summary"),
+                )
+                for u in unblock_suggestions[:10]
+            ]
+            + [
+                (
+                    "综艺订阅" if f.get("kind") in ("variety_missing_exclude", "variety_pilot_offset_hint") else "订阅",
+                    f.get("id"),
+                    str(f.get("title") or "-"),
+                    f.get("summary"),
+                )
+                for f in sub_findings[:15]
+            ]
+        )
+        audit_time = str(last_audit.get("time") or "")
         pages.append(
             {
                 "component": "div",
-                "props": {"class": "d-flex align-center justify-space-between mb-2"},
+                "props": {"class": "d-flex flex-wrap align-center justify-space-between ga-2 mb-2"},
                 "content": [
                     {
                         "component": "div",
                         "props": {"class": "text-subtitle-1 font-weight-bold"},
-                        "text": f"实时拦截与自愈记录（整理/覆写 {len(intercepted_tr)} 条 · 下载预检 {len(intercepted_dl)} 条）",
+                        "text": f"健康巡检发现（{len(combined_findings)} 项）"
+                        + (f" · 最近巡检 {audit_time}" if audit_time else ""),
                     },
-                    {"component": "div", "props": {"class": "d-flex ga-2"}, "content": action_btns},
+                    {"component": "div", "props": {"class": "d-flex flex-wrap ga-2"}, "content": action_btns},
                 ],
             }
         )
+        if combined_findings:
+            f_rows = [
+                {
+                    "component": "tr",
+                    "content": [
+                        {"component": "td", "text": cat},
+                        {"component": "td", "text": str(label)},
+                        {"component": "td", "text": str(desc or "-")},
+                        {
+                            "component": "td",
+                            "content": [
+                                {
+                                    "component": "VBtn",
+                                    "props": {"variant": "text", "size": "x-small", "color": "secondary"},
+                                    "text": "已知悉",
+                                    "events": {
+                                        "click": {
+                                            "api": f"plugin/{plugin_id}/dismiss_finding",
+                                            "method": "post",
+                                            "params": {"id": str(fid or "")},
+                                        }
+                                    },
+                                }
+                            ],
+                        },
+                    ],
+                }
+                for cat, fid, label, desc in combined_findings
+            ]
+            pages.append(self._build_compact_table(["类型", "对象", "说明", "操作"], f_rows))
+        else:
+            pages.append(
+                {
+                    "component": "div",
+                    "props": {"class": "text-body-2 text-medium-emphasis mb-4"},
+                    "text": "近期未发现跨季覆盖、重复目录或订阅异常。"
+                    if audit_time
+                    else "尚未执行过巡检，可点击右上角「立即巡检」。",
+                }
+            )
 
-        if intercepted_tr:
-            tr_rows = []
-            for t in intercepted_tr[:15]:
+        def _build_transfer_rows(items: List[Dict[str, Any]], *, include_actions: bool = True) -> List[dict]:
+            rows: List[dict] = []
+            for t in items:
                 tid_str = str(t.get("id") or "")
                 kind_lbl = {
                     "overwrite_guard": "覆写保护",
@@ -8827,66 +9018,41 @@ class LibraryGuard(_PluginBase):
                     "dismissed": "已知悉",
                 }.get(str(t.get("status") or ""), str(t.get("status") or "-"))
                 note = str(t.get("heal_note") or t.get("reason") or "-")
-                tr_rows.append(
-                    {
-                        "component": "tr",
-                        "content": [
-                            {"component": "td", "text": str(t.get("time") or "")[5:16]},
-                            {"component": "td", "text": kind_lbl},
-                            {"component": "td", "text": str(t.get("title") or "-")},
-                            {"component": "td", "text": st_lbl},
-                            {"component": "td", "text": note},
-                            {
-                                "component": "td",
-                                "content": [
-                                    {
-                                        "component": "VBtn",
-                                        "props": {"variant": "text", "size": "x-small", "color": "secondary"},
-                                        "text": "已知悉",
-                                        "events": {
-                                            "click": {
-                                                "api": f"plugin/{plugin_id}/dismiss_finding",
-                                                "method": "post",
-                                                "params": {"id": tid_str},
-                                            }
-                                        },
-                                    }
-                                ]
-                                if t.get("status") == "blocked"
-                                else [{"component": "span", "text": "-"}],
-                            },
-                        ],
-                    }
-                )
-            pages.append(
-                {
-                    "component": "VTable",
-                    "props": {"density": "compact", "class": "mb-4"},
-                    "content": [
+                cells: List[dict] = [
+                    {"component": "td", "text": str(t.get("time") or "")[5:16]},
+                    {"component": "td", "text": kind_lbl},
+                    {"component": "td", "text": str(t.get("title") or "-")},
+                    {"component": "td", "text": st_lbl},
+                    {"component": "td", "text": note},
+                ]
+                if include_actions:
+                    cells.append(
                         {
-                            "component": "thead",
+                            "component": "td",
                             "content": [
                                 {
-                                    "component": "tr",
-                                    "content": [
-                                        {"component": "th", "text": "时间"},
-                                        {"component": "th", "text": "关卡"},
-                                        {"component": "th", "text": "剧集"},
-                                        {"component": "th", "text": "状态"},
-                                        {"component": "th", "text": "说明"},
-                                        {"component": "th", "text": "操作"},
-                                    ],
+                                    "component": "VBtn",
+                                    "props": {"variant": "text", "size": "x-small", "color": "secondary"},
+                                    "text": "已知悉",
+                                    "events": {
+                                        "click": {
+                                            "api": f"plugin/{plugin_id}/dismiss_finding",
+                                            "method": "post",
+                                            "params": {"id": tid_str},
+                                        }
+                                    },
                                 }
-                            ],
-                        },
-                        {"component": "tbody", "content": tr_rows},
-                    ],
-                }
-            )
+                            ]
+                            if t.get("status") == "blocked"
+                            else [{"component": "span", "text": "-"}],
+                        }
+                    )
+                rows.append({"component": "tr", "content": cells})
+            return rows
 
-        if intercepted_dl:
-            dl_rows = []
-            for item in intercepted_dl[:15]:
+        def _build_download_rows(items: List[Dict[str, Any]], *, include_actions: bool = True) -> List[dict]:
+            rows: List[dict] = []
+            for item in items:
                 rid = str(item.get("id") or "")
                 st = str(item.get("status") or "open")
                 st_label = {
@@ -8896,169 +9062,64 @@ class LibraryGuard(_PluginBase):
                     "deleted": "已删除",
                     "ignored": "已忽略",
                 }.get(st, st)
-                btns = []
-                if st in ("paused", "open"):
-                    if st == "paused" and item.get("download_hash"):
+                cells: List[dict] = [
+                    {"component": "td", "text": str(item.get("time") or "")[5:16]},
+                    {"component": "td", "text": str(item.get("title") or "-")},
+                    {"component": "td", "text": st_label},
+                    {"component": "td", "text": str(item.get("reason") or "-")},
+                ]
+                if include_actions:
+                    btns = []
+                    if st in ("paused", "open"):
+                        if st == "paused" and item.get("download_hash"):
+                            btns.append(
+                                {
+                                    "component": "VBtn",
+                                    "props": {"variant": "text", "size": "x-small", "color": "primary"},
+                                    "text": "继续下载",
+                                    "events": {
+                                        "click": {
+                                            "api": f"plugin/{plugin_id}/torrent_action",
+                                            "method": "post",
+                                            "params": {"id": rid, "action": "resume"},
+                                        }
+                                    },
+                                }
+                            )
+                        if item.get("download_hash"):
+                            btns.append(
+                                {
+                                    "component": "VBtn",
+                                    "props": {"variant": "text", "size": "x-small", "color": "error"},
+                                    "text": "删除种子和文件",
+                                    "events": {
+                                        "click": {
+                                            "api": f"plugin/{plugin_id}/torrent_action",
+                                            "method": "post",
+                                            "params": {"id": rid, "action": "delete"},
+                                        }
+                                    },
+                                }
+                            )
                         btns.append(
                             {
                                 "component": "VBtn",
-                                "props": {"variant": "text", "size": "x-small", "color": "primary"},
-                                "text": "继续下载",
+                                "props": {"variant": "text", "size": "x-small", "color": "secondary"},
+                                "text": "忽略",
                                 "events": {
                                     "click": {
                                         "api": f"plugin/{plugin_id}/torrent_action",
                                         "method": "post",
-                                        "params": {"id": rid, "action": "resume"},
+                                        "params": {"id": rid, "action": "ignore"},
                                     }
                                 },
                             }
                         )
-                    if item.get("download_hash"):
-                        btns.append(
-                            {
-                                "component": "VBtn",
-                                "props": {"variant": "text", "size": "x-small", "color": "error"},
-                                "text": "删除种子和文件",
-                                "events": {
-                                    "click": {
-                                        "api": f"plugin/{plugin_id}/torrent_action",
-                                        "method": "post",
-                                        "params": {"id": rid, "action": "delete"},
-                                    }
-                                },
-                            }
-                        )
-                    btns.append(
-                        {
-                            "component": "VBtn",
-                            "props": {"variant": "text", "size": "x-small", "color": "secondary"},
-                            "text": "忽略",
-                            "events": {
-                                "click": {
-                                    "api": f"plugin/{plugin_id}/torrent_action",
-                                    "method": "post",
-                                    "params": {"id": rid, "action": "ignore"},
-                                }
-                            },
-                        }
-                    )
-                dl_rows.append(
-                    {
-                        "component": "tr",
-                        "content": [
-                            {"component": "td", "text": str(item.get("time") or "")[5:16]},
-                            {"component": "td", "text": str(item.get("title") or "-")},
-                            {"component": "td", "text": st_label},
-                            {"component": "td", "text": str(item.get("reason") or "-")},
-                            {"component": "td", "content": btns if btns else [{"component": "span", "text": "-"}]},
-                        ],
-                    }
-                )
-            pages.append(
-                {
-                    "component": "VTable",
-                    "props": {"density": "compact", "class": "mb-4"},
-                    "content": [
-                        {
-                            "component": "thead",
-                            "content": [
-                                {
-                                    "component": "tr",
-                                    "content": [
-                                        {"component": "th", "text": "时间"},
-                                        {"component": "th", "text": "剧集"},
-                                        {"component": "th", "text": "状态"},
-                                        {"component": "th", "text": "预检说明"},
-                                        {"component": "th", "text": "操作"},
-                                    ],
-                                }
-                            ],
-                        },
-                        {"component": "tbody", "content": dl_rows},
-                    ],
-                }
-            )
-        elif not intercepted_tr:
-            pages.append(
-                {
-                    "component": "div",
-                    "props": {"class": "text-body-2 text-medium-emphasis mb-4"},
-                    "text": "暂无实时拦截或下载预检异常记录。",
-                }
-            )
+                    cells.append({"component": "td", "content": btns if btns else [{"component": "span", "text": "-"}]})
+                rows.append({"component": "tr", "content": cells})
+            return rows
 
-        # 区块 2：订阅预配识别词 & 全局识别词
-        if sub_rule_ledger:
-            pages.append(
-                {
-                    "component": "div",
-                    "props": {"class": "text-subtitle-1 font-weight-bold mb-2"},
-                    "text": f"订阅预配识别词（生效 {len(active_sub_rules)} 条订阅）",
-                }
-            )
-            sr_rows = []
-            for r in sub_rule_ledger[:15]:
-                sid = int(r.get("sub_id") or 0)
-                is_active = r.get("status") == "applied"
-                rules_txt = " ; ".join(r.get("rules") or [])
-                rb_count = len(r.get("rolled_back_rules") or [])
-                if is_active:
-                    st_text = f"生效中（大模型已撤回 {rb_count} 条）" if (rb_count and r.get("rolled_back_by") == "llm") else "生效中"
-                else:
-                    st_text = "大模型已撤回" if r.get("rolled_back_by") == "llm" else "已撤回"
-                sr_rows.append(
-                    {
-                        "component": "tr",
-                        "content": [
-                            {"component": "td", "text": f"{r.get('title') or '-'} S{int(r.get('season') or 0):02d} (#{sid})"},
-                            {"component": "td", "text": rules_txt[:140]},
-                            {"component": "td", "text": st_text},
-                            {
-                                "component": "td",
-                                "content": [
-                                    {
-                                        "component": "VBtn",
-                                        "props": {"variant": "text", "size": "x-small", "color": "warning"},
-                                        "text": "撤回订阅词",
-                                        "events": {
-                                            "click": {
-                                                "api": f"plugin/{plugin_id}/rollback_sub_rule",
-                                                "method": "post",
-                                                "params": {"sub_id": sid},
-                                            }
-                                        },
-                                    }
-                                ]
-                                if is_active
-                                else [{"component": "span", "text": "-"}],
-                            },
-                        ],
-                    }
-                )
-            pages.append(
-                {
-                    "component": "VTable",
-                    "props": {"density": "compact", "class": "mb-4"},
-                    "content": [
-                        {
-                            "component": "thead",
-                            "content": [
-                                {
-                                    "component": "tr",
-                                    "content": [
-                                        {"component": "th", "text": "订阅"},
-                                        {"component": "th", "text": "预配规则"},
-                                        {"component": "th", "text": "状态"},
-                                        {"component": "th", "text": "操作"},
-                                    ],
-                                }
-                            ],
-                        },
-                        {"component": "tbody", "content": sr_rows},
-                    ],
-                }
-            )
-
+        # 首屏：仅在存在待确认规则或待处理实时拦截时直接展开
         if pending_rules:
             pages.append(
                 {
@@ -9109,35 +9170,94 @@ class LibraryGuard(_PluginBase):
                         ],
                     }
                 )
-            pages.append(
-                {
-                    "component": "VTable",
-                    "props": {"density": "compact", "class": "mb-4"},
-                    "content": [
-                        {
-                            "component": "thead",
-                            "content": [
-                                {
-                                    "component": "tr",
-                                    "content": [
-                                        {"component": "th", "text": "剧集"},
-                                        {"component": "th", "text": "建议规则"},
-                                        {"component": "th", "text": "说明"},
-                                        {"component": "th", "text": "操作"},
-                                    ],
-                                }
-                            ],
-                        },
-                        {"component": "tbody", "content": pr_rows},
-                    ],
-                }
-            )
+            pages.append(self._build_compact_table(["剧集", "建议规则", "说明", "操作"], pr_rows))
 
-        if rule_ledger:
+        if open_transfers or open_downloads:
             pages.append(
                 {
                     "component": "div",
                     "props": {"class": "text-subtitle-1 font-weight-bold mb-2"},
+                    "text": f"待处理实时拦截（整理/覆写 {len(open_transfers)} 条 · 下载预检 {len(open_downloads)} 条）",
+                }
+            )
+            if open_transfers:
+                pages.append(
+                    self._build_compact_table(
+                        ["时间", "关卡", "剧集", "状态", "说明", "操作"],
+                        _build_transfer_rows(open_transfers[:15]),
+                    )
+                )
+            if open_downloads:
+                pages.append(
+                    self._build_compact_table(
+                        ["时间", "剧集", "状态", "预检说明", "操作"],
+                        _build_download_rows(open_downloads[:15]),
+                    )
+                )
+
+        # 底部归档区：将已生效规则、已处理拦截、运行流水与 P5 抽样收纳为默认折叠的分组面板，避免长页刷屏
+        archive_panels: List[dict] = []
+
+        # 折叠面板 1：已生效规则与订阅调整
+        rules_panel_body: List[dict] = []
+        rules_title_parts: List[str] = []
+
+        if sub_rule_ledger:
+            rules_title_parts.append(f"订阅词 {len(active_sub_rules)}")
+            rules_panel_body.append(
+                {
+                    "component": "div",
+                    "props": {"class": "text-subtitle-2 font-weight-bold mb-1"},
+                    "text": f"订阅预配识别词（生效 {len(active_sub_rules)} 条订阅）",
+                }
+            )
+            sr_rows = []
+            for r in sub_rule_ledger[:15]:
+                sid = int(r.get("sub_id") or 0)
+                is_active = r.get("status") == "applied"
+                rules_txt = " ; ".join(r.get("rules") or [])
+                rb_count = len(r.get("rolled_back_rules") or [])
+                if is_active:
+                    st_text = f"生效中（大模型已撤回 {rb_count} 条）" if (rb_count and r.get("rolled_back_by") == "llm") else "生效中"
+                else:
+                    st_text = "大模型已撤回" if r.get("rolled_back_by") == "llm" else "已撤回"
+                sr_rows.append(
+                    {
+                        "component": "tr",
+                        "content": [
+                            {"component": "td", "text": f"{r.get('title') or '-'} S{int(r.get('season') or 0):02d} (#{sid})"},
+                            {"component": "td", "text": rules_txt[:140]},
+                            {"component": "td", "text": st_text},
+                            {
+                                "component": "td",
+                                "content": [
+                                    {
+                                        "component": "VBtn",
+                                        "props": {"variant": "text", "size": "x-small", "color": "warning"},
+                                        "text": "撤回订阅词",
+                                        "events": {
+                                            "click": {
+                                                "api": f"plugin/{plugin_id}/rollback_sub_rule",
+                                                "method": "post",
+                                                "params": {"sub_id": sid},
+                                            }
+                                        },
+                                    }
+                                ]
+                                if is_active
+                                else [{"component": "span", "text": "-"}],
+                            },
+                        ],
+                    }
+                )
+            rules_panel_body.append(self._build_compact_table(["订阅", "预配规则", "状态", "操作"], sr_rows, table_class="mb-3"))
+
+        if rule_ledger:
+            rules_title_parts.append(f"全局词 {len(active_global_rules)}")
+            rules_panel_body.append(
+                {
+                    "component": "div",
+                    "props": {"class": "text-subtitle-2 font-weight-bold mb-1"},
                     "text": f"已写入全局识别词（生效 {len(active_global_rules)} 条）",
                 }
             )
@@ -9181,36 +9301,15 @@ class LibraryGuard(_PluginBase):
                         ],
                     }
                 )
-            pages.append(
-                {
-                    "component": "VTable",
-                    "props": {"density": "compact", "class": "mb-4"},
-                    "content": [
-                        {
-                            "component": "thead",
-                            "content": [
-                                {
-                                    "component": "tr",
-                                    "content": [
-                                        {"component": "th", "text": "剧集"},
-                                        {"component": "th", "text": "规则内容"},
-                                        {"component": "th", "text": "状态"},
-                                        {"component": "th", "text": "操作"},
-                                    ],
-                                }
-                            ],
-                        },
-                        {"component": "tbody", "content": rl_rows},
-                    ],
-                }
-            )
+            rules_panel_body.append(self._build_compact_table(["剧集", "规则内容", "状态", "操作"], rl_rows, table_class="mb-3"))
 
         if sub_field_ledger:
             active_sf = [r for r in sub_field_ledger if r.get("status") == "applied"]
-            pages.append(
+            rules_title_parts.append(f"条件调整 {len(active_sf)}")
+            rules_panel_body.append(
                 {
                     "component": "div",
-                    "props": {"class": "text-subtitle-1 font-weight-bold mb-2"},
+                    "props": {"class": "text-subtitle-2 font-weight-bold mb-1"},
                     "text": f"订阅条件智能调整（生效 {len(active_sf)} 条）",
                 }
             )
@@ -9263,37 +9362,15 @@ class LibraryGuard(_PluginBase):
                         ],
                     }
                 )
-            pages.append(
-                {
-                    "component": "VTable",
-                    "props": {"density": "compact", "class": "mb-4"},
-                    "content": [
-                        {
-                            "component": "thead",
-                            "content": [
-                                {
-                                    "component": "tr",
-                                    "content": [
-                                        {"component": "th", "text": "订阅"},
-                                        {"component": "th", "text": "调整内容"},
-                                        {"component": "th", "text": "原因"},
-                                        {"component": "th", "text": "状态"},
-                                        {"component": "th", "text": "操作"},
-                                    ],
-                                }
-                            ],
-                        },
-                        {"component": "tbody", "content": sf_rows},
-                    ],
-                }
-            )
+            rules_panel_body.append(self._build_compact_table(["订阅", "调整内容", "原因", "状态", "操作"], sf_rows, table_class="mb-3"))
 
         if sub_variety_ledger:
             active_var_subs = [r for r in sub_variety_ledger if r.get("status") == "applied"]
-            pages.append(
+            rules_title_parts.append(f"综艺过滤 {len(active_var_subs)}")
+            rules_panel_body.append(
                 {
                     "component": "div",
-                    "props": {"class": "text-subtitle-1 font-weight-bold mb-2"},
+                    "props": {"class": "text-subtitle-2 font-weight-bold mb-1"},
                     "text": f"综艺正片防非正片过滤（生效 {len(active_var_subs)} 条）",
                 }
             )
@@ -9337,35 +9414,14 @@ class LibraryGuard(_PluginBase):
                         ],
                     }
                 )
-            pages.append(
-                {
-                    "component": "VTable",
-                    "props": {"density": "compact", "class": "mb-4"},
-                    "content": [
-                        {
-                            "component": "thead",
-                            "content": [
-                                {
-                                    "component": "tr",
-                                    "content": [
-                                        {"component": "th", "text": "综艺订阅"},
-                                        {"component": "th", "text": "保护内容"},
-                                        {"component": "th", "text": "状态"},
-                                        {"component": "th", "text": "操作"},
-                                    ],
-                                }
-                            ],
-                        },
-                        {"component": "tbody", "content": vl_rows},
-                    ],
-                }
-            )
+            rules_panel_body.append(self._build_compact_table(["综艺订阅", "保护内容", "状态", "操作"], vl_rows, table_class="mb-3"))
 
         if learned_tokens_rows:
-            pages.append(
+            rules_title_parts.append(f"自学习词 {len(active_learned_rows)}")
+            rules_panel_body.append(
                 {
                     "component": "div",
-                    "props": {"class": "text-subtitle-1 font-weight-bold mb-2"},
+                    "props": {"class": "text-subtitle-2 font-weight-bold mb-1"},
                     "text": f"自学习综艺非正片词典（生效 {len(active_learned_rows)} 个）",
                 }
             )
@@ -9403,152 +9459,81 @@ class LibraryGuard(_PluginBase):
                         ],
                     }
                 )
-            pages.append(
+            rules_panel_body.append(self._build_compact_table(["词条", "来源说明", "状态", "操作"], lt_rows, table_class=""))
+
+        if rules_panel_body:
+            archive_panels.append(
                 {
-                    "component": "VTable",
-                    "props": {"density": "compact", "class": "mb-4"},
+                    "component": "VExpansionPanel",
+                    "props": {"value": "pg_rules"},
                     "content": [
                         {
-                            "component": "thead",
-                            "content": [
-                                {
-                                    "component": "tr",
-                                    "content": [
-                                        {"component": "th", "text": "词条"},
-                                        {"component": "th", "text": "来源说明"},
-                                        {"component": "th", "text": "状态"},
-                                        {"component": "th", "text": "操作"},
-                                    ],
-                                }
-                            ],
+                            "component": "VExpansionPanelTitle",
+                            "text": f"规则与订阅调整记录（生效：{' · '.join(rules_title_parts)}）",
                         },
-                        {"component": "tbody", "content": lt_rows},
+                        {"component": "VExpansionPanelText", "content": rules_panel_body},
                     ],
                 }
             )
 
-        # 区块 3：健康巡检发现（跨季 + 重复目录 + 综艺非正片 + 综艺自诊 + 受阻建议 + 订阅）
-        combined_findings = (
-            [
-                (
-                    "重复目录",
-                    d.get("id"),
-                    str(d.get("title") or "-"),
-                    d.get("summary"),
+        # 折叠面板 2：已处理的实时拦截与下载预检历史
+        history_transfers = [x for x in intercepted_tr if x.get("status") != "blocked"]
+        history_downloads = [x for x in intercepted_dl if str(x.get("status") or "open") not in ("paused", "open")]
+        if history_transfers or history_downloads:
+            hist_body: List[dict] = []
+            if history_transfers:
+                hist_body.append(
+                    {
+                        "component": "div",
+                        "props": {"class": "text-subtitle-2 font-weight-bold mb-1"},
+                        "text": f"整理与覆写保护记录（展示最近 {min(15, len(history_transfers))} 条）",
+                    }
                 )
-                for d in dup_findings[:15]
-            ]
-            + [
-                (
-                    "综艺非正片" if f.get("kind") == "variety_extra_in_main_season" else "跨季",
-                    f.get("id"),
-                    f"{f.get('title')} S{int(f.get('season') or 0):02d}",
-                    f.get("summary"),
+                hist_body.append(
+                    self._build_compact_table(
+                        ["时间", "关卡", "剧集", "状态", "说明"],
+                        _build_transfer_rows(history_transfers[:15], include_actions=False),
+                        table_class="mb-3" if history_downloads else "",
+                    )
                 )
-                for f in cross_findings[:15]
-            ]
-            + [
-                (
-                    "综艺自诊",
-                    d.get("id"),
-                    f"{d.get('title')} S{int(d.get('season') or 0):02d}",
-                    d.get("summary"),
+            if history_downloads:
+                hist_body.append(
+                    {
+                        "component": "div",
+                        "props": {"class": "text-subtitle-2 font-weight-bold mb-1"},
+                        "text": f"下载预检已处理记录（展示最近 {min(15, len(history_downloads))} 条）",
+                    }
                 )
-                for d in variety_diags[:10]
-            ]
-            + [
-                (
-                    "受阻建议",
-                    u.get("id"),
-                    f"{u.get('title') or '-'} (#{int(u.get('sub_id') or 0)})",
-                    u.get("summary"),
+                hist_body.append(
+                    self._build_compact_table(
+                        ["时间", "剧集", "状态", "预检说明"],
+                        _build_download_rows(history_downloads[:15], include_actions=False),
+                        table_class="",
+                    )
                 )
-                for u in unblock_suggestions[:10]
-            ]
-            + [
-                (
-                    "综艺订阅" if f.get("kind") in ("variety_missing_exclude", "variety_pilot_offset_hint") else "订阅",
-                    f.get("id"),
-                    str(f.get("title") or "-"),
-                    f.get("summary"),
-                )
-                for f in sub_findings[:15]
-            ]
-        )
-        audit_time = str(last_audit.get("time") or "")
-        pages.append(
-            {
-                "component": "div",
-                "props": {"class": "text-subtitle-1 font-weight-bold mb-2"},
-                "text": f"健康巡检发现（{len(combined_findings)} 项）" + (f" · 最近巡检 {audit_time}" if audit_time else ""),
-            }
-        )
-        if combined_findings:
-            f_rows = [
+            archive_panels.append(
                 {
-                    "component": "tr",
-                    "content": [
-                        {"component": "td", "text": cat},
-                        {"component": "td", "text": str(label)},
-                        {"component": "td", "text": str(desc or "-")},
-                        {
-                            "component": "td",
-                            "content": [
-                                {
-                                    "component": "VBtn",
-                                    "props": {"variant": "text", "size": "x-small", "color": "secondary"},
-                                    "text": "已知悉",
-                                    "events": {
-                                        "click": {
-                                            "api": f"plugin/{plugin_id}/dismiss_finding",
-                                            "method": "post",
-                                            "params": {"id": str(fid or "")},
-                                        }
-                                    },
-                                }
-                            ],
-                        },
-                    ],
-                }
-                for cat, fid, label, desc in combined_findings
-            ]
-            pages.append(
-                {
-                    "component": "VTable",
-                    "props": {"density": "compact", "class": "mb-4"},
+                    "component": "VExpansionPanel",
+                    "props": {"value": "pg_intercept_hist"},
                     "content": [
                         {
-                            "component": "thead",
-                            "content": [
-                                {
-                                    "component": "tr",
-                                    "content": [
-                                        {"component": "th", "text": "类型"},
-                                        {"component": "th", "text": "对象"},
-                                        {"component": "th", "text": "说明"},
-                                        {"component": "th", "text": "操作"},
-                                    ],
-                                }
-                            ],
+                            "component": "VExpansionPanelTitle",
+                            "text": f"实时拦截与下载预检历史（整理/覆写 {len(history_transfers)} 条 · 下载预检 {len(history_downloads)} 条）",
                         },
-                        {"component": "tbody", "content": f_rows},
+                        {"component": "VExpansionPanelText", "content": hist_body},
                     ],
-                }
-            )
-        else:
-            pages.append(
-                {
-                    "component": "div",
-                    "props": {"class": "text-body-2 text-medium-emphasis mb-4"},
-                    "text": "近期未发现跨季覆盖、重复目录或订阅异常。" if audit_time else "尚未执行过巡检，可点击右上角「立即巡检」。",
                 }
             )
 
+        # 折叠面板 3：运行记录（目录防分裂对齐 + 整理失败自动重试 + .strm 媒体信息刷新）
+        runtime_body: List[dict] = []
+        runtime_parts: List[str] = []
         if recent_rename_aligns:
-            pages.append(
+            runtime_parts.append(f"目录对齐 {len(recent_rename_aligns)}")
+            runtime_body.append(
                 {
                     "component": "div",
-                    "props": {"class": "text-subtitle-1 font-weight-bold mb-2"},
+                    "props": {"class": "text-subtitle-2 font-weight-bold mb-1"},
                     "text": f"目录防分裂对齐记录（展示最近 {min(12, len(recent_rename_aligns))} 条）",
                 }
             )
@@ -9564,122 +9549,19 @@ class LibraryGuard(_PluginBase):
                 }
                 for x in recent_rename_aligns[:12]
             ]
-            pages.append(
-                {
-                    "component": "VTable",
-                    "props": {"density": "compact", "class": "mb-4"},
-                    "content": [
-                        {
-                            "component": "thead",
-                            "content": [
-                                {
-                                    "component": "tr",
-                                    "content": [
-                                        {"component": "th", "text": "时间"},
-                                        {"component": "th", "text": "类型"},
-                                        {"component": "th", "text": "新译名目录"},
-                                        {"component": "th", "text": "对齐至已有目录"},
-                                    ],
-                                }
-                            ],
-                        },
-                        {"component": "tbody", "content": ra_rows},
-                    ],
-                }
+            runtime_body.append(
+                self._build_compact_table(
+                    ["时间", "类型", "新译名目录", "对齐至已有目录"],
+                    ra_rows,
+                    table_class="mb-3" if (recent_retries or recent_strm) else "",
+                )
             )
-
-        # 区块 4：杜比视界 Profile 5 抽样
-        if p5_samples:
-            pages.append(
-                {
-                    "component": "div",
-                    "props": {"class": "text-subtitle-1 font-weight-bold mb-2"},
-                    "text": f"杜比视界 Profile 5 资源（共 {p5_count} 项，展示前 {min(12, len(p5_samples))} 项）",
-                }
-            )
-            p5_rows = [
-                {
-                    "component": "tr",
-                    "content": [
-                        {"component": "td", "text": "电影" if x.get("type") == "Movie" else "剧集"},
-                        {"component": "td", "text": str(x.get("title") or "-")},
-                        {"component": "td", "text": str(x.get("year") or "-")},
-                    ],
-                }
-                for x in p5_samples[:12]
-            ]
-            pages.append(
-                {
-                    "component": "VTable",
-                    "props": {"density": "compact", "class": "mb-4"},
-                    "content": [
-                        {
-                            "component": "thead",
-                            "content": [
-                                {
-                                    "component": "tr",
-                                    "content": [
-                                        {"component": "th", "text": "类型"},
-                                        {"component": "th", "text": "名称"},
-                                        {"component": "th", "text": "年份"},
-                                    ],
-                                }
-                            ],
-                        },
-                        {"component": "tbody", "content": p5_rows},
-                    ],
-                }
-            )
-
-        # 区块 5：最近 .strm 媒体信息刷新
-        if recent_strm:
-            pages.append(
-                {
-                    "component": "div",
-                    "props": {"class": "text-subtitle-1 font-weight-bold mb-2"},
-                    "text": f"最近 .strm 媒体信息刷新（展示最近 {min(12, len(recent_strm))} 条）",
-                }
-            )
-            s_rows = [
-                {
-                    "component": "tr",
-                    "content": [
-                        {"component": "td", "text": str(x.get("time") or "")[5:16]},
-                        {"component": "td", "text": str(x.get("reason") or "-")},
-                        {"component": "td", "text": str(x.get("rel") or "-")},
-                    ],
-                }
-                for x in recent_strm[:12]
-            ]
-            pages.append(
-                {
-                    "component": "VTable",
-                    "props": {"density": "compact"},
-                    "content": [
-                        {
-                            "component": "thead",
-                            "content": [
-                                {
-                                    "component": "tr",
-                                    "content": [
-                                        {"component": "th", "text": "时间"},
-                                        {"component": "th", "text": "触发原因"},
-                                        {"component": "th", "text": "文件相对路径"},
-                                    ],
-                                }
-                            ],
-                        },
-                        {"component": "tbody", "content": s_rows},
-                    ],
-                }
-            )
-
-        # 区块 6：最近整理失败自动重试
         if recent_retries:
-            pages.append(
+            runtime_parts.append(f"失败重试 {len(recent_retries)}")
+            runtime_body.append(
                 {
                     "component": "div",
-                    "props": {"class": "text-subtitle-1 font-weight-bold mt-4 mb-2"},
+                    "props": {"class": "text-subtitle-2 font-weight-bold mb-1"},
                     "text": f"最近整理失败自动重试（展示最近 {min(12, len(recent_retries))} 条）",
                 }
             )
@@ -9696,28 +9578,84 @@ class LibraryGuard(_PluginBase):
                 }
                 for x in recent_retries[:12]
             ]
-            pages.append(
+            runtime_body.append(
+                self._build_compact_table(
+                    ["时间", "剧集 / 记录", "存储流向", "结果 / 次数", "说明"],
+                    rt_rows,
+                    table_class="mb-3" if recent_strm else "",
+                )
+            )
+        if recent_strm:
+            runtime_parts.append(f".strm 刷新 {len(recent_strm)}")
+            runtime_body.append(
                 {
-                    "component": "VTable",
-                    "props": {"density": "compact"},
+                    "component": "div",
+                    "props": {"class": "text-subtitle-2 font-weight-bold mb-1"},
+                    "text": f"最近 .strm 媒体信息刷新（展示最近 {min(12, len(recent_strm))} 条）",
+                }
+            )
+            s_rows = [
+                {
+                    "component": "tr",
+                    "content": [
+                        {"component": "td", "text": str(x.get("time") or "")[5:16]},
+                        {"component": "td", "text": str(x.get("reason") or "-")},
+                        {"component": "td", "text": str(x.get("rel") or "-")},
+                    ],
+                }
+                for x in recent_strm[:12]
+            ]
+            runtime_body.append(
+                self._build_compact_table(["时间", "触发原因", "文件相对路径"], s_rows, table_class="")
+            )
+        if runtime_body:
+            archive_panels.append(
+                {
+                    "component": "VExpansionPanel",
+                    "props": {"value": "pg_runtime_logs"},
+                    "content": [
+                        {"component": "VExpansionPanelTitle", "text": f"自动处理运行记录（{' · '.join(runtime_parts)}）"},
+                        {"component": "VExpansionPanelText", "content": runtime_body},
+                    ],
+                }
+            )
+
+        # 折叠面板 4：杜比视界 Profile 5 抽样
+        if p5_samples:
+            p5_rows = [
+                {
+                    "component": "tr",
+                    "content": [
+                        {"component": "td", "text": "电影" if x.get("type") == "Movie" else "剧集"},
+                        {"component": "td", "text": str(x.get("title") or "-")},
+                        {"component": "td", "text": str(x.get("year") or "-")},
+                    ],
+                }
+                for x in p5_samples[:12]
+            ]
+            archive_panels.append(
+                {
+                    "component": "VExpansionPanel",
+                    "props": {"value": "pg_dv_p5"},
                     "content": [
                         {
-                            "component": "thead",
-                            "content": [
-                                {
-                                    "component": "tr",
-                                    "content": [
-                                        {"component": "th", "text": "时间"},
-                                        {"component": "th", "text": "剧集 / 记录"},
-                                        {"component": "th", "text": "存储流向"},
-                                        {"component": "th", "text": "结果 / 次数"},
-                                        {"component": "th", "text": "说明"},
-                                    ],
-                                }
-                            ],
+                            "component": "VExpansionPanelTitle",
+                            "text": f"杜比视界 Profile 5 资源（共 {p5_count} 项，展示前 {min(12, len(p5_samples))} 项）",
                         },
-                        {"component": "tbody", "content": rt_rows},
+                        {
+                            "component": "VExpansionPanelText",
+                            "content": [self._build_compact_table(["类型", "名称", "年份"], p5_rows, table_class="")],
+                        },
                     ],
+                }
+            )
+
+        if archive_panels:
+            pages.append(
+                {
+                    "component": "VExpansionPanels",
+                    "props": {"variant": "accordion", "multiple": True, "class": "mt-2"},
+                    "content": archive_panels,
                 }
             )
 
