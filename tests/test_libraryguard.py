@@ -6768,3 +6768,67 @@ def test_v262_bluray_dovi_not_misclassified_as_p5_and_uhd_1080p_boundary():
     assert dec_down.reject_overwrite is True
     assert dec_down.reason_code == "quality_downgrade"
 
+
+def test_unblock_multi_canonical_resolution_and_effect_relaxation():
+    """受阻松绑时模型拼出多档放宽串（如 4K|2160p|x2160|1080p|x1080 或 HDR|SDR）自动归一化为清空限制，预配与非法串仍严格拦截。"""
+    pt_1080 = [
+        {"title": "Black.Clover.S02E10.2026.1080p.WEB-DL.H264.AAC-GRP", "seeders": 35, "season": 2},
+        {"title": "Black.Clover.S02E11.2026.1080p.WEB-DL.H265.AAC-GRP", "seeders": 28, "season": 2},
+    ]
+    sub_4k = {"resolution": guard_rules.CANONICAL_RESOLUTION_4K, "effect": ""}
+
+    # 1) 松绑模式：模型返回 4K|2160p|x2160|1080p|x1080 -> 归一化为 None（清空 resolution），实测可放行 2 条有种 1080p
+    upd, rej = guard_rules.validate_sub_field_updates(
+        sub_4k,
+        set_fields={"resolution": "4K|2160p|x2160|1080p|x1080"},
+        pt_items=pt_1080,
+        mode="unblock",
+        target_season=2,
+    )
+    assert upd == {"resolution": None}
+    assert rej == []
+
+    # 2) 松绑模式：多特效放宽串 HDR|SDR -> 归一化为 None（清空 effect）
+    sub_hdr = {"resolution": "", "effect": guard_rules.CANONICAL_EFFECT_HDR}
+    upd_eff, rej_eff = guard_rules.validate_sub_field_updates(
+        sub_hdr,
+        set_fields={"effect": "HDR|SDR"},
+        pt_items=pt_1080,
+        mode="unblock",
+        target_season=2,
+    )
+    assert upd_eff == {"effect": None}
+    assert rej_eff == []
+
+    # 3) 非法杂项串仍坚决拦截
+    upd_bad, rej_bad = guard_rules.validate_sub_field_updates(
+        sub_4k,
+        set_fields={"resolution": "4K|foobar"},
+        pt_items=pt_1080,
+        mode="unblock",
+        target_season=2,
+    )
+    assert upd_bad == {}
+    assert any("不在标准选项中" in r for r in rej_bad)
+
+    # 4) 预配模式仍严格拒绝非标准复合分辨率
+    upd_pre, rej_pre = guard_rules.validate_sub_field_updates(
+        {"resolution": "", "effect": ""},
+        set_fields={"resolution": "4K|2160p|x2160|1080p|x1080"},
+        pt_items=pt_1080,
+        mode="preprovision",
+        target_season=2,
+    )
+    assert upd_pre == {}
+    assert any("不在标准选项中" in r for r in rej_pre)
+
+    # 5) 提示词显式列出标准分辨率枚举与 clear_fields 放宽指引
+    sys_p, _ = llm_reviewer.build_subscription_unblock_prompt(
+        sub=sub_4k,
+        pt_summary=guard_rules.summarize_pt_torrents(pt_1080, target_season=2),
+        filter_blocks=guard_rules.evaluate_sub_filter_blocks(sub_4k, pt_1080, target_season=2),
+    )
+    assert "4K|2160p|x2160" in sys_p
+    assert "clear_fields" in sys_p
+
+

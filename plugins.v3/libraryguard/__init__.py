@@ -485,7 +485,7 @@ class LibraryGuard(_PluginBase):
         "自动重试文件转移临时失败、刷新已覆盖的 .strm 媒体信息。"
     )
     plugin_icon = "Emby_A.png"
-    plugin_version = "2.6.2"
+    plugin_version = "2.6.3"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "libraryguard_"

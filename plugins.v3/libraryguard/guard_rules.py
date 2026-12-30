@@ -3042,6 +3042,73 @@ def sanitize_pt_text(raw: Any, max_len: int = 180) -> str:
     return text[:max_len]
 
 
+_RESOLUTION_TOKEN_FAMILY: Dict[str, str] = {
+    "4k": "4k",
+    "2160p": "4k",
+    "2160": "4k",
+    "x2160": "4k",
+    "uhd": "4k",
+    "1080p": "1080p",
+    "1080i": "1080p",
+    "1080[pi]": "1080p",
+    "1080": "1080p",
+    "x1080": "1080p",
+    "720p": "720p",
+    "720i": "720p",
+    "720[pi]": "720p",
+    "720": "720p",
+    "x720": "720p",
+}
+
+_EFFECT_TOKEN_FAMILY: Dict[str, str] = {
+    "dv": "dv",
+    "dovi": "dv",
+    "dolby vision": "dv",
+    r"dolby[\s.]+vision": "dv",
+    r"dolby[.\s]+vision": "dv",
+    r"[\s.]+dv[\s.]+": "dv",
+    "杜比视界": "dv",
+    "hdr": "hdr",
+    "hdr10": "hdr",
+    "hdr10+": "hdr",
+    r"hdr10\+": "hdr",
+    r"[\s.]+hdr[\s.]+": "hdr",
+    "sdr": "sdr",
+    r"[\s.]+sdr[\s.]+": "sdr",
+    "atmos": "atmos",
+    "dolby atmos": "atmos",
+    r"dolby[\s.]*\+?atmos": "atmos",
+    r"dolby[.\s]*\+?atmos": "atmos",
+    "杜比全景声": "atmos",
+}
+
+
+def _is_multi_canonical_relaxation(raw: Any, kind: str) -> bool:
+    """判断大模型在松绑时是否把多个标准清晰度/特效拼接成复合串（如 4K|2160p|x2160|1080p|x1080 或 HDR|SDR）。"""
+    if raw is None or isinstance(raw, bool):
+        return False
+    s = str(raw).strip().lower()
+    if not s:
+        return False
+    if kind == "resolution":
+        parts = [p.strip() for p in re.split(r"[|,/\s]+", s) if p.strip()]
+        table = _RESOLUTION_TOKEN_FAMILY
+    elif kind == "effect":
+        parts = [p.strip() for p in re.split(r"[|,/]+", s) if p.strip()]
+        table = _EFFECT_TOKEN_FAMILY
+    else:
+        return False
+    if len(parts) < 2:
+        return False
+    families: set[str] = set()
+    for p in parts:
+        fam = table.get(p)
+        if not fam:
+            return False
+        families.add(fam)
+    return len(families) >= 2
+
+
 def normalize_canonical_resolution(raw: Any) -> Optional[str]:
     """将分辨率标签规范化为 MoviePilot v3 标准下拉正则；无法识别时返回 None（拒绝写入）。"""
     if raw is None or isinstance(raw, bool):
@@ -3431,6 +3498,9 @@ def validate_sub_field_updates(
         if k == "resolution":
             canon = normalize_canonical_resolution(v_str)
             if canon is None:
+                if mode == "unblock" and cur_val and _is_multi_canonical_relaxation(v_str, "resolution"):
+                    proposed[k] = None
+                    continue
                 rejections.append(f"分辨率「{v_str}」不在标准选项中")
                 continue
             if canon == CANONICAL_RESOLUTION_4K and int(summary.get("seeded_4k_count") or 0) <= 0:
@@ -3447,6 +3517,9 @@ def validate_sub_field_updates(
         elif k == "effect":
             canon = normalize_canonical_effect(v_str)
             if canon is None:
+                if mode == "unblock" and cur_val and _is_multi_canonical_relaxation(v_str, "effect"):
+                    proposed[k] = None
+                    continue
                 rejections.append(f"特效「{v_str}」不在标准选项中")
                 continue
             if canon == CANONICAL_EFFECT_HDR and int(summary.get("seeded_hdr_count") or 0) <= 0:
