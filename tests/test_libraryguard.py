@@ -74,6 +74,7 @@ def _load_plugin_class():
     class _FakeChainEventType(Enum):
         TransferIntercept = "transfer.intercept"
         TransferOverwriteCheck = "transfer.overwrite.check"
+        TransferRename = "transfer.rename"
         ResourceSelection = "resource.selection"
         ResourceSubmit = "resource.submit"
 
@@ -97,6 +98,9 @@ def _load_plugin_class():
             return _dec
 
     class _FakeLogger:
+        def debug(self, *_a, **_kw):
+            pass
+
         def info(self, *_a, **_kw):
             pass
 
@@ -5898,6 +5902,722 @@ def test_v250_cold_audit_regressions():
     assert st_by_id[eid1] == "superseded"
     page_txt = json.dumps(plugin.get_page(), ensure_ascii=False)
     assert "已覆盖" in page_txt
+
+
+def test_v260_rename_alignment_and_duplicate_folder_guard(tmp_path):
+    """v2.6.0: 同 TMDB 改名目录防分裂对齐（TransferRename）+ 实时分裂监控（TransferComplete）+ Emby/历史重复目录巡检与 UI/忽略闭环。"""
+    # 1) 纯规则：extract_media_root_folder / extract_render_target_folder_context
+    assert guard_rules.extract_media_root_folder(
+        "/media/tv/us/哈利·波特 (2026)/Season 1/哈利·波特 - S01E01 - 第1集.mkv",
+        media_type="tv",
+    ) == ("/media/tv/us", "哈利·波特 (2026)")
+    assert guard_rules.extract_media_root_folder(
+        "/media/tv/us/某单季剧 (2026)/某单季剧 - S01E01.mkv",
+        media_type="tv",
+    ) == ("/media/tv/us", "某单季剧 (2026)")
+    assert guard_rules.extract_media_root_folder(
+        "/media/movies/drama/还有明天 (2023)/还有明天 (2023) - 2160p.mkv",
+        media_type="movie",
+    ) == ("/media/movies/drama", "还有明天 (2023)")
+    # 泛型目录不应误认成作品根目录
+    assert guard_rules.extract_media_root_folder("/media/tv/Season 1/S01E01.mkv", media_type="tv") is None
+
+    ctx_tv = guard_rules.extract_render_target_folder_context(
+        "/media/tv",
+        "us/哈利波特 (2026)/Season 1/哈利波特 - S01E03 - 第3集.mkv",
+        media_type="tv",
+        current_title="哈利波特",
+        current_title_year="哈利波特 (2026)",
+    )
+    assert ctx_tv == ("/media/tv/us", 1, "哈利波特 (2026)")
+
+    # 拒绝路径穿越与不匹配的目录名
+    assert (
+        guard_rules.extract_render_target_folder_context(
+            "/media/tv",
+            "../哈利波特 (2026)/Season 1/哈利波特 - S01E03.mkv",
+            media_type="tv",
+            current_title="哈利波特",
+            current_title_year="哈利波特 (2026)",
+        )
+        is None
+    )
+    assert (
+        guard_rules.extract_render_target_folder_context(
+            "/media/tv",
+            "us/其他剧集 (2026)/Season 1/哈利波特 - S01E03.mkv",
+            media_type="tv",
+            current_title="哈利波特",
+            current_title_year="哈利波特 (2026)",
+        )
+        is None
+    )
+
+    # 2) choose_canonical_folder_from_history：仅限同父目录、跳过明确已删旧目录、按存活/文件数/时间选主目录
+    history_rows = [
+        {
+            "status": True,
+            "type": "电视剧",
+            "media_source": "themoviedb",
+            "media_id": "224377",
+            "dest": "/media/tv/us/哈利·波特 (2026)/Season 1/哈利·波特 - S01E01.mkv",
+            "date": "2026-12-20 10:00:00",
+        },
+        {
+            "status": True,
+            "type": "电视剧",
+            "media_source": "themoviedb",
+            "media_id": "224377",
+            "dest": "/media/tv/us/哈利·波特 (2026)/Season 1/哈利·波特 - S01E02.mkv",
+            "date": "2026-12-21 10:00:00",
+        },
+        {
+            "status": True,
+            "type": "电视剧",
+            "media_source": "themoviedb",
+            "media_id": "224377",
+            "dest": "/media/tv/other_parent/别处目录 (2026)/Season 1/别处目录 - S01E01.mkv",
+            "date": "2026-12-25 10:00:00",
+        },
+    ]
+    assert (
+        guard_rules.choose_canonical_folder_from_history(
+            history_rows,
+            media_type="tv",
+            tmdb_id=224377,
+            target_parent_dir="/media/tv/us",
+        )
+        == "哈利·波特 (2026)"
+    )
+    # 若旧目录已被手动删除（checker 返回 False），绝不复活
+    assert (
+        guard_rules.choose_canonical_folder_from_history(
+            history_rows,
+            media_type="tv",
+            tmdb_id=224377,
+            target_parent_dir="/media/tv/us",
+            existing_folder_checker=lambda _st, _full, _name, _dt: False,
+        )
+        is None
+    )
+
+    # 3) align_rendered_transfer_path：同步对齐目录名 + 文件名前缀，拒绝跨年份/非法字符
+    aligned = guard_rules.align_rendered_transfer_path(
+        "us/哈利波特 (2026)/Season 1/哈利波特 - S01E03 - 第3集.mkv",
+        folder_idx=1,
+        current_title="哈利波特",
+        canonical_folder="哈利·波特 (2026)",
+    )
+    assert aligned == "us/哈利·波特 (2026)/Season 1/哈利·波特 - S01E03 - 第3集.mkv"
+    # 跨年份拒绝合并
+    assert (
+        guard_rules.align_rendered_transfer_path(
+            "us/哈利波特 (2026)/Season 1/哈利波特 - S01E03.mkv",
+            folder_idx=1,
+            current_title="哈利波特",
+            canonical_folder="哈利·波特 (2001)",
+        )
+        is None
+    )
+    # 非法路径拒绝
+    assert (
+        guard_rules.align_rendered_transfer_path(
+            "us/哈利波特 (2026)/Season 1/哈利波特 - S01E03.mkv",
+            folder_idx=1,
+            current_title="哈利波特",
+            canonical_folder="../evil",
+        )
+        is None
+    )
+
+    # 4) EmbyGuardClient.audit_duplicate_tmdb_items：检出同 TMDB 多目录剧集与电影，忽略同目录多版本电影堆叠
+    emby_client = strm_sync.EmbyGuardClient("http://emby.local:8096", "secret-token")
+
+    def _fake_emby_get(path, params=None):
+        inc = (params or {}).get("IncludeItemTypes")
+        if inc == "Series":
+            return {
+                "TotalRecordCount": 3,
+                "Items": [
+                    {
+                        "Id": "s1",
+                        "Name": "哈利波特",
+                        "ProviderIds": {"Tmdb": "224377"},
+                        "ProductionYear": 2026,
+                        "Path": "/media/tv/us/哈利波特 (2026)",
+                        "RecursiveItemCount": 4,
+                    },
+                    {
+                        "Id": "s2",
+                        "Name": "哈利·波特",
+                        "ProviderIds": {"Tmdb": "224377"},
+                        "ProductionYear": 2026,
+                        "Path": "/media/tv/us/哈利·波特 (2026)",
+                        "RecursiveItemCount": 2,
+                    },
+                    {
+                        "Id": "s3",
+                        "Name": "单目录好剧",
+                        "ProviderIds": {"Tmdb": "10001"},
+                        "ProductionYear": 2026,
+                        "Path": "/media/tv/us/单目录好剧 (2026)",
+                        "RecursiveItemCount": 8,
+                    },
+                ],
+            }
+        return {
+            "TotalRecordCount": 4,
+            "Items": [
+                # 同目录多版本电影（应合并为 1 个目录，绝不误报）
+                {
+                    "Id": "m1",
+                    "Name": "沙丘",
+                    "ProviderIds": {"Tmdb": "438631"},
+                    "ProductionYear": 2021,
+                    "Path": "/media/movies/scifi/沙丘 (2021)/沙丘 (2021) - 2160p.mkv",
+                },
+                {
+                    "Id": "m2",
+                    "Name": "沙丘",
+                    "ProviderIds": {"Tmdb": "438631"},
+                    "ProductionYear": 2021,
+                    "Path": "/media/movies/scifi/沙丘 (2021)/沙丘 (2021) - 1080p.mkv",
+                },
+                # 真正分裂到两个目录的同 TMDB 电影
+                {
+                    "Id": "m3",
+                    "Name": "译名甲",
+                    "ProviderIds": {"Tmdb": "99001"},
+                    "ProductionYear": 2025,
+                    "Path": "/media/movies/drama/译名甲 (2025)/译名甲 (2025).mkv",
+                },
+                {
+                    "Id": "m4",
+                    "Name": "译名乙",
+                    "ProviderIds": {"Tmdb": "99001"},
+                    "ProductionYear": 2025,
+                    "Path": "/media/movies/drama/译名乙 (2025)/译名乙 (2025).mkv",
+                },
+            ],
+        }
+
+    with patch.object(emby_client, "_get_json", side_effect=_fake_emby_get):
+        dup_list, folder_idx, interrupted = emby_client.audit_duplicate_tmdb_items()
+    assert interrupted is False
+    dup_ids = {d["id"] for d in dup_list}
+    assert dup_ids == {"dupf:tv:224377", "dupf:movie:99001"}
+    assert "dupf:movie:438631" not in dup_ids
+    assert set(folder_idx[("tv", 224377)]) == {"哈利波特 (2026)", "哈利·波特 (2026)"}
+    assert folder_idx[("movie", 438631)] == ["沙丘 (2021)"]
+
+    # 5) 插件集成：handle_transfer_rename（源头防分裂对齐 + 跳过预览 + 不覆盖上游 + 不复活已删旧目录）
+    mod, PluginCls, FakeEvent, _FakeMSH = _load_plugin_class()
+    plugin = PluginCls()
+    plugin.init_plugin(
+        {
+            "enabled": True,
+            "enable_rename_align": True,
+            "enable_duplicate_folder_guard": True,
+            "enable_strm_sync": False,
+            "notify": True,
+        }
+    )
+
+    # 5a) 命中历史已有目录（且 Emby 存活索引包含该目录）-> 改写 updated_str 并对齐文件名前缀
+    with plugin._rename_cache_lock:
+        plugin._emby_folder_index = {("tv", 224377): ["哈利·波特 (2026)"]}
+        plugin._emby_folder_index_ts = time.monotonic()
+        plugin._emby_folder_index_wall_ts = time.time()
+
+    ev_rename = SimpleNamespace(
+        template_string="{{title_year}}/Season {{season}}/{{title}} - {{season_episode}}.{{fileExt}}",
+        rename_dict={"tmdbid": 224377, "type": "电视剧", "title": "哈利波特", "title_year": "哈利波特 (2026)"},
+        path=Path("/media/tv"),
+        render_str="us/哈利波特 (2026)/Season 1/哈利波特 - S01E03 - 第3集.mkv",
+        source_path=Path("/downloads/HP.S01E03.mkv"),
+        source_item=SimpleNamespace(path="/downloads/HP.S01E03.mkv"),
+        updated=False,
+        updated_str="",
+        source="",
+    )
+    recorded_aligns = []
+    with (
+        patch.object(plugin, "_load_show_transfer_rows_fast", return_value=history_rows),
+        patch.object(plugin, "_submit_bg_task", side_effect=lambda _key, fn, *a, **kw: (fn(*a, **kw) or True)),
+    ):
+        plugin.handle_transfer_rename(FakeEvent(ev_rename))
+    assert ev_rename.updated is True
+    assert ev_rename.updated_str == "us/哈利·波特 (2026)/Season 1/哈利·波特 - S01E03 - 第3集.mkv"
+    assert ev_rename.source == plugin.__class__.__name__
+    recorded_aligns = plugin.get_data("recent_rename_aligns") or []
+    assert len(recorded_aligns) == 1
+    assert recorded_aligns[0]["rendered_folder"] == "哈利波特 (2026)"
+    assert recorded_aligns[0]["aligned_folder"] == "哈利·波特 (2026)"
+
+    # 5b) 重命名测试预览（source_path 与 source_item 均为空）-> 不干预
+    ev_preview = SimpleNamespace(
+        rename_dict={"tmdbid": 224377, "type": "电视剧", "title": "哈利波特", "title_year": "哈利波特 (2026)"},
+        path=Path("/media/tv"),
+        render_str="us/哈利波特 (2026)/Season 1/哈利波特 - S01E03.mkv",
+        source_path=None,
+        source_item=None,
+        updated=False,
+        updated_str="",
+        source="",
+    )
+    plugin.handle_transfer_rename(FakeEvent(ev_preview))
+    assert ev_preview.updated is False
+
+    # 5c) 上游插件已改写（updated=True）-> 尊重上游不覆写
+    ev_upstream = SimpleNamespace(
+        rename_dict={"tmdbid": 224377, "type": "电视剧", "title": "哈利波特", "title_year": "哈利波特 (2026)"},
+        path=Path("/media/tv"),
+        render_str="us/哈利波特 (2026)/Season 1/哈利波特 - S01E03.mkv",
+        source_path=Path("/downloads/HP.S01E03.mkv"),
+        source_item=None,
+        updated=True,
+        updated_str="us/Custom (2026)/Season 1/Custom - S01E03.mkv",
+        source="OtherPlugin",
+    )
+    plugin.handle_transfer_rename(FakeEvent(ev_upstream))
+    assert ev_upstream.updated_str == "us/Custom (2026)/Season 1/Custom - S01E03.mkv"
+
+    # 5d) Emby 索引已更新且旧目录「哈利·波特 (2026)」已删，只剩新目录 -> 绝不复活旧目录
+    with plugin._rename_cache_lock:
+        plugin._canonical_folder_cache.clear()
+        plugin._emby_folder_index = {("tv", 224377): ["哈利波特 (2026)"]}
+        plugin._emby_folder_index_ts = time.monotonic()
+        plugin._emby_folder_index_wall_ts = time.time()
+    ev_after_cleanup = SimpleNamespace(
+        rename_dict={"tmdbid": 224377, "type": "电视剧", "title": "哈利波特", "title_year": "哈利波特 (2026)"},
+        path=Path("/media/tv"),
+        render_str="us/哈利波特 (2026)/Season 1/哈利波特 - S01E04.mkv",
+        source_path=Path("/downloads/HP.S01E04.mkv"),
+        source_item=None,
+        updated=False,
+        updated_str="",
+        source="",
+    )
+    with patch.object(plugin, "_load_show_transfer_rows_fast", return_value=history_rows):
+        plugin.handle_transfer_rename(FakeEvent(ev_after_cleanup))
+    assert ev_after_cleanup.updated is False
+
+    # 6) TransferComplete 实时监测：清缓存 + 检出同 TMDB 多目录分裂 -> 立即写告警、发通知、24h 去重
+    split_rows = history_rows + [
+        {
+            "status": True,
+            "type": "电视剧",
+            "media_source": "themoviedb",
+            "media_id": "224377",
+            "dest": "/media/tv/us/哈利波特 (2026)/Season 1/哈利波特 - S01E03.mkv",
+            "dest_storage": "u115",
+            "date": "2026-12-30 09:00:00",
+        }
+    ]
+    for r in split_rows:
+        r.setdefault("dest_storage", "u115")
+
+    with plugin._rename_cache_lock:
+        plugin._canonical_folder_cache[("tv", 224377, "/media/tv/us")] = (time.monotonic(), "哈利·波特 (2026)")
+        plugin._emby_folder_index = {("tv", 224377): ["哈利·波特 (2026)", "哈利波特 (2026)"]}
+        plugin._emby_folder_index_ts = time.monotonic()
+        plugin._emby_folder_index_wall_ts = time.time()
+
+    ev_complete = SimpleNamespace(
+        mediainfo=SimpleNamespace(tmdb_id=224377, media_source="themoviedb", media_id="224377", type="电视剧", title="哈利波特"),
+        transferinfo=SimpleNamespace(
+            target_item=SimpleNamespace(
+                path="/media/tv/us/哈利波特 (2026)/Season 1/哈利波特 - S01E03.mkv",
+                storage="u115",
+            ),
+            file_list_new=[],
+        ),
+    )
+    plugin.sent_messages.clear()
+    with (
+        patch.object(plugin, "_load_show_transfer_rows_fast", return_value=split_rows),
+        patch.object(plugin, "_submit_bg_task", side_effect=lambda _key, fn, *a, **kw: (fn(*a, **kw) or True)),
+    ):
+        plugin.handle_transfer_complete(FakeEvent(ev_complete))
+        # 第二次同剧入库在去重窗口内不重复推送通知
+        plugin.handle_transfer_complete(FakeEvent(ev_complete))
+
+    with plugin._rename_cache_lock:
+        assert ("tv", 224377, "/media/tv/us") not in plugin._canonical_folder_cache
+    last_audit = plugin.get_data("last_audit") or {}
+    dup_saved = last_audit.get("duplicate_tmdb_findings") or []
+    assert any(d.get("id") == "dupf:tv:224377" for d in dup_saved)
+    assert len(plugin.sent_messages) == 1
+    assert "目录分裂" in plugin.sent_messages[0]["title"]
+
+    # 7) 定时巡检 run_health_audit（Emby 巡检 + Emby 异常兜底历史巡检）+ 详情页展示 + 忽略闭环
+    fake_emby_audit = MagicMock()
+    fake_emby_audit.audit_dv_profile5.return_value = {"total_scanned": 10, "p5_count": 0, "samples": []}
+    fake_emby_audit.audit_duplicate_tmdb_items.return_value = (dup_list, folder_idx, False)
+    with (
+        patch.object(plugin, "_load_recent_transfer_rows", return_value=[]),
+        patch.object(plugin, "_load_active_subscriptions", return_value=[]),
+        patch.object(plugin, "_create_emby_client", return_value=(fake_emby_audit, "emby")),
+        patch.object(plugin, "_get_tmdb_seasons_cached", return_value=[]),
+    ):
+        res_audit = plugin.run_health_audit(trigger="manual")
+    assert len(res_audit["audit"]["duplicate_tmdb_findings"]) == 2
+
+    page_json = json.dumps(plugin.get_page(), ensure_ascii=False)
+    assert "重复目录" in page_json
+    assert "目录防分裂对齐记录" in page_json
+    assert "哈利·波特 (2026)" in page_json
+    # 校验页面未使用非语义 Material 调色板名称
+    for bad_color in ('"teal"', '"deep-orange"', '"indigo"', '"amber"', '"blue-grey"', '"green"'):
+        assert bad_color not in page_json
+
+    # 忽略重复目录告警后，从 last_audit 中移除
+    dismiss_res = plugin.api_dismiss_finding({"finding_id": "dupf:tv:224377"})
+    assert set(dismiss_res.keys()) == {"success", "message", "data"}
+    assert dismiss_res["success"] is True
+    rem_dups = (plugin.get_data("last_audit") or {}).get("duplicate_tmdb_findings") or []
+    assert all(d.get("id") != "dupf:tv:224377" for d in rem_dups)
+
+    # Emby 异常时平滑降级为历史入库记录检出，不中断巡检
+    fake_emby_err = MagicMock()
+    fake_emby_err.audit_dv_profile5.side_effect = RuntimeError("emby offline")
+    fake_emby_err.audit_duplicate_tmdb_items.side_effect = RuntimeError("emby offline")
+    with (
+        patch.object(plugin, "_load_recent_transfer_rows", return_value=split_rows),
+        patch.object(plugin, "_load_active_subscriptions", return_value=[]),
+        patch.object(plugin, "_create_emby_client", return_value=(fake_emby_err, "emby")),
+        patch.object(plugin, "_get_tmdb_seasons_cached", return_value=[]),
+    ):
+        res_fb = plugin.run_health_audit(trigger="manual")
+    # dupf:tv:224377 已被用户忽略，降级巡检也会遵守 dismissed_findings
+    assert len(res_fb["audit"]["duplicate_tmdb_findings"]) == 0
+    plugin.save_data("dismissed_findings", [])
+    with (
+        patch.object(plugin, "_load_recent_transfer_rows", return_value=split_rows),
+        patch.object(plugin, "_load_active_subscriptions", return_value=[]),
+        patch.object(plugin, "_create_emby_client", return_value=(fake_emby_err, "emby")),
+        patch.object(plugin, "_get_tmdb_seasons_cached", return_value=[]),
+    ):
+        res_fb2 = plugin.run_health_audit(trigger="manual")
+    assert len(res_fb2["audit"]["duplicate_tmdb_findings"]) == 1
+
+
+def test_v260_cold_audit_regressions(tmp_path):
+    """v2.6.0 独立冷审计回归测试：防已删复活、多媒体库不误报、蓝光目录/SPs、预热冷却、中断保护、作用域收窄、省略号片名。"""
+    # Medium-4 & Low-1: 蓝光目录、SPs 季目录、含省略号与单字片名
+    assert guard_rules.extract_media_root_folder(
+        "/media/movies/华语电影/还有明天 (2023)",
+        media_type="movie",
+    ) == ("/media/movies/华语电影", "还有明天 (2023)")
+    assert guard_rules.extract_media_root_folder(
+        "/media/movies/华语电影/还有明天 (2023)/BDMV",
+        media_type="movie",
+    ) == ("/media/movies/华语电影", "还有明天 (2023)")
+    assert guard_rules.extract_media_root_folder(
+        "/media/tv/us/某剧 (2026)/SPs/某剧 - S00E01.mkv",
+        media_type="tv",
+    ) == ("/media/tv/us", "某剧 (2026)")
+    assert guard_rules.extract_render_target_folder_context(
+        "/media/tv",
+        "us/某剧 (2026)/SPs/某剧 - S00E01.mkv",
+        media_type="tv",
+        current_title="某剧",
+        current_title_year="某剧 (2026)",
+    ) == ("/media/tv/us", 1, "某剧 (2026)")
+    assert (
+        guard_rules.align_rendered_transfer_path(
+            "us/Hollywood (2019)/Hollywood (2019).mkv",
+            folder_idx=1,
+            current_title="Hollywood",
+            canonical_folder="Once Upon a Time... in Hollywood (2019)",
+        )
+        == "us/Once Upon a Time... in Hollywood (2019)/Once Upon a Time... in Hollywood (2019).mkv"
+    )
+    assert (
+        guard_rules.align_rendered_transfer_path(
+            "cn/影子/影子.mkv",
+            folder_idx=1,
+            current_title="影子",
+            canonical_folder="影",
+        )
+        == "cn/影/影.mkv"
+    )
+    assert (
+        guard_rules.align_rendered_transfer_path(
+            "cn/影子/影子.mkv",
+            folder_idx=1,
+            current_title="影子",
+            canonical_folder="bad\nname",
+        )
+        is None
+    )
+
+    # High-2 & Medium-2 & Low-2: Emby 多媒体库刻意分存不误报、蓝光目录电影、大小写 ProviderIds、ChildCount 不冒充集数、stop_event 中断标记
+    emby_client = strm_sync.EmbyGuardClient("http://emby.local:8096", "secret")
+
+    def _fake_multi_lib(_path, params=None):
+        inc = (params or {}).get("IncludeItemTypes")
+        if inc == "Series":
+            return {
+                "TotalRecordCount": 2,
+                "Items": [
+                    {
+                        "Id": "s1",
+                        "Name": "无集数剧",
+                        "ProviderIds": {"TMDB": "30001"},
+                        "Path": "/media/tv/us/无集数剧 (2026)",
+                        "ChildCount": 2,
+                    },
+                    {
+                        "Id": "s2",
+                        "Name": "无集数剧改名",
+                        "ProviderIds": {"TMDB": "30001"},
+                        "Path": "/media/tv/us/无集数剧·改名 (2026)",
+                        "ChildCount": 1,
+                    },
+                ],
+            }
+        return {
+            "TotalRecordCount": 4,
+            "Items": [
+                # 刻意分存在 4K 与 1080p 两个不同父目录 -> 绝不误报
+                {
+                    "Id": "m1",
+                    "Name": "盗梦空间",
+                    "ProviderIds": {"Tmdb": "27205"},
+                    "Path": "/media/4k/movies/盗梦空间 (2010)/盗梦空间 (2010) - 2160p.mkv",
+                },
+                {
+                    "Id": "m2",
+                    "Name": "盗梦空间",
+                    "ProviderIds": {"Tmdb": "27205"},
+                    "Path": "/media/1080p/movies/盗梦空间 (2010)/盗梦空间 (2010) - 1080p.mkv",
+                },
+                # 蓝光目录型电影 -> 保留电影根目录而非父分类「华语电影」
+                {
+                    "Id": "m3",
+                    "Name": "还有明天",
+                    "ProviderIds": {"tmdb": "80001"},
+                    "Path": "/media/movies/华语电影/还有明天 (2023)",
+                    "IsFolder": True,
+                },
+                {
+                    "Id": "m4",
+                    "Name": "蓝光目录2",
+                    "ProviderIds": {"tmdb": "80002"},
+                    "Path": "/media/movies/华语电影/另一部 (2023)/BDMV",
+                    "IsFolder": False,
+                },
+            ],
+        }
+
+    with patch.object(emby_client, "_get_json", side_effect=_fake_multi_lib):
+        dups, fidx, interrupted = emby_client.audit_duplicate_tmdb_items()
+    assert interrupted is False
+    assert {d["id"] for d in dups} == {"dupf:tv:30001"}
+    # ChildCount 不应被拼成 "(2集)"
+    assert "集)" not in dups[0]["summary"]
+    assert fidx[("movie", 80001)] == ["还有明天 (2023)"]
+    assert fidx[("movie", 80002)] == ["另一部 (2023)"]
+
+    stop_ev = threading.Event()
+    stop_ev.set()
+    with patch.object(emby_client, "_get_json", side_effect=_fake_multi_lib):
+        _d2, _f2, intr2 = emby_client.audit_duplicate_tmdb_items(stop_event=stop_ev)
+    assert intr2 is True
+
+    # High-1: (a) 整部云盘剧从 Emby 删除后（索引中无该 key，且历史入库早于扫描 10 分钟以上）-> 绝不复活
+    #         (b) 本地已删目录即使 6h Emby 缓存仍保留 -> 本地 os.path.isdir 优先真值，绝不复活
+    #         (c) 云盘目录即使同路径父目录碰巧在本地存在 -> 绝不调用本地 os.path.isdir 误杀
+    _mod, PluginCls, FakeEvent, _FakeMSH = _load_plugin_class()
+    plugin = PluginCls()
+    plugin.init_plugin({"enabled": True, "enable_rename_align": True, "enable_duplicate_folder_guard": True, "notify": False})
+
+    # (a) 整部云盘剧已删除
+    with plugin._rename_cache_lock:
+        plugin._emby_folder_index = {("tv", 99999): ["别的剧 (2026)"]}
+        plugin._emby_folder_index_ts = time.monotonic()
+        plugin._emby_folder_index_wall_ts = time.time()
+    checker_del = plugin._make_folder_existence_checker("tv", 224377)
+    assert checker_del("u115", "/media/tv/us/哈利·波特 (2026)", "哈利·波特 (2026)", "2020-01-01 00:00:00") is False
+    # 刚入库晚于扫描时间的新目录返回 None（未扫描入 Emby，不误判已删）
+    future_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() + 300))
+    assert checker_del("u115", "/media/tv/us/新剧 (2026)", "新剧 (2026)", future_str) is None
+
+    # (b) 本地目录已删，但 6h Emby 缓存里还在 -> local 真值优先返回 False
+    local_parent = tmp_path / "tv_us"
+    local_parent.mkdir()
+    deleted_local_dir = local_parent / "旧目录 (2026)"
+    with plugin._rename_cache_lock:
+        plugin._emby_folder_index = {("tv", 55555): ["旧目录 (2026)"]}
+        plugin._emby_folder_index_ts = time.monotonic()
+        plugin._emby_folder_index_wall_ts = time.time()
+    checker_local = plugin._make_folder_existence_checker("tv", 55555)
+    assert checker_local("local", str(deleted_local_dir), "旧目录 (2026)", "2020-01-01 00:00:00") is False
+
+    # (c) 云盘路径与本地空父目录碰巧同名，且无 Emby 缓存 -> 绝不调用 os.path.isdir 误判为已删
+    with plugin._rename_cache_lock:
+        plugin._emby_folder_index = {}
+        plugin._emby_folder_index_ts = 0.0
+        plugin._emby_folder_index_wall_ts = 0.0
+    checker_cloud = plugin._make_folder_existence_checker("tv", 55555)
+    assert checker_cloud("u115", str(deleted_local_dir), "旧目录 (2026)", "2020-01-01 00:00:00") is None
+
+    # High-3: Emby 离线预热失败后进入冷却退避，不再每次 TransferRename 风暴重试；空库成功扫描也写 ts
+    warmup_calls = {"n": 0}
+    fake_offline = MagicMock()
+    fake_offline.audit_duplicate_tmdb_items.side_effect = RuntimeError("no emby")
+
+    def _submit_sync(_key, fn, *a, **kw):
+        warmup_calls["n"] += 1
+        fn(*a, **kw)
+        return True
+
+    cfg = plugin._snapshot_config()
+    with (
+        patch.object(plugin, "_create_emby_client", return_value=(fake_offline, "emby")),
+        patch.object(plugin, "_submit_bg_task", side_effect=_submit_sync),
+    ):
+        plugin._refresh_emby_folder_index_bg(cfg)
+        plugin._refresh_emby_folder_index_bg(cfg)
+    assert warmup_calls["n"] == 1
+
+    # 空库成功扫描后设置 _emby_folder_index_ts
+    with plugin._rename_cache_lock:
+        plugin._emby_folder_index_next_retry_ts = 0.0
+    fake_empty = MagicMock()
+    fake_empty.audit_duplicate_tmdb_items.return_value = ([], {}, False)
+    with (
+        patch.object(plugin, "_create_emby_client", return_value=(fake_empty, "emby")),
+        patch.object(plugin, "_submit_bg_task", side_effect=_submit_sync),
+    ):
+        plugin._refresh_emby_folder_index_bg(cfg)
+    with plugin._rename_cache_lock:
+        assert plugin._emby_folder_index_ts > 0.0
+        assert plugin._emby_folder_index_wall_ts > 0.0
+
+    # Medium-5: init_plugin 重载清空目录缓存与 Emby 索引
+    with plugin._rename_cache_lock:
+        plugin._canonical_folder_cache[("tv", 1, "/a")] = (time.monotonic() + 300, "X")
+    plugin.init_plugin({"enabled": True, "enable_rename_align": True, "enable_duplicate_folder_guard": True, "notify": False})
+    with plugin._rename_cache_lock:
+        assert plugin._canonical_folder_cache == {}
+        assert plugin._emby_folder_index == {}
+        assert plugin._emby_folder_index_ts == 0.0
+
+    # Medium-3: _check_transfer_folder_split_bg 严格限定同一存储 + 同一父目录，不把别处分裂错归到当前目录
+    cross_storage_rows = [
+        {
+            "status": True,
+            "type": "电视剧",
+            "tmdb_id": 77777,
+            "dest": "/media/tv/us/剧A (2026)/Season 1/剧A - S01E01.mkv",
+            "dest_storage": "local",
+            "date": "2026-12-20 10:00:00",
+        },
+        {
+            "status": True,
+            "type": "电视剧",
+            "tmdb_id": 77777,
+            "dest": "/media/tv/us/剧B (2026)/Season 1/剧B - S01E02.mkv",
+            "dest_storage": "local",
+            "date": "2026-12-21 10:00:00",
+        },
+    ]
+    with (
+        patch.object(plugin, "_load_show_transfer_rows_fast", return_value=cross_storage_rows),
+        patch.object(plugin, "_submit_bg_task", side_effect=lambda _k, fn, *a, **kw: (fn(*a, **kw) or True)),
+    ):
+        plugin._check_transfer_folder_split_bg(
+            tmdb_id=77777,
+            media_type="tv",
+            dest_path="/media/tv/us/剧C (2026)/Season 1/剧C - S01E01.mkv",
+            dest_storage="u115",
+            title="剧C",
+            cfg=plugin._snapshot_config(),
+        )
+    assert (plugin.get_data("last_audit") or {}).get("duplicate_tmdb_findings") in (None, [])
+
+    # Medium-2: run_health_audit 遇到 Emby 中断时不覆盖既有 _emby_folder_index，并保留既有 duplicate_tmdb_findings
+    plugin.save_data("last_audit", {"duplicate_tmdb_findings": [{"id": "dupf:tv:88", "title": "旧告警", "summary": "保留"}]})
+    with plugin._rename_cache_lock:
+        plugin._emby_folder_index = {("tv", 1): ["保留目录 (2026)"]}
+        plugin._emby_folder_index_ts = time.monotonic()
+    fake_intr = MagicMock()
+    fake_intr.audit_dv_profile5.return_value = {"total_scanned": 0, "p5_count": 0, "samples": []}
+    fake_intr.audit_duplicate_tmdb_items.return_value = ([{"id": "dupf:tv:9", "title": "截断", "summary": "x"}], {}, True)
+    with (
+        patch.object(plugin, "_load_recent_transfer_rows", return_value=[]),
+        patch.object(plugin, "_load_active_subscriptions", return_value=[]),
+        patch.object(plugin, "_create_emby_client", return_value=(fake_intr, "emby")),
+        patch.object(plugin, "_get_tmdb_seasons_cached", return_value=[]),
+    ):
+        res_intr = plugin.run_health_audit(trigger="manual")
+    assert [x["id"] for x in res_intr["audit"]["duplicate_tmdb_findings"]] == ["dupf:tv:88"]
+    with plugin._rename_cache_lock:
+        assert plugin._emby_folder_index == {("tv", 1): ["保留目录 (2026)"]}
+
+    # Medium-1: _load_show_transfer_rows_fast 优先走官方 SDK list_transfer_history 且在筛选条件中传入 media_types
+    sdk_calls = []
+
+    class _FakeMediaSource(Enum):
+        TMDB = "themoviedb"
+
+    class _FakeMediaType(Enum):
+        MOVIE = "电影"
+        TV = "电视剧"
+
+    class _FakeFilter:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    class _FakePageReq:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    def _fake_list_th(filt, page):
+        sdk_calls.append((filt.kwargs, page.kwargs))
+        return SimpleNamespace(
+            items=[
+                SimpleNamespace(
+                    id=1,
+                    status=True,
+                    type="电影",
+                    title="盗梦空间",
+                    year="2010",
+                    media_source="themoviedb",
+                    media_id="27205",
+                    tmdbid=27205,
+                    seasons="",
+                    episodes="",
+                    src="/dl/a.mkv",
+                    src_storage="local",
+                    dest="/media/movies/科幻/盗梦空间 (2010)/盗梦空间 (2010).mkv",
+                    dest_storage="u115",
+                    date="2026-12-20 10:00:00",
+                    dest_fileitem={"type": "file"},
+                )
+            ]
+        )
+
+    fake_types_mod = types.ModuleType("app.schemas.types")
+    fake_types_mod.MediaSource = _FakeMediaSource
+    fake_types_mod.MediaType = _FakeMediaType
+    fake_queries_mod = types.ModuleType("app.sdk.queries")
+    fake_queries_mod.MAX_QUERY_PAGE_SIZE = 100
+    fake_queries_mod.QueryPageRequest = _FakePageReq
+    fake_queries_mod.TransferHistoryFilter = _FakeFilter
+    fake_queries_mod.list_transfer_history = _fake_list_th
+
+    with patch.dict(sys.modules, {"app.schemas.types": fake_types_mod, "app.sdk.queries": fake_queries_mod}):
+        fast_rows = plugin._load_show_transfer_rows_fast(27205, "movie", limit=120)
+    assert len(fast_rows) == 1
+    assert fast_rows[0]["dest_is_dir"] is False
+    assert sdk_calls[0][0]["media_id"] == "27205"
+    assert sdk_calls[0][0]["media_types"] == (_FakeMediaType.MOVIE,)
+    assert sdk_calls[0][1]["count"] == 100
+
+
 
 
 

@@ -453,3 +453,173 @@ class EmbyGuardClient:
             "samples": p5_samples,
             "interrupted": interrupted,
         }
+
+    _MOVIE_FILE_EXTS = frozenset(
+        {
+            ".mkv",
+            ".mp4",
+            ".m4v",
+            ".mov",
+            ".avi",
+            ".ts",
+            ".m2ts",
+            ".rmvb",
+            ".flv",
+            ".wmv",
+            ".webm",
+            ".mpg",
+            ".mpeg",
+            ".vob",
+            ".iso",
+            ".strm",
+            ".bdmv",
+        }
+    )
+
+    @classmethod
+    def _extract_emby_folder_path(cls, raw_path: str, norm_type: str, is_folder: bool = False) -> str:
+        norm = str(raw_path or "").replace("\\", "/").strip().rstrip("/")
+        if not norm:
+            return ""
+        if norm_type == "tv":
+            return norm
+        # 电影：兼容文件型电影（取直接父目录排除同目录多版本堆叠）与蓝光/DVD 目录型电影
+        cur = norm
+        if os.path.basename(cur).upper() in ("BDMV", "VIDEO_TS", "CERTIFICATE"):
+            cur = os.path.dirname(cur).rstrip("/")
+        if not cur:
+            return ""
+        if is_folder:
+            return cur
+        ext = os.path.splitext(os.path.basename(cur))[1].lower()
+        if ext in cls._MOVIE_FILE_EXTS:
+            parent = os.path.dirname(cur).rstrip("/")
+            if os.path.basename(parent).upper() in ("BDMV", "VIDEO_TS", "CERTIFICATE"):
+                parent = os.path.dirname(parent).rstrip("/")
+            return parent
+        return cur
+
+    def audit_duplicate_tmdb_items(
+        self,
+        *,
+        page_size: int = 500,
+        stop_event: Optional[threading.Event] = None,
+    ) -> Tuple[List[Dict[str, Any]], Dict[Tuple[str, int], List[str]], bool]:
+        """
+        只读扫描 Emby 剧集与电影，按 TMDB ID 聚合：
+          1. 按同父目录检出因译名变动导致同 TMDB ID 分裂出多个不同目录名的重复剧集/电影（不误报多媒体库刻意分存）；
+          2. 同步产出 (media_type, tmdb_id) -> 现存目录名列表，供 TransferRename 热路径做零网络 IO 的存活性校验；
+          3. 返回 interrupted 标记，确保中途停止时不会将截断索引写入缓存或覆盖上次巡检结果。
+        """
+        grouped: Dict[Tuple[str, int, str], List[Dict[str, Any]]] = {}
+        folder_index: Dict[Tuple[str, int], List[str]] = {}
+        interrupted = False
+
+        for emby_type, norm_type in (("Series", "tv"), ("Movie", "movie")):
+            if stop_event is not None and stop_event.is_set():
+                interrupted = True
+                break
+            start_index = 0
+            while True:
+                if stop_event is not None and stop_event.is_set():
+                    interrupted = True
+                    break
+                data = self._get_json(
+                    "/emby/Items",
+                    {
+                        "Recursive": "true",
+                        "IncludeItemTypes": emby_type,
+                        "Fields": "Path,ProviderIds,ProductionYear,RecursiveItemCount,IsFolder",
+                        "EnableImages": "false",
+                        "EnableUserData": "false",
+                        "StartIndex": str(start_index),
+                        "Limit": str(page_size),
+                    },
+                )
+                items = data.get("Items") or []
+                if not items:
+                    break
+                for item in items:
+                    pids = item.get("ProviderIds") or {}
+                    raw_tid = (
+                        next((v for k, v in pids.items() if str(k).lower() == "tmdb" and v is not None), None)
+                        if isinstance(pids, dict)
+                        else None
+                    )
+                    try:
+                        tid = int(str(raw_tid).strip()) if raw_tid is not None else 0
+                    except (TypeError, ValueError):
+                        tid = 0
+                    if tid <= 0:
+                        continue
+                    raw_path = str(item.get("Path") or "").replace("\\", "/").strip().rstrip("/")
+                    if not raw_path:
+                        continue
+                    folder_path = self._extract_emby_folder_path(
+                        raw_path,
+                        norm_type,
+                        is_folder=bool(item.get("IsFolder")),
+                    )
+                    if not folder_path:
+                        continue
+                    folder_name = os.path.basename(folder_path).strip()
+                    parent_dir = os.path.dirname(folder_path).rstrip("/")
+                    if not folder_name:
+                        continue
+
+                    idx_key = (norm_type, tid)
+                    fnames = folder_index.setdefault(idx_key, [])
+                    if folder_name not in fnames:
+                        fnames.append(folder_name)
+
+                    if parent_dir:
+                        grouped.setdefault((norm_type, tid, parent_dir), []).append(
+                            {
+                                "emby_id": str(item.get("Id") or ""),
+                                "name": str(item.get("Name") or folder_name).strip(),
+                                "folder_name": folder_name,
+                                "year": item.get("ProductionYear"),
+                                "path": folder_path,
+                                "item_count": int(item.get("RecursiveItemCount") or 0),
+                            }
+                        )
+                total_records = int(data.get("TotalRecordCount") or 0)
+                start_index += len(items)
+                if len(items) < page_size or (total_records > 0 and start_index >= total_records):
+                    break
+            if interrupted:
+                break
+
+        findings_by_key: Dict[Tuple[str, int], Dict[str, Any]] = {}
+        for (norm_type, tid, _parent_dir), entries in grouped.items():
+            by_fname: Dict[str, Dict[str, Any]] = {}
+            for e in entries:
+                fn = str(e["folder_name"])
+                prev = by_fname.get(fn)
+                if prev is None or int(e.get("item_count") or 0) > int(prev.get("item_count") or 0):
+                    by_fname[fn] = e
+            if len(by_fname) < 2:
+                continue
+            uniq = sorted(by_fname.values(), key=lambda x: (-int(x.get("item_count") or 0), str(x.get("folder_name") or "")))
+            type_lbl = "剧集" if norm_type == "tv" else "电影"
+            if norm_type == "tv":
+                desc = " / ".join(
+                    f"「{u['folder_name']}」({u['item_count']}集)" if u["item_count"] else f"「{u['folder_name']}」"
+                    for u in uniq[:4]
+                )
+            else:
+                desc = " / ".join(f"「{u['folder_name']}」" for u in uniq[:4])
+            cand = {
+                "id": f"dupf:{norm_type}:{tid}",
+                "kind": "duplicate_tmdb_folder",
+                "media_type": norm_type,
+                "tmdb_id": tid,
+                "title": str(uniq[0].get("name") or uniq[0].get("folder_name") or f"TMDB:{tid}"),
+                "folders": uniq[:6],
+                "summary": f"Emby 中同一{type_lbl}（TMDB {tid}）在同一父目录下存在 {len(uniq)} 个目录：{desc}，疑似译名变动导致重复入库",
+            }
+            existing = findings_by_key.get((norm_type, tid))
+            if existing is None or len(cand["folders"]) > len(existing["folders"]):
+                findings_by_key[(norm_type, tid)] = cand
+        findings = sorted(findings_by_key.values(), key=lambda x: (x["media_type"], x["tmdb_id"]))
+        return findings, folder_index, interrupted

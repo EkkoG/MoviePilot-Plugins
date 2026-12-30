@@ -403,6 +403,8 @@ class GuardConfig:
     enable_download_guard: bool = True
     enable_transfer_guard: bool = True
     enable_overwrite_guard: bool = True
+    enable_rename_align: bool = True
+    enable_duplicate_folder_guard: bool = True
     enable_subscribe_prerule: bool = True
     enable_smart_sub_rules: bool = True
     auto_unblock_subs: bool = True
@@ -3600,3 +3602,390 @@ def select_blocked_subscription_candidates(
 
     scored.sort(key=lambda x: (x[0], x[1]))
     return [row for _p, _age, row in scored[: max(1, int(max_subs))]]
+
+
+# ------------------------------------------------------------------
+# 9. 同 TMDB 改名目录防分裂对齐与重复目录巡检（v2.6.0）
+# ------------------------------------------------------------------
+
+_RE_SEASON_DIR_NAME = re.compile(r"^(?:Season\s*\d+|Specials|SPs|S\d{1,2}|第\s*\d+\s*季)$", re.IGNORECASE)
+_RE_TRAILING_FOLDER_YEAR = re.compile(r"^(.*?)\s*[\(（](19\d{2}|20\d{2})[\)）]\s*$")
+_RE_DISC_SUBDIR_NAME = re.compile(r"^(?:BDMV|VIDEO_TS|CERTIFICATE)$", re.IGNORECASE)
+_KNOWN_MEDIA_FILE_EXTS = frozenset(
+    {
+        ".mkv",
+        ".mp4",
+        ".m4v",
+        ".mov",
+        ".avi",
+        ".ts",
+        ".m2ts",
+        ".rmvb",
+        ".flv",
+        ".wmv",
+        ".webm",
+        ".mpg",
+        ".mpeg",
+        ".vob",
+        ".iso",
+        ".strm",
+        ".bdmv",
+        ".srt",
+        ".ass",
+        ".ssa",
+        ".sub",
+        ".sup",
+        ".vtt",
+        ".nfo",
+        ".jpg",
+        ".jpeg",
+        ".png",
+        ".webp",
+        ".flac",
+        ".mp3",
+        ".wav",
+        ".aac",
+        ".ape",
+        ".dsf",
+    }
+)
+_GENERIC_MEDIA_ROOT_DIRS = frozenset(
+    {
+        "media",
+        "movies",
+        "movie",
+        "serials",
+        "series",
+        "tv",
+        "tvshows",
+        "shows",
+        "anime",
+        "downloads",
+        "download",
+        "other",
+        "variety",
+        "chinese",
+        "电影",
+        "电视剧",
+        "华语电影",
+        "外语电影",
+        "国产剧",
+        "欧美剧",
+        "日韩剧",
+        "港台剧",
+        "动漫",
+        "动画电影",
+        "纪录片",
+        "综艺",
+        "未分类",
+    }
+)
+
+
+def strip_trailing_year(folder_name: str) -> Tuple[str, Optional[int]]:
+    """从媒体目录名（如「哈利·波特 (2026)」）分离片名主体与末尾括号年份。"""
+    raw = str(folder_name or "").strip()
+    if not raw:
+        return "", None
+    m = _RE_TRAILING_FOLDER_YEAR.match(raw)
+    if m:
+        return m.group(1).strip(), int(m.group(2))
+    return raw, None
+
+
+def extract_media_root_folder(
+    dest_path: str,
+    media_type: str = "tv",
+    *,
+    is_dir: Optional[bool] = None,
+) -> Optional[Tuple[str, str]]:
+    """
+    从入库目标文件或蓝光目录路径提取 (父分类目录, 媒体根目录名)。
+    例：
+      - TV 文件: /media/tv/us/哈利·波特 (2026)/Season 1/哈利·波特 - S01E01.mkv
+        -> ('/media/tv/us', '哈利·波特 (2026)')
+      - Movie 文件: /media/movies/drama/还有明天 (2023)/还有明天 (2023) - 2160p.mkv
+        -> ('/media/movies/drama', '还有明天 (2023)')
+      - Movie 蓝光目录: /media/movies/华语电影/还有明天 (2023)
+        -> ('/media/movies/华语电影', '还有明天 (2023)')
+    """
+    norm = str(dest_path or "").replace("\\", "/").strip().rstrip("/")
+    if not norm or "/" not in norm:
+        return None
+    mtype = normalize_media_type(media_type) or "tv"
+    base = os.path.basename(norm)
+    if is_dir is None:
+        ext = os.path.splitext(base)[1].lower()
+        path_is_dir = ext not in _KNOWN_MEDIA_FILE_EXTS
+    else:
+        path_is_dir = bool(is_dir)
+
+    if path_is_dir:
+        cur = norm
+        if _RE_DISC_SUBDIR_NAME.match(os.path.basename(cur)):
+            cur = os.path.dirname(cur).rstrip("/")
+        if not cur or cur == "/":
+            return None
+        if mtype == "tv" and _RE_SEASON_DIR_NAME.match(os.path.basename(cur)):
+            root_dir = os.path.dirname(cur).rstrip("/")
+        else:
+            root_dir = cur
+    else:
+        parent = os.path.dirname(norm).rstrip("/")
+        if not parent or parent == "/":
+            return None
+        if _RE_DISC_SUBDIR_NAME.match(os.path.basename(parent)):
+            parent = os.path.dirname(parent).rstrip("/")
+        if not parent or parent == "/":
+            return None
+        parent_base = os.path.basename(parent)
+        if mtype == "tv" and _RE_SEASON_DIR_NAME.match(parent_base):
+            root_dir = os.path.dirname(parent).rstrip("/")
+        else:
+            root_dir = parent
+
+    if not root_dir or root_dir == "/":
+        return None
+    folder_name = os.path.basename(root_dir).strip()
+    parent_dir = os.path.dirname(root_dir).rstrip("/")
+    if not folder_name or not parent_dir or folder_name.lower() in _GENERIC_MEDIA_ROOT_DIRS:
+        return None
+    return parent_dir, folder_name
+
+
+def extract_render_target_folder_context(
+    base_path: str,
+    render_str: str,
+    *,
+    media_type: str,
+    current_title: str = "",
+    current_title_year: str = "",
+) -> Optional[Tuple[str, int, str]]:
+    """
+    解析 TransferRename 阶段的 (目标父目录, 媒体根目录在 render_str 中的段索引, 当前渲染目录名)。
+    仅在段名明确匹配 current_title_year 或 current_title 时返回，绝不误改分类目录或其他层级。
+    """
+    base_norm = str(base_path or "").replace("\\", "/").strip().rstrip("/")
+    rel_norm = str(render_str or "").replace("\\", "/").strip().lstrip("/")
+    if not base_norm or not rel_norm:
+        return None
+    segs = [s for s in rel_norm.split("/") if s]
+    if len(segs) < 2:
+        return None
+    if any(s in (".", "..") for s in segs):
+        return None
+
+    mtype = normalize_media_type(media_type)
+    if mtype not in ("tv", "movie"):
+        return None
+
+    if mtype == "tv" and len(segs) >= 3 and _RE_SEASON_DIR_NAME.match(segs[-2]):
+        folder_idx = len(segs) - 3
+    else:
+        folder_idx = len(segs) - 2
+
+    cand_folder = segs[folder_idx].strip()
+    if not cand_folder or cand_folder.lower() in _GENERIC_MEDIA_ROOT_DIRS:
+        return None
+
+    t_year = str(current_title_year or "").strip()
+    t_plain = str(current_title or "").strip()
+    cand_base, _ = strip_trailing_year(cand_folder)
+    matches_expected = False
+    if t_year and cand_folder == t_year:
+        matches_expected = True
+    elif t_plain and (cand_folder == t_plain or cand_base == t_plain):
+        matches_expected = True
+    if not matches_expected:
+        return None
+
+    prefix_segs = segs[:folder_idx]
+    target_parent_dir = f"{base_norm}/{'/'.join(prefix_segs)}" if prefix_segs else base_norm
+    return target_parent_dir.rstrip("/"), folder_idx, cand_folder
+
+
+def choose_canonical_folder_from_history(
+    rows: Sequence[Dict[str, Any]],
+    *,
+    media_type: str,
+    tmdb_id: int,
+    target_parent_dir: str,
+    existing_folder_checker: Optional[Callable[[str, str, str, str], Optional[bool]]] = None,
+) -> Optional[str]:
+    """
+    从同一 (media_type, tmdb_id, target_parent_dir) 的已成功入库记录中选出主目录名：
+      - 若提供了 existing_folder_checker(storage, full_path, folder_name, latest_date) 且明确返回 False（已删除），则剔除绝不复活旧目录；
+      - 多个候选并存时按「明确存活优先 -> 文件数最多 -> 最近入库时间最新」选出唯一主目录。
+    """
+    norm_type = normalize_media_type(media_type)
+    norm_parent = str(target_parent_dir or "").replace("\\", "/").strip().rstrip("/")
+    if norm_type not in ("tv", "movie") or not tmdb_id or not norm_parent:
+        return None
+
+    stats: Dict[str, Dict[str, Any]] = {}
+    for row in rows or ():
+        if not isinstance(row, dict) or not row.get("status"):
+            continue
+        if normalize_media_type(row.get("type")) != norm_type:
+            continue
+        if extract_tmdb_id_from_record(row) != int(tmdb_id):
+            continue
+        dest = str(row.get("dest") or "").strip()
+        if not dest:
+            continue
+        extracted = extract_media_root_folder(
+            dest,
+            media_type=norm_type,
+            is_dir=row.get("dest_is_dir") if "dest_is_dir" in row else None,
+        )
+        if extracted is None:
+            continue
+        p_dir, fname = extracted
+        if p_dir.rstrip("/") != norm_parent:
+            continue
+        storage = str(row.get("dest_storage") or "local").strip().lower()
+        entry = stats.setdefault(fname, {"count": 0, "latest_date": "", "storage": storage})
+        entry["count"] += 1
+        d_str = str(row.get("date") or "").strip()
+        if d_str >= entry["latest_date"]:
+            entry["latest_date"] = d_str
+            entry["storage"] = storage
+
+    if not stats:
+        return None
+
+    ranked: List[Tuple[int, int, str, str]] = []
+    for fname, info in stats.items():
+        full_dir = f"{norm_parent}/{fname}"
+        live_flag = 0
+        if existing_folder_checker is not None:
+            chk = existing_folder_checker(str(info["storage"]), full_dir, fname, str(info["latest_date"]))
+            if chk is False:
+                continue
+            if chk is True:
+                live_flag = 1
+        ranked.append((live_flag, int(info["count"]), str(info["latest_date"]), fname))
+
+    if not ranked:
+        return None
+    ranked.sort(reverse=True)
+    return ranked[0][3]
+
+
+def align_rendered_transfer_path(
+    render_str: str,
+    *,
+    folder_idx: int,
+    current_title: str,
+    canonical_folder: str,
+) -> Optional[str]:
+    """
+    将新渲染的相对路径对齐到已有主目录名，并同步对齐文件名前缀（仅当文件名前缀与新译名精确匹配且后接分隔符时），
+    保证洗版入库能落到完全一致的文件路径从而触发原地覆盖。
+    """
+    canon = str(canonical_folder or "").strip()
+    if not canon or canon in (".", "..") or any(ch in canon for ch in ("/", "\\", "\x00", "\r", "\n")):
+        return None
+
+    rel_norm = str(render_str or "").replace("\\", "/").strip().lstrip("/")
+    segs = [s for s in rel_norm.split("/") if s]
+    if folder_idx < 0 or folder_idx >= len(segs) - 1:
+        return None
+
+    old_seg = segs[folder_idx].strip()
+    if not old_seg or old_seg == canon:
+        return None
+
+    old_base_title, old_year = strip_trailing_year(old_seg)
+    canon_base_title, canon_year = strip_trailing_year(canon)
+    # 若两者均带年份且年份不同，说明可能是不同年份翻拍版本，绝不跨年份合并
+    if old_year is not None and canon_year is not None and old_year != canon_year:
+        return None
+
+    segs[folder_idx] = canon
+
+    # 同步对齐文件名前缀，确保同集洗版命中同一路径原地覆盖
+    new_title_prefix = str(current_title or "").strip() or old_base_title
+    if canon_base_title and new_title_prefix and canon_base_title != new_title_prefix:
+        fname = segs[-1]
+        if fname.startswith(new_title_prefix):
+            rest = fname[len(new_title_prefix) :]
+            if not rest or rest[0] in (" ", "-", ".", "_", "(", "（"):
+                segs[-1] = f"{canon_base_title}{rest}"
+
+    aligned = "/".join(segs)
+    return aligned if aligned != rel_norm else None
+
+
+def audit_duplicate_tmdb_folders_in_history(
+    rows: Sequence[Dict[str, Any]],
+    *,
+    existing_folder_checker: Optional[Callable[[str, str, str, str], Optional[bool]]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    按 (media_type, tmdb_id, dest_storage, parent_dir) 聚合近期成功整理记录，
+    检出因 TMDB 译名变动导致同一作品分裂出多个目录的情况（可选跳过已删除旧目录）。
+    """
+    groups: Dict[Tuple[str, int, str, str], Dict[str, Dict[str, Any]]] = {}
+    for row in rows or ():
+        if not isinstance(row, dict) or not row.get("status"):
+            continue
+        mtype = normalize_media_type(row.get("type"))
+        if mtype not in ("tv", "movie"):
+            continue
+        tid = extract_tmdb_id_from_record(row)
+        if tid is None:
+            continue
+        dest = str(row.get("dest") or "").strip()
+        if not dest:
+            continue
+        extracted = extract_media_root_folder(
+            dest,
+            media_type=mtype,
+            is_dir=row.get("dest_is_dir") if "dest_is_dir" in row else None,
+        )
+        if extracted is None:
+            continue
+        p_dir, fname = extracted
+        storage = str(row.get("dest_storage") or "local").strip().lower()
+        gkey = (mtype, int(tid), storage, p_dir)
+        fmap = groups.setdefault(gkey, {})
+        rec = fmap.setdefault(fname, {"name": fname, "path": f"{p_dir}/{fname}", "count": 0, "latest_date": ""})
+        rec["count"] += 1
+        d_str = str(row.get("date") or "").strip()
+        if d_str > rec["latest_date"]:
+            rec["latest_date"] = d_str
+
+    findings: List[Dict[str, Any]] = []
+    seen_ids: Set[str] = set()
+    for (mtype, tid, storage, _p_dir), fmap in groups.items():
+        if len(fmap) < 2:
+            continue
+        live_folders: List[Dict[str, Any]] = []
+        for fname, finfo in fmap.items():
+            if existing_folder_checker is not None:
+                chk = existing_folder_checker(storage, finfo["path"], fname, str(finfo.get("latest_date") or ""))
+                if chk is False:
+                    continue
+            live_folders.append(finfo)
+        if len(live_folders) < 2:
+            continue
+        live_folders.sort(key=lambda x: (int(x["count"]), str(x["latest_date"])), reverse=True)
+        fid = f"dupf:{mtype}:{tid}"
+        if fid in seen_ids:
+            continue
+        seen_ids.add(fid)
+        primary_title = strip_trailing_year(live_folders[0]["name"])[0] or live_folders[0]["name"]
+        names_desc = " / ".join(f"「{f['name']}」({f['count']}条)" for f in live_folders[:4])
+        findings.append(
+            {
+                "id": fid,
+                "kind": "duplicate_tmdb_folder",
+                "media_type": mtype,
+                "tmdb_id": tid,
+                "title": primary_title,
+                "folders": live_folders[:6],
+                "summary": f"同一作品（TMDB {tid}）存在 {len(live_folders)} 个目录：{names_desc}，疑似译名变动导致目录分裂",
+            }
+        )
+    return findings

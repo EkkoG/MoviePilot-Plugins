@@ -36,13 +36,17 @@ from .guard_rules import (
     TmdbEpisodeInfo,
     TmdbSeasonInfo,
     TorrentCandidate,
+    _parse_sub_timestamp,
     _wrap_regex_branch,
+    align_rendered_transfer_path,
     append_managed_rule_to_list,
+    audit_duplicate_tmdb_folders_in_history,
     audit_subscriptions,
     audit_transfer_history_rows,
     build_positive_samples_for_torrent,
     build_subscription_pre_rules,
     build_variety_exclude_for_show,
+    choose_canonical_folder_from_history,
     classify_variety_extra_tag,
     compute_effective_missing_episodes,
     detect_variety_pilot_offset,
@@ -51,7 +55,9 @@ from .guard_rules import (
     evaluate_sub_filter_blocks,
     evaluate_transfer_intercept,
     extract_air_date_from_filename,
+    extract_media_root_folder,
     extract_release_group,
+    extract_render_target_folder_context,
     extract_sequel_hint_from_text,
     extract_tmdb_id_from_record,
     extract_variety_part_from_filename,
@@ -102,6 +108,7 @@ from .variety_learning import (
 # 动态兼容不同 MoviePilot v3 小版本（如 v3.1.7–v3.2.x 尚无 ResourceSubmit 事件）
 _EVENT_RESOURCE_SELECTION = getattr(ChainEventType, "ResourceSelection", None)
 _EVENT_RESOURCE_SUBMIT = getattr(ChainEventType, "ResourceSubmit", None)
+_EVENT_TRANSFER_RENAME = getattr(ChainEventType, "TransferRename", None)
 _EVENT_TRANSFER_FAILED = getattr(EventType, "TransferFailed", None)
 
 
@@ -202,6 +209,13 @@ _TMDB_SEASONS_CACHE_MAX = 500
 _PT_PROBE_CACHE_TTL = 1800.0
 _PT_PROBE_NEG_TTL = 300.0
 _PT_PROBE_CACHE_MAX = 120
+_CANONICAL_FOLDER_CACHE_TTL = 300.0
+_CANONICAL_FOLDER_CACHE_MAX = 500
+_EMBY_FOLDER_INDEX_TTL = 21600.0
+_EMBY_FOLDER_INDEX_RETRY_COOLDOWN = 1200.0
+_EMBY_FOLDER_ABSENT_MARGIN_SEC = 600.0
+_DEDUP_CACHE_MAX = 500
+_MAX_RECENT_RENAME_ALIGNS = 40
 _SELF_HEAL_ALLOWLIST_TTL = 1800.0
 _INTERCEPT_DEDUP_TTL = 600.0
 _MAX_PENDING_HEAL_ITEMS_PER_BATCH = 60
@@ -465,12 +479,13 @@ def _get_subscribe_oper() -> Any:
 class LibraryGuard(_PluginBase):
     plugin_name = "媒体库守护"
     plugin_desc = (
-        "结合站内真实资源由大模型智能预配识别词、清晰度与综艺过滤，自动排查并松绑长期无进展的受阻订阅，"
+        "结合站内真实资源由大模型智能预配识别词、清晰度与综艺过滤，自动排查并松绑受阻订阅；"
+        "整理重命名时自动对齐已有目录防止译名变动造成重复目录，实时监控并定时巡检同 ID 重复目录，"
         "整理与覆写前同步拦截错季、超集、综艺非正片混入及画质降级并自动修复重整，"
-        "自动重试文件转移临时失败、刷新已覆盖的 .strm 媒体信息并定时巡检媒体库。"
+        "自动重试文件转移临时失败、刷新已覆盖的 .strm 媒体信息。"
     )
     plugin_icon = "Emby_A.png"
-    plugin_version = "2.5.0"
+    plugin_version = "2.6.0"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "libraryguard_"
@@ -490,6 +505,14 @@ class LibraryGuard(_PluginBase):
         self._pt_probe_lock = threading.Lock()
         self._pt_search_io_lock = threading.Lock()
         self._pt_probe_cache: Dict[Tuple[int, str, Optional[int], Tuple[int, ...]], Tuple[float, List[Dict[str, Any]]]] = {}
+        self._rename_cache_lock = threading.Lock()
+        self._canonical_folder_cache: Dict[Tuple[str, int, str], Tuple[float, Optional[str]]] = {}
+        self._emby_folder_index: Dict[Tuple[str, int], List[str]] = {}
+        self._emby_folder_index_ts: float = 0.0
+        self._emby_folder_index_wall_ts: float = 0.0
+        self._emby_folder_index_next_retry_ts: float = 0.0
+        self._rename_align_dedup: Dict[Tuple[int, str, str], float] = {}
+        self._split_notify_dedup: Dict[str, float] = {}
         self._dl_pool_lock = threading.Lock()
         self._dl_pool: Optional[ThreadPoolExecutor] = None
         self._in_flight_keys: Set[str] = set()
@@ -517,6 +540,8 @@ class LibraryGuard(_PluginBase):
         self._enable_download_guard: bool = True
         self._enable_transfer_guard: bool = True
         self._enable_overwrite_guard: bool = True
+        self._enable_rename_align: bool = True
+        self._enable_duplicate_folder_guard: bool = True
         self._enable_subscribe_prerule: bool = True
         self._enable_smart_sub_rules: bool = True
         self._auto_unblock_subs: bool = True
@@ -547,6 +572,14 @@ class LibraryGuard(_PluginBase):
     def init_plugin(self, config: Optional[dict] = None) -> None:
         self._stop_event.clear()
         self._invalidate_learned_tokens_cache()
+        with self._rename_cache_lock:
+            self._canonical_folder_cache.clear()
+            self._emby_folder_index = {}
+            self._emby_folder_index_ts = 0.0
+            self._emby_folder_index_wall_ts = 0.0
+            self._emby_folder_index_next_retry_ts = 0.0
+            self._rename_align_dedup.clear()
+            self._split_notify_dedup.clear()
         # 清理 v2.0.0 遗留的废弃键（已交由订阅助手负责）
         try:
             if self.get_data("download_progress_tracker") is not None:
@@ -562,6 +595,8 @@ class LibraryGuard(_PluginBase):
             self._enable_download_guard = bool(config.get("enable_download_guard", True))
             self._enable_transfer_guard = bool(config.get("enable_transfer_guard", True))
             self._enable_overwrite_guard = bool(config.get("enable_overwrite_guard", True))
+            self._enable_rename_align = bool(config.get("enable_rename_align", True))
+            self._enable_duplicate_folder_guard = bool(config.get("enable_duplicate_folder_guard", True))
             self._enable_subscribe_prerule = bool(config.get("enable_subscribe_prerule", True))
             self._enable_smart_sub_rules = bool(config.get("enable_smart_sub_rules", True))
             self._auto_unblock_subs = bool(config.get("auto_unblock_subs", True))
@@ -602,6 +637,8 @@ class LibraryGuard(_PluginBase):
                 enable_download_guard=self._enable_download_guard,
                 enable_transfer_guard=self._enable_transfer_guard,
                 enable_overwrite_guard=self._enable_overwrite_guard,
+                enable_rename_align=self._enable_rename_align,
+                enable_duplicate_folder_guard=self._enable_duplicate_folder_guard,
                 enable_subscribe_prerule=self._enable_subscribe_prerule,
                 enable_smart_sub_rules=self._enable_smart_sub_rules,
                 auto_unblock_subs=self._auto_unblock_subs,
@@ -4739,17 +4776,478 @@ class LibraryGuard(_PluginBase):
             return False
 
     # ------------------------------------------------------------------
+    # 模块 D2：同 TMDB 改名目录防分裂（TransferRename 零 IO 对齐 + TransferComplete 实时分裂监控）
+    # ------------------------------------------------------------------
+
+    def _load_show_transfer_rows_fast(
+        self,
+        tmdb_id: int,
+        media_type: str,
+        *,
+        limit: int = 120,
+    ) -> List[Dict[str, Any]]:
+        """按 TMDB ID + 媒体类型走索引快速查询单作品近期成功整理记录（供 TransferRename 毫秒级热路径使用）。"""
+        tid_int = int(tmdb_id)
+        norm_type = normalize_media_type(media_type)
+        # 1) 优先走 MoviePilot v3 官方 SDK 查询契约（命中 media_identity 索引并在 SQL 层按 type 过滤）
+        try:
+            from app.schemas.types import MediaSource, MediaType
+            from app.sdk.queries import (
+                MAX_QUERY_PAGE_SIZE,
+                QueryPageRequest,
+                TransferHistoryFilter,
+                list_transfer_history,
+            )
+
+            mtypes = ()
+            if norm_type == "tv":
+                mtypes = (MediaType.TV,)
+            elif norm_type == "movie":
+                mtypes = (MediaType.MOVIE,)
+            filt = TransferHistoryFilter(
+                status=True,
+                media_source=MediaSource.TMDB,
+                media_id=str(tid_int),
+                media_types=mtypes,
+            )
+            page = list_transfer_history(
+                filt,
+                QueryPageRequest(page=1, count=min(max(1, int(limit)), int(MAX_QUERY_PAGE_SIZE))),
+            )
+            items = list(getattr(page, "items", None) or [])
+            return [self._normalize_transfer_row(r) for r in items]
+        except ImportError:
+            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[LibraryGuard] SDK 快速查询作品整理历史失败，回退 SQLAlchemy: {exc}")
+
+        # 2) 回退 SQLAlchemy 查询（在 SQL 层同步过滤 type，并兼容 MP v3.1.7–v3.2.x 的 tmdbid 列）
+        try:
+            from sqlalchemy import or_
+            from app.db import SessionFactory
+            from app.db.models.transferhistory import TransferHistory
+
+            type_values = ("电视剧", "tv", "TV") if norm_type == "tv" else ("电影", "movie", "MOVIE") if norm_type == "movie" else ()
+            with SessionFactory() as db:
+                q = db.query(TransferHistory).filter(TransferHistory.status.is_(True))
+                if hasattr(TransferHistory, "media_id"):
+                    q = q.filter(
+                        TransferHistory.media_id == str(tid_int),
+                        or_(
+                            TransferHistory.media_source == "themoviedb",
+                            TransferHistory.media_source == "tmdb",
+                            TransferHistory.media_source.is_(None),
+                        ),
+                    )
+                elif hasattr(TransferHistory, "tmdbid"):
+                    q = q.filter(TransferHistory.tmdbid == tid_int)
+                if type_values and hasattr(TransferHistory, "type"):
+                    q = q.filter(TransferHistory.type.in_(type_values))
+                rows = q.order_by(TransferHistory.id.desc()).limit(limit).all() or []
+                return [self._normalize_transfer_row(r) for r in rows]
+        except ImportError:
+            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[LibraryGuard] SQLAlchemy 快速查询作品整理历史失败，回退常规查询: {exc}")
+
+        rows_fb = self._load_recent_transfer_rows(lookback_days=365, max_rows=1500)
+        return [
+            r
+            for r in rows_fb
+            if r.get("status")
+            and extract_tmdb_id_from_record(r) == tid_int
+            and (not norm_type or normalize_media_type(r.get("type")) == norm_type)
+        ][:limit]
+
+    def _refresh_emby_folder_index_bg(self, cfg: GuardConfig) -> None:
+        """后台异步预热 Emby 现存目录索引，带失败冷却退避，绝不阻塞 TransferRename 热路径。"""
+        now_mono = time.monotonic()
+        with self._rename_cache_lock:
+            if now_mono < self._emby_folder_index_next_retry_ts:
+                return
+            # 防止并发重复提交预热任务
+            self._emby_folder_index_next_retry_ts = now_mono + 60.0
+
+        def _do_refresh() -> None:
+            client: Optional[EmbyGuardClient] = None
+            try:
+                client, _ = self._create_emby_client(cfg.media_server)
+                _dups, idx, interrupted = client.audit_duplicate_tmdb_items(stop_event=self._stop_event)
+                if not interrupted:
+                    with self._rename_cache_lock:
+                        self._emby_folder_index = idx
+                        self._emby_folder_index_ts = time.monotonic()
+                        self._emby_folder_index_wall_ts = time.time()
+                        self._emby_folder_index_next_retry_ts = 0.0
+                        self._canonical_folder_cache.clear()
+                else:
+                    with self._rename_cache_lock:
+                        self._emby_folder_index_next_retry_ts = 0.0
+            except Exception as exc:  # noqa: BLE001
+                with self._rename_cache_lock:
+                    self._emby_folder_index_next_retry_ts = time.monotonic() + _EMBY_FOLDER_INDEX_RETRY_COOLDOWN
+                logger.debug(f"[LibraryGuard] 后台预热 Emby 目录索引失败（已冷却退避）: {sanitize_secret_text(str(exc))}")
+            finally:
+                if client is not None:
+                    client.close()
+
+        self._submit_bg_task("emby_folder_index_refresh", _do_refresh)
+
+    def _make_folder_existence_checker(
+        self,
+        media_type: str,
+        tmdb_id: int,
+    ) -> Any:
+        """
+        构造零网络 IO 的目录存活性校验器：
+          - local 存储优先直查本地磁盘（真值，不被 6 小时 Emby 缓存覆盖）；
+          - 非 local 存储（115/云盘等）绝不查本地磁盘，改用新鲜 Emby 目录索引 + 扫描时间戳判定：
+            若目录在 Emby 存活则 True；若未出现在 Emby（含整部作品已被删除）且最后入库早于上次扫描前 10 分钟则 False。
+        """
+        norm_type = normalize_media_type(media_type)
+        key = (norm_type, int(tmdb_id))
+        emby_live_names: Optional[Set[str]] = None
+        emby_wall_ts = 0.0
+        with self._rename_cache_lock:
+            if (
+                self._emby_folder_index_ts > 0.0
+                and (time.monotonic() - self._emby_folder_index_ts) < _EMBY_FOLDER_INDEX_TTL
+            ):
+                # 新鲜扫描下即使 key 不在索引中也设为空集合，避免已删整部剧被当作未知而复活
+                emby_live_names = set(self._emby_folder_index.get(key) or ())
+                emby_wall_ts = float(self._emby_folder_index_wall_ts or 0.0)
+        host_tz = _resolve_host_tz()
+
+        def _checker(storage: str, full_dir: str, folder_name: str, latest_date: str = "") -> Optional[bool]:
+            st = str(storage or "local").strip().lower()
+            if st == "local":
+                if os.path.isdir(full_dir):
+                    return True
+                parent = os.path.dirname(full_dir.rstrip("/"))
+                if parent and os.path.isdir(parent):
+                    return False
+                # 本地路径不可见时，再参考 Emby 新鲜索引
+            if emby_live_names is not None:
+                if folder_name in emby_live_names:
+                    return True
+                latest_ts = _parse_sub_timestamp(latest_date, tz=host_tz)
+                if latest_ts is not None and emby_wall_ts > 0.0 and latest_ts < (emby_wall_ts - _EMBY_FOLDER_ABSENT_MARGIN_SEC):
+                    return False
+                return None
+            return None
+
+        return _checker
+
+    def _resolve_canonical_folder_for_rename(
+        self,
+        *,
+        media_type: str,
+        tmdb_id: int,
+        target_parent_dir: str,
+        cfg: GuardConfig,
+    ) -> Optional[str]:
+        norm_type = normalize_media_type(media_type)
+        norm_parent = str(target_parent_dir or "").replace("\\", "/").strip().rstrip("/")
+        if norm_type not in ("tv", "movie") or not tmdb_id or not norm_parent:
+            return None
+
+        cache_key = (norm_type, int(tmdb_id), norm_parent)
+        now = time.monotonic()
+        need_emby_warmup = False
+        cache_hit = False
+        cached_val: Optional[str] = None
+        with self._rename_cache_lock:
+            if (
+                (self._emby_folder_index_ts <= 0.0 or (now - self._emby_folder_index_ts) >= _EMBY_FOLDER_INDEX_TTL)
+                and now >= self._emby_folder_index_next_retry_ts
+            ):
+                need_emby_warmup = True
+            hit = self._canonical_folder_cache.get(cache_key)
+            if hit is not None and now < hit[0]:
+                cache_hit = True
+                cached_val = hit[1]
+
+        # 释放 _rename_cache_lock 后再提交后台预热，避免嵌套持锁 _rename_cache_lock -> _dl_pool_lock
+        if need_emby_warmup:
+            self._refresh_emby_folder_index_bg(cfg)
+        if cache_hit:
+            return cached_val
+
+        rows = self._load_show_transfer_rows_fast(int(tmdb_id), norm_type)
+        checker = self._make_folder_existence_checker(norm_type, int(tmdb_id))
+        chosen = choose_canonical_folder_from_history(
+            rows,
+            media_type=norm_type,
+            tmdb_id=int(tmdb_id),
+            target_parent_dir=norm_parent,
+            existing_folder_checker=checker,
+        )
+
+        with self._rename_cache_lock:
+            cur_now = time.monotonic()
+            for k in [k for k, (exp, _v) in self._canonical_folder_cache.items() if exp <= cur_now]:
+                self._canonical_folder_cache.pop(k, None)
+            if len(self._canonical_folder_cache) >= _CANONICAL_FOLDER_CACHE_MAX and cache_key not in self._canonical_folder_cache:
+                oldest = min(self._canonical_folder_cache, key=lambda k: self._canonical_folder_cache[k][0])
+                self._canonical_folder_cache.pop(oldest, None)
+            self._canonical_folder_cache[cache_key] = (cur_now + _CANONICAL_FOLDER_CACHE_TTL, chosen)
+        return chosen
+
+    def _record_rename_align_bg(
+        self,
+        *,
+        tmdb_id: int,
+        media_type: str,
+        old_folder: str,
+        canonical_folder: str,
+        cfg: GuardConfig,
+    ) -> None:
+        dedup_key = (int(tmdb_id), old_folder, canonical_folder)
+        now = time.monotonic()
+        with self._rename_cache_lock:
+            for k in [k for k, exp in self._rename_align_dedup.items() if exp <= now]:
+                self._rename_align_dedup.pop(k, None)
+            if dedup_key in self._rename_align_dedup:
+                return
+            if len(self._rename_align_dedup) >= _DEDUP_CACHE_MAX:
+                oldest = min(self._rename_align_dedup, key=lambda k: self._rename_align_dedup[k])
+                self._rename_align_dedup.pop(oldest, None)
+            self._rename_align_dedup[dedup_key] = now + 600.0
+
+        def _persist() -> None:
+            rec = {
+                "time": _now_str(),
+                "tmdb_id": int(tmdb_id),
+                "media_type": media_type,
+                "rendered_folder": old_folder,
+                "aligned_folder": canonical_folder,
+            }
+            with self._data_lock:
+                hist = self._load_list_data("recent_rename_aligns")
+                hist.insert(0, rec)
+                self.save_data("recent_rename_aligns", hist[:_MAX_RECENT_RENAME_ALIGNS])
+            if cfg.notify:
+                type_lbl = "剧集" if media_type == "tv" else "电影"
+                self._send_notify(
+                    "媒体库守护：已自动防目录分裂",
+                    f"{type_lbl}（TMDB {tmdb_id}）译名变为「{old_folder}」，"
+                    f"已自动对齐至库内已有目录「{canonical_folder}」，避免产生重复目录并确保洗版原地覆盖。",
+                )
+
+        self._submit_bg_task(f"rename_align_log:{tmdb_id}:{_short_id(canonical_folder)}", _persist)
+
+    @_register_optional_event(_EVENT_TRANSFER_RENAME)
+    def handle_transfer_rename(self, event: Event) -> None:
+        """
+        整理重命名钩子（零阻塞）：当 TMDB 改名导致新渲染目录名与库内同 TMDB 存活主目录不一致时，
+        自动对齐回已有目录与文件名前缀，从源头防止一剧分成两个目录。
+        """
+        cfg = self._snapshot_config()
+        if not cfg.enabled or not cfg.enable_rename_align or self._stop_event.is_set():
+            return
+        if not event or not event.event_data:
+            return
+        data = event.event_data
+        if getattr(data, "updated", False):
+            return
+        if not _field_of(data, "source_path") and not _field_of(data, "source_item"):
+            return
+        base_path = _field_of(data, "path")
+        render_str = str(_field_of(data, "render_str") or "").strip()
+        rename_dict = _field_of(data, "rename_dict")
+        if base_path is None or not render_str or not isinstance(rename_dict, dict):
+            return
+
+        tid = parse_tmdb_id(rename_dict.get("tmdbid") if rename_dict.get("tmdbid") is not None else rename_dict.get("tmdb_id"))
+        mtype = normalize_media_type(rename_dict.get("type"))
+        if tid is None or mtype not in ("tv", "movie"):
+            return
+
+        cur_title = str(rename_dict.get("title") or "").strip()
+        cur_title_year = str(rename_dict.get("title_year") or "").strip()
+        ctx = extract_render_target_folder_context(
+            str(base_path),
+            render_str,
+            media_type=mtype,
+            current_title=cur_title,
+            current_title_year=cur_title_year,
+        )
+        if ctx is None:
+            return
+        target_parent_dir, folder_idx, rendered_folder = ctx
+
+        canonical_folder = self._resolve_canonical_folder_for_rename(
+            media_type=mtype,
+            tmdb_id=int(tid),
+            target_parent_dir=target_parent_dir,
+            cfg=cfg,
+        )
+        if not canonical_folder or canonical_folder == rendered_folder:
+            return
+
+        aligned = align_rendered_transfer_path(
+            render_str,
+            folder_idx=folder_idx,
+            current_title=cur_title,
+            canonical_folder=canonical_folder,
+        )
+        if not aligned:
+            return
+
+        data.updated = True
+        data.updated_str = aligned
+        data.source = self.__class__.__name__
+        logger.info(
+            f"[LibraryGuard] 同 TMDB({tid}) 目录防分裂对齐：{rendered_folder} -> {canonical_folder}"
+        )
+        self._record_rename_align_bg(
+            tmdb_id=int(tid),
+            media_type=mtype,
+            old_folder=rendered_folder,
+            canonical_folder=canonical_folder,
+            cfg=cfg,
+        )
+
+    def _check_transfer_folder_split_bg(
+        self,
+        *,
+        tmdb_id: int,
+        media_type: str,
+        dest_path: str,
+        dest_storage: str,
+        title: str,
+        cfg: GuardConfig,
+    ) -> None:
+        """整理完成后异步核查同一存储、同一父目录下同一 TMDB ID 是否分裂出了多个存活目录，检出则立即告警。"""
+        def _do_check() -> None:
+            extracted = extract_media_root_folder(dest_path, media_type=media_type)
+            if extracted is None:
+                return
+            p_dir, cur_folder = extracted
+            norm_storage = str(dest_storage or "local").strip().lower()
+            cur_full_dir = f"{p_dir}/{cur_folder}"
+            rows = self._load_show_transfer_rows_fast(int(tmdb_id), media_type)
+            # 严格限定为同一存储 + 同一父目录，避免将其他媒体库/存储的记录错归到当前父目录
+            scoped_rows: List[Dict[str, Any]] = []
+            for r in rows:
+                if str(r.get("dest") or "") == dest_path:
+                    continue
+                r_st = str(r.get("dest_storage") or "local").strip().lower()
+                if r_st != norm_storage:
+                    continue
+                r_ext = extract_media_root_folder(
+                    str(r.get("dest") or ""),
+                    media_type=media_type,
+                    is_dir=r.get("dest_is_dir") if "dest_is_dir" in r else None,
+                )
+                if r_ext is not None and r_ext[0] == p_dir:
+                    scoped_rows.append(r)
+
+            synthetic_cur = {
+                "status": True,
+                "type": "电视剧" if media_type == "tv" else "电影",
+                "tmdb_id": int(tmdb_id),
+                "dest": dest_path,
+                "dest_storage": norm_storage,
+                "date": _now_str(),
+            }
+            all_rows = [synthetic_cur] + scoped_rows
+
+            checker_raw = self._make_folder_existence_checker(media_type, int(tmdb_id))
+
+            def _hist_checker(st: str, full_dir: str, fname: str, latest_date: str = "") -> Optional[bool]:
+                # 刚写入的当前存储+目录一定存活，不能被稍早的 Emby 缓存误判为不存在
+                if str(st or "local").strip().lower() == norm_storage and full_dir == cur_full_dir:
+                    return True
+                return checker_raw(st, full_dir, fname, latest_date)
+
+            dups = audit_duplicate_tmdb_folders_in_history(
+                all_rows,
+                existing_folder_checker=_hist_checker,
+            )
+            if not dups:
+                return
+            finding = dups[0]
+            fid = str(finding["id"])
+            with self._data_lock:
+                dismissed = set(str(x) for x in (self.get_data("dismissed_findings") or []))
+                if fid in dismissed:
+                    return
+                audit = self._load_dict_data("last_audit")
+                dup_list = [x for x in (audit.get("duplicate_tmdb_findings") or []) if str(x.get("id") or "") != fid]
+                finding_rec = dict(finding, detected_at=_now_str())
+                dup_list.insert(0, finding_rec)
+                audit["duplicate_tmdb_findings"] = dup_list[:30]
+                self.save_data("last_audit", audit)
+
+            now = time.monotonic()
+            with self._rename_cache_lock:
+                for k in [k for k, exp in self._split_notify_dedup.items() if exp <= now]:
+                    self._split_notify_dedup.pop(k, None)
+                if fid in self._split_notify_dedup:
+                    return
+                if len(self._split_notify_dedup) >= _DEDUP_CACHE_MAX:
+                    oldest = min(self._split_notify_dedup, key=lambda k: self._split_notify_dedup[k])
+                    self._split_notify_dedup.pop(oldest, None)
+                self._split_notify_dedup[fid] = now + 86400.0
+
+            if cfg.notify:
+                self._send_notify(
+                    "媒体库守护：检测到同作品目录分裂",
+                    f"作品：{title or finding.get('title') or f'TMDB:{tmdb_id}'}\n"
+                    f"详情：{finding['summary']}\n"
+                    f"父目录：{p_dir}\n"
+                    f"建议核查后清理多余旧目录，可在插件详情页标记已知悉。",
+                )
+
+        self._submit_bg_task(f"folder_split:{media_type}:{tmdb_id}", _do_check)
+
+    # ------------------------------------------------------------------
     # 模块 E：同路径 .strm 覆盖自动刷新 MediaInfoKeeper
     # ------------------------------------------------------------------
 
     @eventmanager.register(EventType.TransferComplete)
     def handle_transfer_complete(self, event: Event) -> None:
         cfg = self._snapshot_config()
-        if not cfg.enabled or not cfg.enable_strm_sync or not cfg.strm_root or self._stop_event.is_set():
+        if not cfg.enabled or self._stop_event.is_set():
             return
         if not event or not event.event_data:
             return
-        self._schedule_debounced_strm_sync()
+
+        if cfg.enable_strm_sync and cfg.strm_root:
+            self._schedule_debounced_strm_sync()
+
+        # 清理该作品的主目录缓存，并按需执行实时目录分裂检测
+        data = event.event_data
+        mediainfo = _field_of(data, "mediainfo")
+        transferinfo = _field_of(data, "transferinfo")
+        if mediainfo is not None or transferinfo is not None:
+            mtype = normalize_media_type(_field_of(mediainfo, "type"))
+            tid = extract_tmdb_id_from_record(
+                {
+                    "tmdb_id": _field_of(mediainfo, "tmdb_id") if mediainfo is not None else None,
+                    "media_source": _field_of(mediainfo, "media_source") if mediainfo is not None else None,
+                    "media_id": _field_of(mediainfo, "media_id") if mediainfo is not None else None,
+                }
+            )
+            if tid is not None and mtype in ("tv", "movie"):
+                with self._rename_cache_lock:
+                    for k in [k for k in self._canonical_folder_cache if k[0] == mtype and k[1] == int(tid)]:
+                        self._canonical_folder_cache.pop(k, None)
+                if cfg.enable_duplicate_folder_guard and transferinfo is not None:
+                    target_item = _field_of(transferinfo, "target_item")
+                    dest_path = str(_field_of(target_item, "path") or "").strip()
+                    dest_storage = str(_field_of(target_item, "storage") or "local").strip()
+                    title = str(_field_of(mediainfo, "title") or "").strip()
+                    if dest_path:
+                        self._check_transfer_folder_split_bg(
+                            tmdb_id=int(tid),
+                            media_type=mtype,
+                            dest_path=dest_path,
+                            dest_storage=dest_storage,
+                            title=title,
+                            cfg=cfg,
+                        )
 
     def _schedule_debounced_strm_sync(self, delay_sec: float = _TRANSFER_STRM_DEBOUNCE_SEC) -> None:
         timer_holder: List[Optional[threading.Timer]] = [None]
@@ -5126,33 +5624,66 @@ class LibraryGuard(_PluginBase):
                 for sf in sub_findings
             ]
 
-            # 3) Emby 杜比视界 Profile 5 只读统计
+            # 3) Emby 杜比视界 Profile 5 只读统计 + 同 TMDB 重复目录全库巡检
             dv_stats: Dict[str, Any] = {"total_scanned": 0, "p5_count": 0, "samples": [], "error": ""}
+            dup_records: List[Dict[str, Any]] = []
+            emby_dup_checked = False
+            emby_interrupted = False
             try:
                 client, server_name = self._create_emby_client(cfg.media_server)
                 dv_stats = client.audit_dv_profile5(stop_event=self._stop_event)
                 dv_stats["server"] = server_name
                 dv_stats["error"] = ""
+                if cfg.enable_duplicate_folder_guard or cfg.enable_rename_align:
+                    emby_dups, emby_folder_idx, emby_interrupted = client.audit_duplicate_tmdb_items(
+                        stop_event=self._stop_event
+                    )
+                    if not emby_interrupted:
+                        with self._rename_cache_lock:
+                            self._emby_folder_index = emby_folder_idx
+                            self._emby_folder_index_ts = time.monotonic()
+                            self._emby_folder_index_wall_ts = time.time()
+                            self._emby_folder_index_next_retry_ts = 0.0
+                            self._canonical_folder_cache.clear()
+                        if cfg.enable_duplicate_folder_guard:
+                            emby_dup_checked = True
+                            now_dup_s = _now_str()
+                            dup_records = [dict(d, detected_at=now_dup_s) for d in emby_dups]
             except Exception as exc:  # noqa: BLE001
                 dv_stats["error"] = sanitize_secret_text(str(exc))
+
+            # 若未配置或无法连接 Emby，回退基于近期整理历史检测同 TMDB 重复目录
+            if cfg.enable_duplicate_folder_guard and not emby_dup_checked and not emby_interrupted and not self._stop_event.is_set():
+                hist_dups = audit_duplicate_tmdb_folders_in_history(transfer_rows)
+                now_dup_s = _now_str()
+                dup_records = [dict(d, detected_at=now_dup_s) for d in hist_dups]
 
             with self._data_lock:
                 dismissed = set(str(x) for x in (self.get_data("dismissed_findings") or []))
                 active_cross = [r for r in cross_records if r["id"] not in dismissed]
                 active_sub = [r for r in sub_records if r["id"] not in dismissed]
+                if emby_interrupted:
+                    prev_audit = self._load_dict_data("last_audit")
+                    active_dup = [
+                        r for r in (prev_audit.get("duplicate_tmdb_findings") or [])
+                        if str(r.get("id") or "") not in dismissed
+                    ]
+                else:
+                    active_dup = [r for r in dup_records if r["id"] not in dismissed]
                 audit_snapshot = {
                     "time": _now_str(),
                     "trigger": trigger,
                     "transfer_rows_scanned": len(transfer_rows),
                     "cross_season_findings": active_cross,
                     "subscription_findings": active_sub,
+                    "duplicate_tmdb_findings": active_dup,
                     "dv_p5": dv_stats,
                 }
                 self.save_data("last_audit", audit_snapshot)
 
             msg = (
                 f"巡检完成：扫描近期整理 {len(transfer_rows)} 条，"
-                f"跨季异常 {len(active_cross)} 项，订阅提醒 {len(active_sub)} 项，"
+                f"跨季异常 {len(active_cross)} 项，重复目录 {len(active_dup)} 项，订阅提醒 {len(active_sub)} 项，"
                 f"Emby 杜比视界 P5 共 {dv_stats.get('p5_count', 0)} 项。"
             )
             if dv_stats.get("error"):
@@ -5160,10 +5691,12 @@ class LibraryGuard(_PluginBase):
             else:
                 self._set_last_status("info", msg)
 
-            if cfg.notify and trigger == "schedule" and (active_cross or active_sub):
+            if cfg.notify and trigger == "schedule" and (active_cross or active_sub or active_dup):
                 lines = [msg]
                 for c in active_cross[:6]:
                     lines.append(f"- [跨季] {c['title']} S{int(c.get('season') or 0):02d}：{c['summary']}")
+                for d in active_dup[:6]:
+                    lines.append(f"- [重复目录] {d['title']}：{d['summary']}")
                 for s in active_sub[:6]:
                     lines.append(f"- [订阅] {s['title']}：{s['summary']}")
                 self._send_notify("媒体库守护：定时巡检提醒", "\n".join(lines))
@@ -5181,7 +5714,9 @@ class LibraryGuard(_PluginBase):
 
     @staticmethod
     def _normalize_transfer_row(r: Any) -> Dict[str, Any]:
-        return {
+        dest_fi = _field_of(r, "dest_fileitem")
+        dest_fi_type = str(_field_of(dest_fi, "type") or "").strip().lower() if dest_fi is not None else ""
+        row = {
             "id": _field_of(r, "id"),
             "status": bool(_field_of(r, "status")),
             "type": _field_of(r, "type"),
@@ -5198,6 +5733,9 @@ class LibraryGuard(_PluginBase):
             "dest_storage": _field_of(r, "dest_storage"),
             "date": _field_of(r, "date"),
         }
+        if dest_fi_type in ("dir", "file"):
+            row["dest_is_dir"] = dest_fi_type == "dir"
+        return row
 
     @classmethod
     def _load_recent_transfer_rows(cls, lookback_days: int, *, max_rows: int = 2000) -> List[Dict[str, Any]]:
@@ -7709,6 +8247,9 @@ class LibraryGuard(_PluginBase):
                 audit["subscription_findings"] = [
                     r for r in (audit.get("subscription_findings") or []) if str(r.get("id") or "") != fid
                 ]
+                audit["duplicate_tmdb_findings"] = [
+                    r for r in (audit.get("duplicate_tmdb_findings") or []) if str(r.get("id") or "") != fid
+                ]
                 self.save_data("last_audit", audit)
             transfers = self._load_list_data("intercepted_transfers")
             if any(str(t.get("id") or "") == fid for t in transfers):
@@ -7854,6 +8395,16 @@ class LibraryGuard(_PluginBase):
                     {
                         "component": "VRow",
                         "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [{"component": "VSwitch", "props": {"model": "enable_rename_align", "label": "译名变动时自动对齐已有目录"}}],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [{"component": "VSwitch", "props": {"model": "enable_duplicate_folder_guard", "label": "监控并巡检同 ID 重复目录"}}],
+                            },
                             {
                                 "component": "VCol",
                                 "props": {"cols": 12, "md": 3},
@@ -8030,6 +8581,8 @@ class LibraryGuard(_PluginBase):
             "enable_download_guard": True,
             "enable_transfer_guard": True,
             "enable_overwrite_guard": True,
+            "enable_rename_align": True,
+            "enable_duplicate_folder_guard": True,
             "enable_subscribe_prerule": True,
             "enable_smart_sub_rules": True,
             "auto_unblock_subs": True,
@@ -8099,6 +8652,7 @@ class LibraryGuard(_PluginBase):
             strm_summary = self._load_dict_data("strm_summary")
             recent_strm = self._load_list_data("recent_strm_refreshes")
             recent_retries = self._load_list_data("recent_transfer_retries")
+            recent_rename_aligns = self._load_list_data("recent_rename_aligns")
             saved_backoff = self._load_dict_data("transfer_retry_storage_backoff")
             last_status = self._load_dict_data("last_status")
 
@@ -8127,6 +8681,7 @@ class LibraryGuard(_PluginBase):
         open_downloads = [x for x in intercepted_dl if x.get("status") in ("paused", "open")]
         open_transfers = [x for x in intercepted_tr if x.get("status") == "blocked"]
         cross_findings = list(last_audit.get("cross_season_findings") or [])
+        dup_findings = list(last_audit.get("duplicate_tmdb_findings") or [])
         sub_findings = list(last_audit.get("subscription_findings") or [])
         active_global_rules = [r for r in rule_ledger if r.get("status") == "applied"]
         active_sub_rules = [r for r in sub_rule_ledger if r.get("status") == "applied"]
@@ -8135,6 +8690,7 @@ class LibraryGuard(_PluginBase):
             len(open_downloads)
             + len(open_transfers)
             + len(cross_findings)
+            + len(dup_findings)
             + len(sub_findings)
             + len(variety_diags)
             + len(unblock_suggestions)
@@ -8871,9 +9427,18 @@ class LibraryGuard(_PluginBase):
                 }
             )
 
-        # 区块 3：健康巡检发现（跨季 + 综艺非正片 + 综艺自诊 + 订阅）
+        # 区块 3：健康巡检发现（跨季 + 重复目录 + 综艺非正片 + 综艺自诊 + 受阻建议 + 订阅）
         combined_findings = (
             [
+                (
+                    "重复目录",
+                    d.get("id"),
+                    str(d.get("title") or "-"),
+                    d.get("summary"),
+                )
+                for d in dup_findings[:15]
+            ]
+            + [
                 (
                     "综艺非正片" if f.get("kind") == "variety_extra_in_main_season" else "跨季",
                     f.get("id"),
@@ -8975,7 +9540,51 @@ class LibraryGuard(_PluginBase):
                 {
                     "component": "div",
                     "props": {"class": "text-body-2 text-medium-emphasis mb-4"},
-                    "text": "近期未发现跨季覆盖或订阅异常。" if audit_time else "尚未执行过巡检，可点击右上角「立即巡检」。",
+                    "text": "近期未发现跨季覆盖、重复目录或订阅异常。" if audit_time else "尚未执行过巡检，可点击右上角「立即巡检」。",
+                }
+            )
+
+        if recent_rename_aligns:
+            pages.append(
+                {
+                    "component": "div",
+                    "props": {"class": "text-subtitle-1 font-weight-bold mb-2"},
+                    "text": f"目录防分裂对齐记录（展示最近 {min(12, len(recent_rename_aligns))} 条）",
+                }
+            )
+            ra_rows = [
+                {
+                    "component": "tr",
+                    "content": [
+                        {"component": "td", "text": str(x.get("time") or "")[5:16]},
+                        {"component": "td", "text": "剧集" if x.get("media_type") == "tv" else "电影"},
+                        {"component": "td", "text": str(x.get("rendered_folder") or "-")},
+                        {"component": "td", "text": str(x.get("aligned_folder") or "-")},
+                    ],
+                }
+                for x in recent_rename_aligns[:12]
+            ]
+            pages.append(
+                {
+                    "component": "VTable",
+                    "props": {"density": "compact", "class": "mb-4"},
+                    "content": [
+                        {
+                            "component": "thead",
+                            "content": [
+                                {
+                                    "component": "tr",
+                                    "content": [
+                                        {"component": "th", "text": "时间"},
+                                        {"component": "th", "text": "类型"},
+                                        {"component": "th", "text": "新译名目录"},
+                                        {"component": "th", "text": "对齐至已有目录"},
+                                    ],
+                                }
+                            ],
+                        },
+                        {"component": "tbody", "content": ra_rows},
+                    ],
                 }
             )
 
