@@ -85,14 +85,23 @@ _RE_GENERIC_SEASON_NAME = re.compile(
     r"^(?:第\s*[0-9一二两三四五六七八九十]+\s*[季部篇]|season\s*\d+|specials?|特别篇|番外篇?)$",
     re.IGNORECASE,
 )
-_RE_4K = re.compile(r"(?<![A-Za-z0-9])(?:2160p|4K|UHD)(?![A-Za-z0-9])", re.IGNORECASE)
-_RE_1080 = re.compile(r"(?<![A-Za-z0-9])1080[pi](?![A-Za-z0-9])", re.IGNORECASE)
-_RE_720 = re.compile(r"(?<![A-Za-z0-9])720[pi](?![A-Za-z0-9])", re.IGNORECASE)
-_RE_HDR_COMPAT = re.compile(
-    r"(?<![A-Za-z0-9])(?:HDR10\+|HDR10Plus|HDR10P|HDRVivid|HDR10|HDR|HLG|DVHDR|DoVi[\s.]?HDR|DV[\s.]?HDR|DoVi[\s.]?P8|DV[\s.]?P8|Profile[\s.]?8)(?![A-Za-z0-9])",
+_RE_4K_EXPLICIT = re.compile(
+    r"(?<![A-Za-z0-9])(?:2160[pi]|x2160|(?:3840|4096)\s*[x×*]\s*2160|BD(?:66|100))(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
-_RE_DV = re.compile(r"(?<![A-Za-z0-9])(?:Dolby[\s.]?Vision|DoVi|DV)(?![A-Za-z0-9])", re.IGNORECASE)
+_RE_4K = re.compile(r"(?<![A-Za-z0-9])(?:2160[pi]|x2160|4K(?!bps|hz)|UHD)(?![A-Za-z0-9])", re.IGNORECASE)
+_RE_1080 = re.compile(r"(?<![A-Za-z0-9])(?:1080[pi]|x1080)(?![A-Za-z0-9])", re.IGNORECASE)
+_RE_720 = re.compile(r"(?<![A-Za-z0-9])(?:720[pi]|x720)(?![A-Za-z0-9])", re.IGNORECASE)
+_RE_HDR_COMPAT = re.compile(
+    r"(?<![A-Za-z0-9])(?:HDR10\+|HDR10Plus|HDR10P|HDRVivid|HDR10|HDR|HLG|DVHDR|DoVi[\s._-]?HDR|DV[\s._-]?HDR|DoVi[\s._-]?P[78]|DV[\s._-]?P[78]|Profile[\s._-]?[78])(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_RE_DV = re.compile(r"(?<![A-Za-z0-9])(?:Dolby[\s._-]?Vision|DoVi|DV)(?![A-Za-z0-9])", re.IGNORECASE)
+_RE_DV_DISC_SOURCE = re.compile(
+    r"(?<![A-Za-z0-9])(?:Blu-?Ray|REMUX|BDRip|BD25|BD50|BD66|BD100|UHDBD|UHD[\s._-]?Blu-?Ray)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_RE_WEB_SOURCE = re.compile(r"(?<![A-Za-z0-9])(?:WEB-?DL|WEB-?RIP)(?![A-Za-z0-9])", re.IGNORECASE)
 _RE_SDR = re.compile(r"(?<![A-Za-z0-9])SDR(?![A-Za-z0-9])", re.IGNORECASE)
 
 # 综艺专项识别与过滤常量（TMDB 10764=真人秀/Reality，10767=脱口秀/Talk）
@@ -2407,22 +2416,31 @@ def evaluate_transfer_intercept(
 
 
 def parse_quality_from_name(text: str) -> QualityProfile:
-    """从文件名或父目录名提取分辨率与动态范围等级，兼容 HDRVivid / HDR10P / DV P8。"""
+    """
+    从文件名或父目录名提取分辨率与动态范围等级：
+      - 显式 2160p/x2160/BD66/BD100 优先判为 4K，避免 UHD.BluRay.1080p 被裸 UHD 误判成 4K；
+      - 蓝光/Remux 来源的杜比视界（非 WEB-DL）必含 HDR10 基础层（Profile 7/8.1），按 hdr_compat 处理；
+      - 仅无 HDR 标记且非蓝光/Remux 的流媒体杜比视界判为 dv_p5。
+    """
     s = str(text or "")
-    if _RE_4K.search(s):
+    if _RE_4K_EXPLICIT.search(s):
         res = 3
     elif _RE_1080.search(s):
         res = 2
     elif _RE_720.search(s):
         res = 1
+    elif _RE_4K.search(s):
+        res = 3
     else:
         res = 0
 
     has_hdr = bool(_RE_HDR_COMPAT.search(s))
     has_dv = bool(_RE_DV.search(s))
+    has_disc = bool(_RE_DV_DISC_SOURCE.search(s))
+    has_web = bool(_RE_WEB_SOURCE.search(s))
     has_sdr = bool(_RE_SDR.search(s))
 
-    if has_hdr:
+    if has_hdr or (has_dv and has_disc and not has_web):
         dr = "hdr_compat"
     elif has_dv:
         dr = "dv_p5"
@@ -2434,16 +2452,21 @@ def parse_quality_from_name(text: str) -> QualityProfile:
 
 
 def parse_quality_from_media_path(path_str: str) -> QualityProfile:
-    """优先从文件名提取画质，缺失分辨率或动态范围时自动回退直接父目录补充。"""
+    """优先从文件名提取画质，缺失分辨率/动态范围或仅判为 dv_p5 时回退直接父目录补充（如父目录标明 BluRay/HDR）。"""
     norm = str(path_str or "").replace("\\", "/")
     base_q = parse_quality_from_name(os.path.basename(norm))
     parent = os.path.basename(os.path.dirname(norm))
-    if not parent or (base_q.resolution_rank > 0 and base_q.dynamic_range != "unknown"):
+    if not parent or (base_q.resolution_rank > 0 and base_q.dynamic_range not in ("unknown", "dv_p5")):
         return base_q
     par_q = parse_quality_from_name(parent)
+    dr = base_q.dynamic_range
+    if dr == "unknown":
+        dr = par_q.dynamic_range
+    elif dr == "dv_p5" and (par_q.dynamic_range == "hdr_compat" or (_RE_DV_DISC_SOURCE.search(parent) and not _RE_WEB_SOURCE.search(parent))):
+        dr = "hdr_compat"
     return QualityProfile(
         resolution_rank=base_q.resolution_rank if base_q.resolution_rank > 0 else par_q.resolution_rank,
-        dynamic_range=base_q.dynamic_range if base_q.dynamic_range != "unknown" else par_q.dynamic_range,
+        dynamic_range=dr,
     )
 
 

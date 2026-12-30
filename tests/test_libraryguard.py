@@ -6718,3 +6718,53 @@ def test_v261_form_and_page_layout_refactor():
         if p.get("component") == "VExpansionPanel"
     ]
     assert archive_panel_vals == ["pg_rules", "pg_intercept_hist", "pg_runtime_logs", "pg_dv_p5"]
+
+
+def test_v262_bluray_dovi_not_misclassified_as_p5_and_uhd_1080p_boundary():
+    """v2.6.2: 蓝光/Remux 杜比视界（Profile 7/8.1）不再被误判为纯 P5 拦截洗版；UHD.BluRay.1080p 正确识别为 1080p。"""
+    # 1) 真实蓝光 DoVi 压制/Remux（未写 HDR）-> hdr_compat，允许覆写升级 WEB-DL HDR
+    for fname in (
+        "Avatar.Aang.The.Last.Airbender.2026.2160p.BluRay.DoVi.x265.10bit.Atmos.TrueHD7.1-WiKi.mkv",
+        "The.Godfather.1972.UHD.BluRay.2160p.x265.10bit.DoVi.4Audios.mUHD-FRDS.mkv",
+        "Saw.2004.DC.2160p.UHD.BluRay.x265.10bit.DV.TrueHD.7.1.Atmos-ADE.mkv",
+        "Dune.2021.2160p.REMUX.Dolby_Vision.TrueHD.Atmos-GRP.mkv",
+    ):
+        q = guard_rules.parse_quality_from_name(fname)
+        assert q.resolution_rank == 3, fname
+        assert q.dynamic_range == "hdr_compat", fname
+        dec = guard_rules.evaluate_overwrite_check(
+            src_path=f"/downloads/{fname}",
+            existing_src_hint="/downloads/Movie.2026.2160p.WEB-DL.HDR10.H265-GRP.mkv",
+        )
+        assert dec.reject_overwrite is False, fname
+
+    # 2) 父目录标注 UHD.BluRay 而子文件名仅含 DoVi -> 继承蓝光来源判为 hdr_compat
+    q_parent = guard_rules.parse_quality_from_media_path(
+        "/downloads/Movie.2026.2160p.UHD.BluRay.x265-FRDS/Movie.2026.DoVi.mkv"
+    )
+    assert q_parent.resolution_rank == 3
+    assert q_parent.dynamic_range == "hdr_compat"
+
+    # 3) 流媒体纯 WEB-DL DoVi（无 HDR）仍判为 dv_p5，且仍拒绝覆写已有 HDR 兼容版
+    q_p5 = guard_rules.parse_quality_from_name(
+        "Rogue.One.2016.2160p.DSNP.WEB-DL.DoVi.H265.10bit.DDP5.1.Atmos-UBWEB.mkv"
+    )
+    assert q_p5.resolution_rank == 3 and q_p5.dynamic_range == "dv_p5"
+    dec_p5 = guard_rules.evaluate_overwrite_check(
+        src_path="/downloads/Rogue.One.2016.2160p.DSNP.WEB-DL.DoVi.H265-UBWEB.mkv",
+        existing_src_hint="/downloads/Rogue.One.2016.2160p.WEB-DL.HDR10.H265-GRP.mkv",
+    )
+    assert dec_p5.reject_overwrite is True
+    assert dec_p5.reason_code == "quality_downgrade"
+
+    # 4) UHD.BluRay.1080p 正确判为 1080p (rank=2)，不被裸 UHD 误判为 4K；且拒绝用它降级覆写 2160p
+    q_uhd_1080 = guard_rules.parse_quality_from_name("Movie.2026.UHD.BluRay.1080p.x265.10bit.DoVi-FRDS.mkv")
+    assert q_uhd_1080.resolution_rank == 2
+    assert q_uhd_1080.dynamic_range == "hdr_compat"
+    dec_down = guard_rules.evaluate_overwrite_check(
+        src_path="/downloads/Movie.2026.UHD.BluRay.1080p.x265.10bit.DoVi-FRDS.mkv",
+        existing_src_hint="/downloads/Movie.2026.2160p.WEB-DL.HDR10.H265-GRP.mkv",
+    )
+    assert dec_down.reject_overwrite is True
+    assert dec_down.reason_code == "quality_downgrade"
+
