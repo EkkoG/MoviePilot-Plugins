@@ -4085,3 +4085,385 @@ def audit_duplicate_tmdb_folders_in_history(
             }
         )
     return findings
+
+
+# ------------------------------------------------------------------
+# 8. 重剪版 / 半集切分合集（集数显著超标）下载前拦截
+# ------------------------------------------------------------------
+
+_RE_RECUT_MULTI_SEASON = re.compile(
+    r"(?:"
+    r"(?<![A-Za-z0-9])S\d{1,2}\s*[-~+至到]\s*S?\d{1,2}(?![A-Za-z0-9])"
+    r"|第\s*\d{1,2}\s*[-~+至到]\s*\d{1,2}\s*[季部]"
+    r"|第\s*[一二两三四五六七八九十]+\s*[-~+至到]\s*[一二两三四五六七八九十]+\s*[季部]"
+    r"|全\s*(?:[2-9]|[1-9]\d|[二两三四五六七八九十]+)\s*[季部]"
+    r"|全系列"
+    r"|(?<![A-Za-z0-9])\d{1,2}\s*[-~+]\s*\d{1,2}\s*[季部]"
+    r"|\bSeasons?[\s._-]*\d{1,2}\s*[-~+]\s*(?:Seasons?[\s._-]*)?\d{1,2}\b"
+    r"|\bComplete[\s._-]+(?:Series|Collection)\b"
+    r")",
+    re.IGNORECASE,
+)
+_RE_RECUT_TOTAL_EP_DECL = re.compile(
+    r"(?:(?:全|共)\s*(\d{2,4})\s*[集话話]"
+    r"|(?:(?<!\d)|^)(\d{2,4})\s*[集话話]\s*(?:全|完结|完結))"
+)
+_RE_RECUT_RANGE_BEFORE_TOTAL = re.compile(r"(?:\d\s*[-~至到]\s*|第\s*)$")
+_RE_RECUT_PARTIAL_EP_MARKER = re.compile(
+    r"(?:"
+    r"更新[至到]\s*第?\s*\d{1,4}"
+    r"|更至\s*第?\s*\d{1,4}"
+    r"|第\s*\d{1,4}\s*[集话話](?!\s*[-~至到]\s*第?\s*\d)"
+    r"|第\s*\d{1,4}\s*[-~至到]\s*第?\s*\d{1,4}\s*[集话話]"
+    r"|(?<![A-Za-z0-9\-~])(?:S\d{1,2}\s*)?EP?[\s._]*\d{1,4}(?![A-Za-z0-9])"
+    r")",
+    re.IGNORECASE,
+)
+_RE_RECUT_TITLE_EP_RANGE = re.compile(
+    r"(?<![A-Za-z0-9])(?:S\d{1,2}\s*)?EP?(\d{1,4})\s*[-~]\s*(?:S\d{1,2}\s*)?(?:EP?)?(\d{1,4})(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_RE_RECUT_PACK_HINT = re.compile(
+    r"(?:complete|全集|合集|完结|完結|(?:全|共)\s*\d{2,4}\s*[集话話]|\d{2,4}\s*[集话話]\s*(?:全|完结|完結))",
+    re.IGNORECASE,
+)
+_RE_RECUT_NON_MAIN_FILE = re.compile(
+    r"(?:"
+    r"(?<![A-Za-z0-9])S00E\d+"
+    r"|(?:^|/)(?:specials?|extras?|featurettes?|bonus|ova|oad|sps?|ncop|nced|pv|cm|sample|trailers?|menus?|previews?)/"
+    r"|(?<![A-Za-z0-9])(?:sample|trailer|preview\d*|ncop\d*|nced\d*|pv\d*|cm\d*|menu\d*|ova\d*|oad\d*|sp\d*|making|interview)(?![A-Za-z0-9])"
+    r"|花絮|预告|預告|幕后|幕後|特辑|特輯|特典|彩蛋|番外|先导|先導|精编|精編|加更|宣传片|宣傳片|访谈|訪談|采访|採訪|小剧场|小劇場|总集篇|總集篇"
+    r")",
+    re.IGNORECASE,
+)
+_RE_FILE_EP_ONLY = re.compile(
+    r"(?:(?<![A-Za-z0-9])EP?[\s._]*(\d{1,4})(?:\s*[-~]\s*EP?[\s._]*(\d{1,4}))?(?![A-Za-z0-9])"
+    r"|第\s*(\d{1,4})\s*(?:[-~至到]\s*第?\s*(\d{1,4})\s*)?[集话話])",
+    re.IGNORECASE,
+)
+_RE_FILE_BRACKET_OR_DASH_EP = re.compile(
+    r"(?:\[\s*(\d{1,4})\s*\]|\s-\s*(\d{1,4})(?=\s|\[|\.|$)|-(\d{2,4})(?=\.|\[|\s|$)|^(\d{1,4})(?=\.|\s|_|-)|\.(\d{2,3})(?=\.(?:1080|2160|720|480|4k|web|hd|bluray|hevc|h\.?26[45]|x26[45]|aac|ddp|ac3|mkv|mp4|avi|ts|myTVSUPER)))",
+    re.IGNORECASE,
+)
+_RECUT_VIDEO_EXTS = frozenset({".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".mov", ".wmv", ".flv", ".rmvb", ".webm", ".m4v", ".mpg", ".mpeg"})
+_ONGOING_TV_STATUSES = frozenset({"returning series", "in production", "planned"})
+
+
+def _is_recut_video_file(path_str: str) -> bool:
+    ext = os.path.splitext(str(path_str or "").strip())[1].lower()
+    return ext in _RECUT_VIDEO_EXTS
+
+
+def _extract_season_counts_from_mediainfo(media_info: Any) -> Dict[int, int]:
+    """零网络 IO 从 MoviePilot MediaInfo 提取所有正片季号 -> 总集数映射。"""
+    counts: Dict[int, int] = {}
+    if media_info is None:
+        return counts
+    seasons_map = (
+        media_info.get("seasons")
+        if isinstance(media_info, dict)
+        else getattr(media_info, "seasons", None)
+    )
+    if isinstance(seasons_map, dict):
+        for k, eps in seasons_map.items():
+            try:
+                sn = int(k)
+            except (TypeError, ValueError):
+                continue
+            if sn > 0 and isinstance(eps, (list, tuple, set)) and len(eps) > 0:
+                counts[sn] = len(eps)
+    season_info = (
+        media_info.get("season_info")
+        if isinstance(media_info, dict)
+        else getattr(media_info, "season_info", None)
+    )
+    if isinstance(season_info, (list, tuple)):
+        for item in season_info:
+            sn = item.get("season_number") if isinstance(item, dict) else getattr(item, "season_number", None)
+            ec = item.get("episode_count") if isinstance(item, dict) else getattr(item, "episode_count", None)
+            try:
+                if sn is not None and int(sn) > 0 and ec is not None and int(ec) > 0:
+                    counts.setdefault(int(sn), int(ec))
+            except (TypeError, ValueError):
+                continue
+    return counts
+
+
+def _is_ongoing_latest_season(media_info: Any, target_season: int, season_counts: Dict[int, int]) -> bool:
+    """若作品状态为连载中且目标季是最新一季，TMDB 分集可能尚未补全，跳过重剪拦截以防误杀。"""
+    if media_info is None:
+        return False
+    raw_status = (
+        media_info.get("status")
+        if isinstance(media_info, dict)
+        else getattr(media_info, "status", None)
+    )
+    if str(raw_status or "").strip().lower() not in _ONGOING_TV_STATUSES:
+        return False
+    if not season_counts:
+        return True
+    return int(target_season) >= max(season_counts)
+
+
+def _infer_single_season_from_text(text: str) -> Optional[int]:
+    if not text or _RE_RECUT_MULTI_SEASON.search(text):
+        return None
+    ms = _RE_SEASON_TAG.search(text) or _RE_EN_SEASON_STRICT.search(text)
+    if ms:
+        try:
+            return int(ms.group(1))
+        except ValueError:
+            pass
+    mc = _RE_CN_SEASON.search(text)
+    if mc:
+        val = _parse_cn_number(mc.group(1))
+        if val is not None:
+            return val
+    return None
+
+
+def extract_season_episode_count_from_mediainfo(
+    media_info: Any,
+    season: Optional[int],
+    *,
+    allow_single_season_default: bool = True,
+) -> Optional[int]:
+    """零网络 IO 从 MoviePilot MediaInfo 提取目标季总集数（季号为空时仅在单季剧安全回退到第 1 季）。"""
+    counts = _extract_season_counts_from_mediainfo(media_info)
+    if not counts:
+        return None
+    if season is not None and int(season) > 0:
+        return counts.get(int(season))
+    if allow_single_season_default and len(counts) == 1:
+        return next(iter(counts.values()))
+    return None
+
+
+def _is_recut_overflow(observed: int, expected: int) -> bool:
+    """判定实测集数是否显著超出 TMDB 季总集数（同时满足 >= 1.25 倍且多出 >= 5 集）。"""
+    if expected < 6 or observed < 8 or observed <= expected:
+        return False
+    return observed >= math.ceil(expected * 1.25) and (observed - expected) >= 5
+
+
+def _extract_declared_total_episodes(text: str) -> Optional[int]:
+    if not text:
+        return None
+    found: List[int] = []
+    for m in _RE_RECUT_TOTAL_EP_DECL.finditer(text):
+        if m.group(2):
+            prefix = text[: m.start(2)]
+            if _RE_RECUT_RANGE_BEFORE_TOTAL.search(prefix):
+                continue
+        raw = m.group(1) or m.group(2)
+        if not raw:
+            continue
+        try:
+            val = int(raw)
+        except ValueError:
+            continue
+        if 8 <= val <= 2000:
+            found.append(val)
+    # 副标题若同时写「全12集（含特典共18集）」，取较小的主季声明值避免误伤
+    return min(found) if found else None
+
+
+def evaluate_recut_pack_selection(
+    *,
+    torrent_title: str,
+    torrent_subtitle: str,
+    meta_season: Optional[int],
+    meta_end_season: Optional[int],
+    meta_ep: Optional[int],
+    meta_ep2: Optional[int],
+    expected_episodes: Optional[int],
+    is_variety: bool = False,
+) -> Optional[Tuple[int, int, str]]:
+    """
+    选种阶段（ResourceSelection）重剪版/半集切分合集判定（零网络 IO）：
+      - 仅针对普通电视剧单季整季合集（跳过综艺、S00、多季合集、单集/部分更新种子、低集数未完善条目）；
+      - 当显式多集跨度（如 E01-E49）或整季包标题/副标题标明「全N集」（如 myTVSUPER 全49集）
+        显著超出 TMDB 季总集数（>= 1.25 倍且多出 >= 5 集）时拦截，让宿主自动回退选原版。
+    """
+    if is_variety or expected_episodes is None or expected_episodes < 6:
+        return None
+    if meta_season is not None and meta_season <= 0:
+        return None
+    if meta_end_season is not None and meta_season is not None and meta_end_season > meta_season:
+        return None
+
+    t_title = torrent_title or ""
+    t_sub = torrent_subtitle or ""
+    combined = f"{t_title} {t_sub}".strip()
+    if not combined or _RE_RECUT_MULTI_SEASON.search(combined):
+        return None
+
+    observed: Optional[int] = None
+    source_desc = ""
+
+    # 1) 显式多集区间（使用跨度 meta_ep2 - meta_ep + 1，避免跨季连续编号如 E25-E48 误伤）
+    if meta_ep is not None and meta_ep2 is not None and meta_ep2 > meta_ep:
+        span = meta_ep2 - meta_ep + 1
+        if span >= 8:
+            observed = span
+            source_desc = f"集数区间 E{meta_ep:02d}-E{meta_ep2:02d}（共 {span} 集）"
+    elif meta_ep is None and meta_ep2 is None:
+        rm = _RE_RECUT_TITLE_EP_RANGE.search(t_title)
+        if rm:
+            r1, r2 = int(rm.group(1)), int(rm.group(2))
+            if r2 > r1 and (r2 - r1 + 1) >= 8:
+                observed = r2 - r1 + 1
+                source_desc = f"集数区间 E{r1:02d}-E{r2:02d}（共 {observed} 集）"
+
+    # 2) 单季整季包（无单集号且不含单集/更至/局部区间标记）且明确声明「全N集」
+    if observed is None and meta_ep is None and meta_ep2 is None:
+        if not _RE_RECUT_PARTIAL_EP_MARKER.search(t_title) and not _RE_RECUT_PARTIAL_EP_MARKER.search(t_sub):
+            if _RE_RECUT_PACK_HINT.search(combined):
+                decl = _extract_declared_total_episodes(combined)
+                if decl is not None:
+                    observed = decl
+                    source_desc = f"合集标注全 {decl} 集"
+
+    if observed is None or not _is_recut_overflow(observed, expected_episodes):
+        return None
+
+    s_label = f"S{int(meta_season):02d}" if meta_season else "当季"
+    reason = (
+        f"疑似重剪/半集切分版：{source_desc}，显著超出 TMDB {s_label} 总集数（{expected_episodes} 集），"
+        f"避免拆包截断覆盖完整原版"
+    )
+    return observed, expected_episodes, reason
+
+
+def _parse_season_from_parent_segments(parent_path: str) -> Optional[int]:
+    """从最内层目录向外逐段解析季号（识别 S00/S02/Season 0/第二季，防止外层多季目录覆盖内层季号）。"""
+    if not parent_path:
+        return None
+    for seg in reversed([p for p in parent_path.split("/") if p]):
+        if _RE_RECUT_MULTI_SEASON.search(seg):
+            continue
+        ms = _RE_SEASON_TAG.search(seg) or _RE_EN_SEASON_STRICT.search(seg)
+        if ms:
+            try:
+                return int(ms.group(1))
+            except ValueError:
+                pass
+        mc = _RE_CN_SEASON.search(seg)
+        if mc:
+            val = _parse_cn_number(mc.group(1))
+            if val is not None:
+                return val
+    return None
+
+
+def _parse_main_video_season_eps(filepath: str) -> Tuple[Optional[int], List[int]]:
+    norm = str(filepath or "").replace("\\", "/")
+    base = os.path.basename(norm)
+    parent = os.path.dirname(norm)
+    s, e1, e2 = _fallback_parse_season_ep(base)
+    if s is None:
+        s = _parse_season_from_parent_segments(parent)
+    if e1 is not None:
+        end_e = e2 if (e2 is not None and e2 >= e1 and (e2 - e1) <= 10) else e1
+        return s, list(range(e1, end_e + 1))
+
+    me = _RE_FILE_EP_ONLY.search(base)
+    if me:
+        raw1 = me.group(1) or me.group(3)
+        raw2 = me.group(2) or me.group(4)
+        try:
+            ep1 = int(raw1)
+            ep2 = int(raw2) if raw2 else ep1
+            if 1 <= ep1 <= 2000:
+                end_e = ep2 if (ep2 >= ep1 and (ep2 - ep1) <= 10) else ep1
+                return s, list(range(ep1, end_e + 1))
+        except (TypeError, ValueError):
+            pass
+
+    for mb in _RE_FILE_BRACKET_OR_DASH_EP.finditer(base):
+        raw = mb.group(1) or mb.group(2) or mb.group(3) or mb.group(4) or mb.group(5)
+        if not raw:
+            continue
+        try:
+            ep = int(raw)
+        except ValueError:
+            continue
+        if 1 <= ep <= 1500 and ep not in (480, 720, 1080, 2160) and not (1900 <= ep <= 2099):
+            return s, [ep]
+    return s, []
+
+
+def evaluate_recut_pack_submit(
+    *,
+    file_list: Sequence[str],
+    meta_season: Optional[int],
+    meta_end_season: Optional[int],
+    expected_episodes: Optional[int] = None,
+    expected_episodes_resolver: Optional[Callable[[Optional[int]], Optional[int]]] = None,
+    torrent_title: str = "",
+    torrent_subtitle: str = "",
+    is_variety: bool = False,
+) -> Optional[Tuple[int, int, str]]:
+    """
+    提交下载器前（ResourceSubmit）按种子真实内部 file_list 判定重剪/半集切分合集：
+      - 过滤非视频文件与 S00/花絮/预告/SP/特典 等非正片附件；
+      - 多季合集包（标题/副标题含多季特征，或内部含多个不同正片季号文件）放行，不误伤；
+      - 按实际不重复正片集数（len(ep_nums)，而非最大集号）与 TMDB 季总集数比对，
+        不误伤跨季连续编号的半季番（如 E25-E48 共 24 集）；
+      - 当实际正片集数显著超标（>= 1.25 倍且多出 >= 5 集）时取消提交，避免下载器按前 N 集静默截断。
+    """
+    if is_variety:
+        return None
+    if meta_season is not None and meta_season <= 0:
+        return None
+    if meta_end_season is not None and meta_season is not None and meta_end_season > meta_season:
+        return None
+    combined_meta = f"{torrent_title or ''} {torrent_subtitle or ''}".strip()
+    if combined_meta and _RE_RECUT_MULTI_SEASON.search(combined_meta):
+        return None
+    if not file_list:
+        return None
+
+    seasons_found: Set[int] = set()
+    ep_nums: Set[int] = set()
+    for raw_f in file_list:
+        f_str = str(raw_f or "").strip()
+        if not f_str or not _is_recut_video_file(f_str):
+            continue
+        norm_f = f_str.replace("\\", "/")
+        if _RE_RECUT_NON_MAIN_FILE.search(norm_f):
+            continue
+        s_num, eps = _parse_main_video_season_eps(norm_f)
+        if s_num == 0:
+            continue
+        if s_num is not None and s_num > 0:
+            seasons_found.add(s_num)
+        for ep in eps:
+            if ep > 0:
+                ep_nums.add(ep)
+
+    # 包含多个不同正片季号 -> 多季大合集，不按单季重剪版拦截
+    if len(seasons_found) > 1:
+        return None
+
+    observed_count = len(ep_nums)
+    if observed_count < 8:
+        return None
+
+    s_eff: Optional[int] = (
+        next(iter(seasons_found))
+        if len(seasons_found) == 1
+        else (meta_season if meta_season is not None else _infer_single_season_from_text(combined_meta))
+    )
+    resolved_expected = expected_episodes
+    if expected_episodes_resolver is not None and (resolved_expected is None or (s_eff is not None and meta_season != s_eff)):
+        resolved_expected = expected_episodes_resolver(s_eff)
+    if resolved_expected is None or not _is_recut_overflow(observed_count, resolved_expected):
+        return None
+
+    s_label = f"S{int(s_eff):02d}" if s_eff else "当季"
+    reason = (
+        f"种子内含 {observed_count} 个正片分集文件（疑似半集重剪版），显著超出 TMDB {s_label} 总集数（{resolved_expected} 集），"
+        f"已取消提交避免下载器仅下前 {resolved_expected} 集造成剧情截断"
+    )
+    return observed_count, resolved_expected, reason

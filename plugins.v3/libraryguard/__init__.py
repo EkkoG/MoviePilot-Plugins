@@ -36,6 +36,9 @@ from .guard_rules import (
     TmdbEpisodeInfo,
     TmdbSeasonInfo,
     TorrentCandidate,
+    _extract_season_counts_from_mediainfo,
+    _infer_single_season_from_text,
+    _is_ongoing_latest_season,
     _parse_sub_timestamp,
     _wrap_regex_branch,
     align_rendered_transfer_path,
@@ -52,12 +55,15 @@ from .guard_rules import (
     detect_variety_pilot_offset,
     estimate_cour_episode_offset,
     evaluate_overwrite_check,
+    evaluate_recut_pack_selection,
+    evaluate_recut_pack_submit,
     evaluate_sub_filter_blocks,
     evaluate_transfer_intercept,
     extract_air_date_from_filename,
     extract_media_root_folder,
     extract_release_group,
     extract_render_target_folder_context,
+    extract_season_episode_count_from_mediainfo,
     extract_sequel_hint_from_text,
     extract_tmdb_id_from_record,
     extract_variety_part_from_filename,
@@ -485,7 +491,7 @@ class LibraryGuard(_PluginBase):
         "自动重试文件转移临时失败、刷新已覆盖的 .strm 媒体信息。"
     )
     plugin_icon = "Emby_A.png"
-    plugin_version = "2.6.3"
+    plugin_version = "2.6.4"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "libraryguard_"
@@ -525,6 +531,7 @@ class LibraryGuard(_PluginBase):
         self._tmdb_seasons_cache: Dict[int, Tuple[float, List[TmdbSeasonInfo]]] = {}
         self._tmdb_episodes_cache: Dict[Tuple[int, int], Tuple[float, List[TmdbEpisodeInfo]]] = {}
         self._tmdb_variety_cache: Dict[int, Tuple[float, bool]] = {}
+        self._tmdb_variety_confirmed: Set[int] = set()
         self._tmdb_en_title_cache: Dict[int, Tuple[float, str]] = {}
         self._learned_tokens_cache: Optional[Tuple[str, ...]] = None
         self._heal_lock = threading.Lock()
@@ -988,16 +995,22 @@ class LibraryGuard(_PluginBase):
             self._tmdb_episodes_cache[key] = (cur_now + ttl, list(eps))
         return eps
 
-    def _set_tmdb_variety_cache(self, tmdb_id: int, val: bool, *, ttl: float) -> None:
+    def _set_tmdb_variety_cache(self, tmdb_id: int, val: bool, *, ttl: float, confirmed: bool = True) -> None:
         tid = int(tmdb_id)
         with self._tmdb_cache_lock:
             cur_now = time.monotonic()
             for k in [k for k, (exp, _v) in self._tmdb_variety_cache.items() if exp <= cur_now]:
                 self._tmdb_variety_cache.pop(k, None)
+                self._tmdb_variety_confirmed.discard(k)
             if len(self._tmdb_variety_cache) >= _TMDB_SEASONS_CACHE_MAX and tid not in self._tmdb_variety_cache:
                 oldest = min(self._tmdb_variety_cache, key=lambda k: self._tmdb_variety_cache[k][0])
                 self._tmdb_variety_cache.pop(oldest, None)
+                self._tmdb_variety_confirmed.discard(oldest)
             self._tmdb_variety_cache[tid] = (cur_now + ttl, bool(val))
+            if confirmed:
+                self._tmdb_variety_confirmed.add(tid)
+            else:
+                self._tmdb_variety_confirmed.discard(tid)
 
     def _is_variety_tmdb_cached(
         self,
@@ -1039,7 +1052,7 @@ class LibraryGuard(_PluginBase):
         info = self._fetch_tmdb_tv_info(tid)
         val = is_variety_media(tmdb_info=info) if info else False
         ttl = _TMDB_SEASONS_CACHE_TTL if info else _TMDB_SEASONS_NEG_TTL
-        self._set_tmdb_variety_cache(tid, val, ttl=ttl)
+        self._set_tmdb_variety_cache(tid, val, ttl=ttl, confirmed=bool(info))
         if info:
             en_t = self._extract_en_title_from_tmdb(info, str(info.get("name") or ""))
             self._set_tmdb_en_title_cache(tid, en_t, ttl=_TMDB_SEASONS_CACHE_TTL)
@@ -4034,17 +4047,117 @@ class LibraryGuard(_PluginBase):
     # 模块 C2：搜索选择与提交下载器前闭环观测/拦截（ResourceSelection / ResourceSubmit / TransferFailed）
     # ------------------------------------------------------------------
 
+    def _is_confirmed_non_variety_no_io(
+        self,
+        tmdb_id: Optional[int],
+        *,
+        mediainfo: Any = None,
+        category: str = "",
+    ) -> bool:
+        """零 IO 确认「明确不是综艺」（未知/冷缓存时返回 False 放行，避免误杀未缓存 genre_ids 的综艺）。"""
+        if self._is_variety_fast_no_io(tmdb_id, mediainfo=mediainfo, category=category):
+            return False
+        if mediainfo is not None:
+            g_ids = _field_of(mediainfo, "genre_ids") or ()
+            if g_ids:
+                return True
+        if tmdb_id is not None:
+            with self._tmdb_cache_lock:
+                hit = self._tmdb_variety_cache.get(int(tmdb_id))
+                if hit is not None and time.monotonic() < hit[0] and int(tmdb_id) in self._tmdb_variety_confirmed:
+                    return hit[1] is False
+        return False
+
+    def _get_expected_season_episodes_no_io(
+        self,
+        tmdb_id: Optional[int],
+        season: Optional[int],
+        *,
+        mediainfo: Any = None,
+        hint_text: str = "",
+    ) -> Optional[int]:
+        """零同步网络 IO 获取目标季 TMDB 总集数（跳过自定义剧集组、连载中最新季及多季未知季号）。"""
+        if mediainfo is not None and _field_of(mediainfo, "episode_group"):
+            return None
+        eff_season = season if (season is not None and int(season) > 0) else _infer_single_season_from_text(hint_text)
+        mi_counts = _extract_season_counts_from_mediainfo(mediainfo)
+        if mi_counts:
+            if eff_season is not None:
+                if _is_ongoing_latest_season(mediainfo, eff_season, mi_counts):
+                    return None
+                return mi_counts.get(int(eff_season))
+            if len(mi_counts) == 1:
+                only_s, only_cnt = next(iter(mi_counts.items()))
+                if _is_ongoing_latest_season(mediainfo, only_s, mi_counts):
+                    return None
+                return only_cnt
+            return None
+        if tmdb_id is None:
+            return None
+        with self._tmdb_cache_lock:
+            hit = self._tmdb_seasons_cache.get(int(tmdb_id))
+            if hit is not None and time.monotonic() < hit[0]:
+                reg = {s_info.season_number: int(s_info.episode_count) for s_info in hit[1] if s_info.season_number > 0 and s_info.episode_count > 0}
+                if not reg:
+                    return None
+                if eff_season is not None:
+                    if _is_ongoing_latest_season(mediainfo, eff_season, reg):
+                        return None
+                    return reg.get(int(eff_season))
+                if len(reg) == 1:
+                    only_s, only_cnt = next(iter(reg.items()))
+                    if _is_ongoing_latest_season(mediainfo, only_s, reg):
+                        return None
+                    return only_cnt
+        return None
+
+    def _get_expected_season_episodes_cached(
+        self,
+        tmdb_id: Optional[int],
+        season: Optional[int],
+        *,
+        mediainfo: Any = None,
+        hint_text: str = "",
+    ) -> Optional[int]:
+        """获取目标季 TMDB 总集数（跳过自定义剧集组与连载中最新季；优先 MediaInfo / 缓存，再走 TMDB 季查询）。"""
+        if mediainfo is not None and _field_of(mediainfo, "episode_group"):
+            return None
+        fast = self._get_expected_season_episodes_no_io(tmdb_id, season, mediainfo=mediainfo, hint_text=hint_text)
+        if fast is not None:
+            return fast
+        if tmdb_id is None:
+            return None
+        eff_season = season if (season is not None and int(season) > 0) else _infer_single_season_from_text(hint_text)
+        seasons = self._get_tmdb_seasons_cached(int(tmdb_id))
+        reg = {s_info.season_number: int(s_info.episode_count) for s_info in seasons if s_info.season_number > 0 and s_info.episode_count > 0}
+        if not reg:
+            return None
+        if eff_season is not None:
+            if _is_ongoing_latest_season(mediainfo, eff_season, reg):
+                return None
+            return reg.get(int(eff_season))
+        if len(reg) == 1:
+            only_s, only_cnt = next(iter(reg.items()))
+            if _is_ongoing_latest_season(mediainfo, only_s, reg):
+                return None
+            return only_cnt
+        return None
+
     @_register_optional_event(_EVENT_RESOURCE_SELECTION)
     def handle_resource_selection(self, event: Event) -> None:
         """
         订阅/搜索候选选择阶段同步钩子（零同步网络 IO）：
-          1. 采样所有综艺候选种子标题/副标题供闭环自强化学习；
-          2. 仅对自动订阅来源（origin 以 subscribe 开头）且为单集候选时，提前滤除主标题明确命中的不可刮削综艺非正片；
+          1. 普通剧集自动订阅：提前滤除疑似半集重剪版/集数显著超标的整季合集，让宿主自动回退选原版；
+          2. 综艺：采样候选标题/副标题供闭环自强化学习，并在自动订阅单集场景下提前滤除不可刮削非正片；
              多集/整季合集包延后交给 ResourceSubmit（按内部 file_list）与 TransferIntercept 精准处理；
              保留上游插件已经写入的 updated_contexts，绝不覆盖清空。
         """
         cfg = self._snapshot_config()
-        if not cfg.enabled or (not cfg.enable_variety_guard and not cfg.enable_variety_learning) or self._stop_event.is_set():
+        if (
+            not cfg.enabled
+            or (not cfg.enable_variety_guard and not cfg.enable_variety_learning and not cfg.enable_download_guard)
+            or self._stop_event.is_set()
+        ):
             return
         if not event or not event.event_data:
             return
@@ -4078,21 +4191,48 @@ class LibraryGuard(_PluginBase):
                     "media_id": _field_of(media_info, "media_id"),
                 }
             )
-            if not self._is_variety_fast_no_io(tid, mediainfo=media_info):
-                kept.append(ctx)
-                continue
-
             t_title = str(_field_of(torrent_info, "title") or _field_of(meta_info, "org_string") or "").strip()
             t_sub = str(_field_of(torrent_info, "description") or _field_of(meta_info, "subtitle") or "").strip()
             m_title = str(_field_of(media_info, "title") or _field_of(meta_info, "name") or "").strip()
+            meta_season = parse_season_number(_field_of(meta_info, "begin_season"))
+            meta_end_season = parse_season_number(_field_of(meta_info, "end_season"))
+            meta_ep = _safe_int(_field_of(meta_info, "begin_episode"), 0, 0, 9999) or None
+            meta_ep2 = _safe_int(_field_of(meta_info, "end_episode"), 0, 0, 9999) or None
+
+            if not self._is_variety_fast_no_io(tid, mediainfo=media_info):
+                if cfg.enable_download_guard and is_auto_subscribe and self._is_confirmed_non_variety_no_io(tid, mediainfo=media_info):
+                    expected_eps = self._get_expected_season_episodes_no_io(
+                        tid,
+                        meta_season,
+                        mediainfo=media_info,
+                        hint_text=f"{t_title} {t_sub}",
+                    )
+                    recut_hit = evaluate_recut_pack_selection(
+                        torrent_title=t_title,
+                        torrent_subtitle=t_sub,
+                        meta_season=meta_season,
+                        meta_end_season=meta_end_season,
+                        meta_ep=meta_ep,
+                        meta_ep2=meta_ep2,
+                        expected_episodes=expected_eps,
+                        is_variety=False,
+                    )
+                    if recut_hit is not None:
+                        filtered_any = True
+                        logger.info(f"[LibraryGuard] 选种过滤（{m_title or t_title}）：{recut_hit[2]} | 种子={t_title}")
+                        continue
+                kept.append(ctx)
+                continue
+
+            if not cfg.enable_variety_guard and not cfg.enable_variety_learning:
+                kept.append(ctx)
+                continue
+
             show_titles = [
                 str(t).strip()
                 for t in (m_title, _field_of(media_info, "original_title"), _field_of(media_info, "en_title"))
                 if str(t or "").strip()
             ]
-            meta_season = parse_season_number(_field_of(meta_info, "begin_season"))
-            meta_ep = _safe_int(_field_of(meta_info, "begin_episode"), 0, 0, 9999) or None
-            meta_ep2 = _safe_int(_field_of(meta_info, "end_episode"), 0, 0, 9999) or None
             extra_tag = classify_variety_extra_tag(
                 t_title,
                 show_titles=show_titles,
@@ -4156,12 +4296,15 @@ class LibraryGuard(_PluginBase):
     def handle_resource_submit(self, event: Event) -> None:
         """
         种子解析完成后、提交下载器前的同步钩子（含真实内部 file_list）：
-          1. 采集种子内真实视频文件名供闭环自学习；
-          2. 对非用户手选的自动综艺任务：若种子内 100% 视频文件均为不可刮削非正片则直接取消提交；
-             若为混合整季包（同时含正片与非正片）则放行，由整理前 TransferIntercept 逐文件精准处理。
+          1. 普通剧集非手选任务：按种子真实内部视频文件数核对 TMDB 季总集数，拦截半集重剪版/集数超标合集；
+          2. 综艺：采集内部视频文件名供闭环自学习，并对 100% 为不可刮削非正片的单种直接取消提交。
         """
         cfg = self._snapshot_config()
-        if not cfg.enabled or (not cfg.enable_variety_guard and not cfg.enable_variety_learning) or self._stop_event.is_set():
+        if (
+            not cfg.enabled
+            or (not cfg.enable_variety_guard and not cfg.enable_variety_learning and not cfg.enable_download_guard)
+            or self._stop_event.is_set()
+        ):
             return
         if not event or not event.event_data:
             return
@@ -4183,20 +4326,82 @@ class LibraryGuard(_PluginBase):
             }
         )
         cat = str((_field_of(data, "options") or {}).get("media_category") or "").strip() if isinstance(_field_of(data, "options"), dict) else ""
-        if not self._is_variety_fast_no_io(tid, mediainfo=media_info, category=cat):
-            return
-
         t_title = str(_field_of(torrent_info, "title") or _field_of(data, "folder_name") or _field_of(meta_info, "org_string") or "").strip()
         t_sub = str(_field_of(torrent_info, "description") or _field_of(meta_info, "subtitle") or "").strip()
         m_title = str(_field_of(media_info, "title") or _field_of(meta_info, "name") or "").strip()
+        meta_season = parse_season_number(_field_of(meta_info, "begin_season"))
+        meta_end_season = parse_season_number(_field_of(meta_info, "end_season"))
+        raw_files = list(_field_of(data, "file_list") or ())
+        video_files = [str(f) for f in raw_files if is_video_filename(str(f))]
+        user_specified = bool(_field_of(data, "user_specified"))
+
+        is_var = self._is_variety_fast_no_io(tid, mediainfo=media_info, category=cat)
+        if not is_var and tid is not None:
+            is_var = self._is_variety_tmdb_cached(tid, mediainfo=media_info, category=cat)
+
+        if not is_var:
+            # 若无法确认非综艺（例如既无 genre_ids 又无 tmdb_id），保守放行
+            can_confirm_drama = self._is_confirmed_non_variety_no_io(tid, mediainfo=media_info, category=cat)
+            if (
+                cfg.enable_download_guard
+                and not user_specified
+                and can_confirm_drama
+                and raw_files
+                and (meta_season is None or meta_season > 0)
+            ):
+                recut_hit = evaluate_recut_pack_submit(
+                    file_list=raw_files,
+                    meta_season=meta_season,
+                    meta_end_season=meta_end_season,
+                    expected_episodes_resolver=lambda s_num: self._get_expected_season_episodes_cached(
+                        tid, s_num, mediainfo=media_info, hint_text=f"{t_title} {t_sub}"
+                    ),
+                    torrent_title=t_title,
+                    torrent_subtitle=t_sub,
+                    is_variety=False,
+                )
+                if recut_hit is not None:
+                    observed_cnt, exp_cnt, reason = recut_hit
+                    data.cancel = True
+                    data.source = self.__class__.__name__
+                    data.reason = reason
+                    logger.warning(f"[LibraryGuard] 阻止提交疑似重剪版（{m_title or t_title}）：{reason}")
+
+                    dedup_key = f"rs_recut:{tid}:{meta_season}:{_short_id(t_title or str(raw_files[0]))}"
+                    if self._claim_intercept_dedup(dedup_key):
+                        rec_id = _short_id(f"{dedup_key}:{_now_ts()}")
+                        rec = {
+                            "id": rec_id,
+                            "time": _now_str(),
+                            "kind": "resource_submit_guard",
+                            "title": m_title or t_title,
+                            "tmdb_id": tid,
+                            "src_path": t_title or str(raw_files[0]),
+                            "meta_season": meta_season,
+                            "reason_code": "recut_episode_overflow",
+                            "reason": reason,
+                            "heal_status": "blocked",
+                            "status": "blocked",
+                        }
+                        with self._data_lock:
+                            items = [x for x in self._load_list_data("intercepted_transfers") if x.get("id") != rec_id]
+                            items.insert(0, rec)
+                            self.save_data("intercepted_transfers", items[:_MAX_INTERCEPTED_RECORDS])
+                        if cfg.notify:
+                            self._send_notify(
+                                f"媒体库守护：已拦截疑似重剪版《{m_title or t_title}》",
+                                f"种子：{t_title or '-'}\n原因：{reason}\n（实测 {observed_cnt} 集 vs TMDB {exp_cnt} 集，已自动跳过，等待其他合规版本）",
+                            )
+            return
+
+        if not cfg.enable_variety_guard and not cfg.enable_variety_learning:
+            return
+
         show_titles = [
             str(t).strip()
             for t in (m_title, _field_of(media_info, "original_title"), _field_of(media_info, "en_title"))
             if str(t or "").strip()
         ]
-        meta_season = parse_season_number(_field_of(meta_info, "begin_season"))
-        raw_files = list(_field_of(data, "file_list") or ())
-        video_files = [str(f) for f in raw_files if is_video_filename(str(f))]
         learned_tokens = self._get_active_learned_tokens()
 
         if cfg.enable_variety_learning and (t_title or video_files):
@@ -4217,7 +4422,6 @@ class LibraryGuard(_PluginBase):
             ]
             self._submit_bg_task(f"vobs_sub:{_short_id(t_title)}", lambda: self._record_variety_observations_batch(obs))
 
-        user_specified = bool(_field_of(data, "user_specified"))
         if not cfg.enable_variety_guard or user_specified or not video_files or (meta_season is not None and meta_season <= 0):
             return
 

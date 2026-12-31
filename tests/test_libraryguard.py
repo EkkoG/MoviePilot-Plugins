@@ -6832,3 +6832,314 @@ def test_unblock_multi_canonical_resolution_and_effect_relaxation():
     assert "clear_fields" in sys_p
 
 
+def test_v264_recut_episode_overflow_rules_and_hooks():
+    """v2.6.4: 拦截 myTVSUPER 等半集重剪版合集，同时不误伤真港剧、单集、多季合集、跨季连编、花絮与手选任务。"""
+    # 1) 纯规则：康熙2 myTVSUPER（全49集 vs TMDB 30集）在选种与提交双阶段均精准拦截
+    sel_hit = guard_rules.evaluate_recut_pack_selection(
+        torrent_title="Kangxi Incognito Travel 1999 S02 Complete 1080p myTVSUPER WEB-DL H265 AAC 2Audios-UBWEB",
+        torrent_subtitle="康熙微服私访记2/康熙微服私访记 第二部 | 全49集 | 导演: 张国立",
+        meta_season=2,
+        meta_end_season=None,
+        meta_ep=None,
+        meta_ep2=None,
+        expected_episodes=30,
+        is_variety=False,
+    )
+    assert sel_hit is not None
+    assert sel_hit[0] == 49 and sel_hit[1] == 30
+
+    # 2) 真 TVB 港剧 myTVSUPER（全26集 == TMDB 26集）放行，不误伤港剧
+    assert guard_rules.evaluate_recut_pack_selection(
+        torrent_title="The Queen of News 2023 S01 Complete 1080p myTVSUPER WEB-DL H265-UBWEB",
+        torrent_subtitle="新闻女王 | 全26集 | 粤语中字",
+        meta_season=1,
+        meta_end_season=None,
+        meta_ep=None,
+        meta_ep2=None,
+        expected_episodes=26,
+        is_variety=False,
+    ) is None
+
+    # 3) 新剧单集副标题写「全40集」但 TMDB 暂仅录入 12 集 -> 单集绝不误伤
+    assert guard_rules.evaluate_recut_pack_selection(
+        torrent_title="New.Drama.2026.S01E01.2160p.WEB-DL.H265-GRP",
+        torrent_subtitle="某新剧 | 第01集 | 全40集",
+        meta_season=1,
+        meta_end_season=None,
+        meta_ep=1,
+        meta_ep2=1,
+        expected_episodes=12,
+        is_variety=False,
+    ) is None
+    assert guard_rules.evaluate_recut_pack_selection(
+        torrent_title="New.Drama.2026.2160p.WEB-DL.H265-GRP",
+        torrent_subtitle="某新剧 | 更新至第05集 | 全40集",
+        meta_season=1,
+        meta_end_season=None,
+        meta_ep=None,
+        meta_ep2=None,
+        expected_episodes=12,
+        is_variety=False,
+    ) is None
+
+    # 4) 多季合集包（S01-S05 全150集）与跨季连续编号半季番（E25-E48 共 24 集）均放行
+    assert guard_rules.evaluate_recut_pack_selection(
+        torrent_title="Kangxi.Incognito.Travel.S01-S05.Complete.1080p.WEB-DL-GRP",
+        torrent_subtitle="康熙微服私访记 第1-5季 全150集",
+        meta_season=1,
+        meta_end_season=5,
+        meta_ep=None,
+        meta_ep2=None,
+        expected_episodes=30,
+        is_variety=False,
+    ) is None
+    assert guard_rules.evaluate_recut_pack_selection(
+        torrent_title="Anime.Show.S02.E25-E48.1080p.WEB-DL-GRP",
+        torrent_subtitle="某番剧 第二季 25-48集",
+        meta_season=2,
+        meta_end_season=None,
+        meta_ep=25,
+        meta_ep2=48,
+        expected_episodes=24,
+        is_variety=False,
+    ) is None
+
+    # 5) ResourceSubmit 文件清单校验：标题未标全49集，靠真实 49 个视频文件精准拦截
+    files_49 = [f"Kangxi/Kangxi.1999.S02E{i:02d}.1080p.myTVSUPER.mkv" for i in range(1, 50)]
+    sub_hit = guard_rules.evaluate_recut_pack_submit(
+        file_list=files_49,
+        meta_season=2,
+        meta_end_season=None,
+        expected_episodes=30,
+        is_variety=False,
+    )
+    assert sub_hit is not None
+    assert sub_hit[0] == 49 and sub_hit[1] == 30
+
+    # 6) 含 S00 / 花絮 / PV 附件的正常 30 集合集放行；多季文件清单放行；跨季连编 E25-E48 (24文件) 放行
+    files_30_plus_extras = [f"Show.S02E{i:02d}.mkv" for i in range(1, 31)] + [
+        "Show.S00E01.mkv",
+        "Extras/SP01_making.mkv",
+        "Show.花絮01.mkv",
+        "Show.预告02.mkv",
+        "Show.PV01.mkv",
+        "Show.trailer.mp4",
+    ]
+    assert guard_rules.evaluate_recut_pack_submit(
+        file_list=files_30_plus_extras,
+        meta_season=2,
+        meta_end_season=None,
+        expected_episodes=30,
+        is_variety=False,
+    ) is None
+
+    files_multi_season = [f"Show.S01E{i:02d}.mkv" for i in range(1, 31)] + [f"Show.S02E{i:02d}.mkv" for i in range(1, 31)]
+    assert guard_rules.evaluate_recut_pack_submit(
+        file_list=files_multi_season,
+        meta_season=1,
+        meta_end_season=None,
+        expected_episodes=30,
+        is_variety=False,
+    ) is None
+
+    files_cour2 = [f"Anime.S02E{i:02d}.mkv" for i in range(25, 49)]
+    assert guard_rules.evaluate_recut_pack_submit(
+        file_list=files_cour2,
+        meta_season=2,
+        meta_end_season=None,
+        expected_episodes=24,
+        is_variety=False,
+    ) is None
+
+    # 7) 端到端钩子验证：ResourceSelection 过滤掉 49 集重剪版，保留 30 集原版；手动来源放行
+    _mod, PluginCls, FakeEvent, _FakeMSH = _load_plugin_class()
+    plugin = PluginCls()
+    plugin.init_plugin({"enabled": True, "enable_download_guard": True, "enable_variety_guard": False, "notify": True})
+
+    media_kangxi = SimpleNamespace(
+        type="电视剧",
+        tmdb_id=91066,
+        title="康熙微服私访记",
+        genre_ids=[18, 35],
+        seasons={1: list(range(1, 31)), 2: list(range(1, 31))},
+    )
+    ctx_recut = SimpleNamespace(
+        media_info=media_kangxi,
+        meta_info=SimpleNamespace(type="电视剧", name="康熙微服私访记", begin_season=2, end_season=None, begin_episode=None, end_episode=None),
+        torrent_info=SimpleNamespace(
+            title="Kangxi Incognito Travel 1999 S02 Complete 1080p myTVSUPER WEB-DL H265 AAC 2Audios-UBWEB",
+            description="康熙微服私访记2 | 全49集 | 国粤双语",
+        ),
+    )
+    ctx_orig = SimpleNamespace(
+        media_info=media_kangxi,
+        meta_info=SimpleNamespace(type="电视剧", name="康熙微服私访记", begin_season=2, end_season=None, begin_episode=None, end_episode=None),
+        torrent_info=SimpleNamespace(
+            title="Kangxi wei fu si fang ji 1999 S02 WEB-DL 1080p H.265 AAC 2.0-ZmWeb",
+            description="康熙微服私访记2 全30集",
+        ),
+    )
+
+    ev_sel = SimpleNamespace(origin="Subscribe", contexts=[ctx_recut, ctx_orig], updated=False, updated_contexts=None, source=None)
+    plugin.handle_resource_selection(FakeEvent(ev_sel))
+    assert ev_sel.updated is True
+    assert ev_sel.updated_contexts == [ctx_orig]
+
+    # 手动搜索来源不拦截
+    ev_sel_manual = SimpleNamespace(origin="Search", contexts=[ctx_recut], updated=False, updated_contexts=None, source=None)
+    plugin.handle_resource_selection(FakeEvent(ev_sel_manual))
+    assert ev_sel_manual.updated is False
+
+    # 8) 端到端 ResourceSubmit：标题不含全49集，靠 file_list 取消提交 + 记录拦截 + 发通知；user_specified=True 放行
+    ctx_recut_silent = SimpleNamespace(
+        media_info=media_kangxi,
+        meta_info=SimpleNamespace(type="电视剧", name="康熙微服私访记", begin_season=2, end_season=None, begin_episode=None, end_episode=None),
+        torrent_info=SimpleNamespace(
+            title="Kangxi.Incognito.Travel.1999.S02.Complete.1080p.myTVSUPER-UBWEB",
+            description="康熙微服私访记2 国粤双语",
+        ),
+    )
+    ev_sub = SimpleNamespace(
+        context=ctx_recut_silent,
+        file_list=files_49,
+        user_specified=False,
+        cancel=False,
+        source=None,
+        reason=None,
+        options={},
+    )
+    with patch.object(plugin, "_send_notify") as mock_notify:
+        plugin.handle_resource_submit(FakeEvent(ev_sub))
+        assert ev_sub.cancel is True
+        assert "49" in (ev_sub.reason or "") and "30" in (ev_sub.reason or "")
+        mock_notify.assert_called_once()
+    recs = plugin.get_data("intercepted_transfers") or []
+    assert any(r.get("reason_code") == "recut_episode_overflow" for r in recs)
+
+    ev_sub_manual = SimpleNamespace(
+        context=ctx_recut_silent,
+        file_list=files_49,
+        user_specified=True,
+        cancel=False,
+        source=None,
+        reason=None,
+        options={},
+    )
+    plugin.handle_resource_submit(FakeEvent(ev_sub_manual))
+    assert ev_sub_manual.cancel is False
+
+    # 9) 冷审查全量回归验证（Findings 1~7）
+    # 9a) 外层多季目录 + 内层单季目录 / 中文季目录（第一季/第二季）均识别为多季包不误杀
+    nested_multi = [f"Show.S01-S03/S01/{i:02d}.mkv" for i in range(1, 31)] + [f"Show.S01-S03/S02/{i:02d}.mkv" for i in range(31, 61)]
+    assert guard_rules.evaluate_recut_pack_submit(file_list=nested_multi, meta_season=1, meta_end_season=None, expected_episodes=30) is None
+
+    cn_multi = [f"Show/第一季/E{i:02d}.mkv" for i in range(1, 31)] + [f"Show/第二季/E{i:02d}.mkv" for i in range(31, 61)]
+    assert guard_rules.evaluate_recut_pack_submit(
+        file_list=cn_multi,
+        meta_season=1,
+        meta_end_season=None,
+        expected_episodes=30,
+        torrent_title="Show 第1-2季 全60集",
+    ) is None
+
+    # 9b) 根级 Extras/Bonus/SPs 与嵌套 Show.S01/S00/13.mkv 均排除不计入正片
+    files_root_extras = [f"Show.S01E{i:02d}.mkv" for i in range(1, 13)] + [
+        "Extras/13.mkv",
+        "Bonus/14.mkv",
+        "Specials/15.mkv",
+        "Show/SPs/16.mkv",
+        "Show.S01/S00/17.mkv",
+        "Show.S01/Season 0/18.mkv",
+    ]
+    assert guard_rules.evaluate_recut_pack_submit(file_list=files_root_extras, meta_season=1, meta_end_season=None, expected_episodes=12) is None
+
+    # 9c) 非 S02 格式重剪文件名（含前置年份、短横线无空格、EP.01、纯点分数字）均可精准拦截
+    for sample_list in (
+        [f"[1999] Kangxi - {i:02d}.mkv" for i in range(1, 50)],
+        [f"康熙微服私访记2-{i:02d}.mkv" for i in range(1, 50)],
+        [f"Kangxi.Incognito.Travel.1999.EP.{i:02d}.myTVSUPER.mkv" for i in range(1, 50)],
+        [f"Kangxi.1999.{i:02d}.1080p.myTVSUPER.mkv" for i in range(1, 50)],
+    ):
+        hit = guard_rules.evaluate_recut_pack_submit(file_list=sample_list, meta_season=2, meta_end_season=None, expected_episodes=30)
+        assert hit is not None and hit[0] == 49, f"Expected 49-ep recut hit for {sample_list[0]}"
+
+    # 9d) 部分更新副标题（更至05集/第01-05集）、英文全系列、25至48集完结、含特典共18集均不误杀
+    assert guard_rules.evaluate_recut_pack_selection(
+        torrent_title="New.Drama.2026.2160p-GRP",
+        torrent_subtitle="某新剧 | 更至05集 | 全40集",
+        meta_season=1, meta_end_season=None, meta_ep=None, meta_ep2=None, expected_episodes=12,
+    ) is None
+    assert guard_rules.evaluate_recut_pack_selection(
+        torrent_title="New.Drama.2026.2160p-GRP",
+        torrent_subtitle="某新剧 | 第01-05集 | 全40集",
+        meta_season=1, meta_end_season=None, meta_ep=None, meta_ep2=None, expected_episodes=12,
+    ) is None
+    assert guard_rules.evaluate_recut_pack_selection(
+        torrent_title="Breaking.Bad.The.Complete.Series.1080p.BluRay",
+        torrent_subtitle="绝命毒师 全62集",
+        meta_season=1, meta_end_season=None, meta_ep=None, meta_ep2=None, expected_episodes=7,
+    ) is None
+    assert guard_rules.evaluate_recut_pack_selection(
+        torrent_title="Anime.Show.S02.1080p-GRP",
+        torrent_subtitle="某番剧 第二季 25至48集完结",
+        meta_season=2, meta_end_season=None, meta_ep=None, meta_ep2=None, expected_episodes=24,
+    ) is None
+    assert guard_rules.evaluate_recut_pack_selection(
+        torrent_title="Drama.S02.Complete.1080p-GRP",
+        torrent_subtitle="某剧 第二季 全12集 (含特典共18集)",
+        meta_season=2, meta_end_season=None, meta_ep=None, meta_ep2=None, expected_episodes=12,
+    ) is None
+
+    # 9e) 含 S02E01-49（无第二个E）在 meta_ep=None 时仍通过区间检测拦截
+    hit_range = guard_rules.evaluate_recut_pack_selection(
+        torrent_title="Kangxi.S02E01-49.1080p.myTVSUPER",
+        torrent_subtitle="康熙2 全49集",
+        meta_season=2, meta_end_season=None, meta_ep=None, meta_ep2=None, expected_episodes=30,
+    )
+    assert hit_range is not None and hit_range[0] == 49
+
+    # 9f) 自定义剧集组、连载中最新季、冷缓存空 genre_ids 综艺、多季未知季号均保守放行
+    media_eg = SimpleNamespace(type="电视剧", tmdb_id=91066, title="剧集组测试", genre_ids=[18], episode_group="abc", seasons={1: list(range(1, 13))})
+    assert plugin._get_expected_season_episodes_no_io(91066, 1, mediainfo=media_eg) is None
+
+    media_ongoing = SimpleNamespace(type="电视剧", tmdb_id=91067, title="连载新剧", status="Returning Series", genre_ids=[18], seasons={1: list(range(1, 13))})
+    assert plugin._get_expected_season_episodes_no_io(91067, 1, mediainfo=media_ongoing) is None
+    # 但连载剧已完结的旧季（S01 < S02）仍受保护
+    media_ongoing_s2 = SimpleNamespace(type="电视剧", tmdb_id=91068, title="多季连载", status="Returning Series", genre_ids=[18], seasons={1: list(range(1, 31)), 2: list(range(1, 13))})
+    assert plugin._get_expected_season_episodes_no_io(91068, 1, mediainfo=media_ongoing_s2) == 30
+    assert plugin._get_expected_season_episodes_no_io(91068, 2, mediainfo=media_ongoing_s2) is None
+
+    # 多季剧 meta_season=None 且标题未指明季号时，不错误回退 S01
+    media_multi_diff = SimpleNamespace(type="电视剧", tmdb_id=91069, title="多季不同长", genre_ids=[18], seasons={1: list(range(1, 13)), 2: list(range(1, 25))})
+    assert plugin._get_expected_season_episodes_no_io(91069, None, mediainfo=media_multi_diff, hint_text="MultiShow Complete") is None
+
+    # 冷缓存空 genre_ids 综艺在 ResourceSelection 保守放行，不误杀
+    media_cold_var = SimpleNamespace(type="电视剧", tmdb_id=88888, title="未知综艺", genre_ids=[], seasons={1: list(range(1, 13))})
+    ctx_cold_var = SimpleNamespace(
+        media_info=media_cold_var,
+        meta_info=SimpleNamespace(type="电视剧", name="未知综艺", begin_season=1, end_season=None, begin_episode=None, end_episode=None),
+        torrent_info=SimpleNamespace(title="Variety.S01.Complete.1080p", description="某综艺 全24集"),
+    )
+    ev_cold = SimpleNamespace(origin="Subscribe", contexts=[ctx_cold_var], updated=False, updated_contexts=None, source=None)
+    plugin.handle_resource_selection(FakeEvent(ev_cold))
+    assert ev_cold.updated is False
+
+    # ResourceSubmit 阶段：冷缓存空 genre_ids 但 TMDB 实测为综艺时，走综艺分支（不误触发剧集重剪拦截）
+    ev_sub_var = SimpleNamespace(
+        context=ctx_cold_var,
+        file_list=[f"Variety.S01E{i:02d}.纯享版.mkv" for i in range(1, 25)],
+        user_specified=False,
+        cancel=False,
+        source=None,
+        reason=None,
+        options={},
+    )
+    plugin.init_plugin({"enabled": True, "enable_download_guard": True, "enable_variety_guard": True, "notify": False})
+    with patch.object(plugin, "_fetch_tmdb_tv_info", return_value={"genres": [{"id": 10764, "name": "Reality"}]}):
+        plugin.handle_resource_submit(FakeEvent(ev_sub_var))
+        assert ev_sub_var.cancel is True
+        assert "综艺非正片" in (ev_sub_var.reason or "")
+
+
+
+
