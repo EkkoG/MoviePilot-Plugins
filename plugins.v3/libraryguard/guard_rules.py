@@ -4816,3 +4816,212 @@ def evaluate_sp_as_main_submit(
     s_label = f"S{int(meta_season):02d}" if meta_season else "正片季"
     reason = f"种子内全部 {len(video_files)} 个视频文件均为特别篇/番外/非正片（{uniq}），已阻止误入 {s_label} 正片下载"
     return uniq, reason
+
+
+def resolve_equivalent_storage_keys(
+    storage: Optional[str],
+    *,
+    storage_configs: Optional[Sequence[Any]] = None,
+    host_aliases: Optional[Dict[str, str]] = None,
+) -> List[str]:
+    """
+    解析同一存储的等价键列表（保序去重，保留原始大小写）：
+      - 仅当某存储类型唯一绑定到该实例（或宿主官方 StorageHelper 将该类型映射到该主实例）时，
+        才建立 `instance_id` ↔ `type` 的双向等价关系；
+      - 多实例同类型（如 storage-a / storage-b 同为 u115，或 local + storage-local2）时，
+        非主实例绝不映射到共享类型名，防止跨实例误匹配；
+      - 绝不跨存储类型映射（如 local 绝不匹配 u115）。
+    """
+    raw = str(storage or "").strip()
+    if not raw:
+        return []
+    out: List[str] = [raw]
+    seen_lower: Set[str] = {raw.lower()}
+
+    def _add(val: Any) -> None:
+        s = str(val or "").strip()
+        if s and s.lower() not in seen_lower:
+            seen_lower.add(s.lower())
+            out.append(s)
+
+    raw_l = raw.lower()
+    # 1) 宿主 StorageHelper 官方 type -> primary_instance_id 映射（作为权威主实例绑定）
+    host_type_to_id: Dict[str, str] = {}
+    if isinstance(host_aliases, dict):
+        for ref_k, inst_id in host_aliases.items():
+            rk = str(ref_k or "").strip()
+            ik = str(inst_id or "").strip()
+            if not rk or not ik or rk.lower() == ik.lower():
+                continue
+            host_type_to_id[rk.lower()] = ik
+            if raw_l == ik.lower():
+                _add(rk)
+            elif raw_l == rk.lower():
+                _add(ik)
+
+    # 2) SystemConfigKey.Storages 配置表 [{id, type, ...}]（双向均严格校验单实例且不与 host_aliases 冲突）
+    type_to_ids: Dict[str, List[str]] = {}
+    type_to_seen: Dict[str, Set[str]] = {}
+    id_to_type: Dict[str, str] = {}
+    for item in storage_configs or ():
+        if isinstance(item, dict):
+            sid = str(item.get("id") or "").strip()
+            stype = str(item.get("type") or "").strip()
+        else:
+            sid = str(getattr(item, "id", None) or "").strip()
+            stype = str(getattr(item, "type", None) or "").strip()
+        if sid and stype:
+            st_l = stype.lower()
+            id_to_type[sid.lower()] = stype
+            seen_ids = type_to_seen.setdefault(st_l, set())
+            if sid.lower() not in seen_ids:
+                seen_ids.add(sid.lower())
+                type_to_ids.setdefault(st_l, []).append(sid)
+
+    if raw_l in id_to_type:
+        stype = id_to_type[raw_l]
+        st_l = stype.lower()
+        bound_primary = host_type_to_id.get(st_l)
+        if bound_primary is not None:
+            if bound_primary.lower() == raw_l:
+                _add(stype)
+        elif len(type_to_ids.get(st_l, [])) == 1:
+            _add(stype)
+    elif raw_l in type_to_ids:
+        if raw_l not in host_type_to_id:
+            ids = type_to_ids[raw_l]
+            if len(ids) == 1:
+                _add(ids[0])
+
+    return out
+
+
+def compute_episode_priority_floor(
+    episode_priority: Any,
+    *,
+    total_episode: Optional[int] = None,
+    start_episode: Optional[int] = None,
+) -> Optional[int]:
+    """
+    计算剧集目标集范围内单集优先级的最低门槛（只读，不修改订阅表）：
+      - 仅当 episode_priority 完整覆盖 [start..total] 且每一集优先级均 > 0 时返回最小值；
+      - 任意目标集缺失或优先级 <= 0 时返回 None（保守放行）。
+    """
+    if isinstance(total_episode, bool) or isinstance(start_episode, bool):
+        return None
+    try:
+        tot = int(total_episode or 0)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if tot <= 0 or tot > 5000:
+        return None
+    try:
+        start = int(start_episode or 1)
+    except (TypeError, ValueError, OverflowError):
+        start = 1
+    if start <= 0:
+        start = 1
+    if start > tot:
+        return None
+
+    raw_map = episode_priority
+    if isinstance(raw_map, str):
+        raw_str = raw_map.strip()
+        if not raw_str:
+            return None
+        try:
+            raw_map = json.loads(raw_str)
+        except Exception:
+            return None
+    if not isinstance(raw_map, dict) or not raw_map:
+        return None
+
+    norm: Dict[int, int] = {}
+    for k, v in raw_map.items():
+        if isinstance(v, bool) or v is None:
+            continue
+        try:
+            ep = int(str(k).strip())
+            pri = int(v)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if ep > 0 and pri > 0:
+            norm[ep] = max(norm.get(ep, 0), pri)
+
+    floor: Optional[int] = None
+    for ep in range(start, tot + 1):
+        pri = norm.get(ep)
+        if pri is None or pri <= 0:
+            return None
+        if floor is None or pri < floor:
+            floor = pri
+    return floor
+
+
+def evaluate_full_pack_downgrade(
+    *,
+    candidate_priority: Optional[int],
+    episode_floor: Optional[int],
+    current_priority: Optional[int] = None,
+    meta_season: Optional[int] = None,
+    meta_end_season: Optional[int] = None,
+    meta_ep: Optional[int] = None,
+    meta_ep2: Optional[int] = None,
+    target_episodes_count: Optional[int] = None,
+    video_file_count: Optional[int] = None,
+    torrent_title: str = "",
+    torrent_subtitle: str = "",
+) -> Optional[Tuple[int, int, str]]:
+    """
+    全集洗版（best_version_full=1）只读防降级护栏：
+      - 仅作用于单季整季包（跳过单集、部分区间分集、S00、多季合集包与单文件非整季提交）；
+      - 取已有单集最低优先级 episode_floor 作为门槛；
+      - 候选整季包优先级 candidate_priority 严格低于 episode_floor 时拒绝，
+        同档或更高（>= episode_floor）放行交由主程序原生逻辑处理；
+      - 不修改订阅表 current_priority，零跨插件写冲突。
+    """
+    if episode_floor is None or episode_floor <= 0:
+        return None
+    if candidate_priority is None or isinstance(candidate_priority, bool):
+        return None
+    try:
+        cand_pri = int(candidate_priority)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if cand_pri <= 0:
+        return None
+    if meta_season is not None and meta_season <= 0:
+        return None
+    if meta_end_season is not None and meta_end_season > (meta_season if meta_season is not None else 1):
+        return None
+
+    combined = f"{torrent_title or ''} {torrent_subtitle or ''}".strip()
+    if combined and _RE_RECUT_MULTI_SEASON.search(combined):
+        return None
+
+    # 跳过单集或局部区间分集，仅拦截整季包
+    if meta_ep is not None:
+        if meta_ep2 is None or meta_ep2 <= meta_ep:
+            return None
+        if target_episodes_count is not None and target_episodes_count >= 2:
+            if (meta_ep2 - meta_ep + 1) < target_episodes_count:
+                return None
+    else:
+        if _RE_RECUT_PARTIAL_EP_MARKER.search(torrent_title or "") or _RE_RECUT_PARTIAL_EP_MARKER.search(torrent_subtitle or ""):
+            return None
+
+    # ResourceSubmit 阶段若已知种子内正片视频数明显少于目标全集数（如单集文件），放行
+    if video_file_count is not None and target_episodes_count is not None and target_episodes_count >= 2:
+        if video_file_count < target_episodes_count:
+            return None
+
+    if cand_pri >= episode_floor:
+        return None
+
+    s_label = f"S{int(meta_season):02d}" if meta_season else "当季"
+    cur_hint = f"（当前基线={current_priority}）" if current_priority is not None else ""
+    reason = (
+        f"全集洗版防降级：候选整季包优先级 {cand_pri} 低于 {s_label} 已有单集最低质量门槛（{episode_floor}）{cur_hint}，"
+        f"已跳过低画质整季包"
+    )
+    return cand_pri, episode_floor, reason

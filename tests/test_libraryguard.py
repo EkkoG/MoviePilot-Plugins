@@ -7537,6 +7537,262 @@ def test_v265_remake_year_and_sp_as_main_guards():
     ) is None
 
 
+def test_v266_storage_alias_overwrite_and_full_pack_floor():
+    """覆盖 v2.6.6 存储别名/失败记录遮挡覆写查找修复 + 全集洗版只读单集质量门槛护栏。"""
+    mod, PluginCls, FakeEvent, _FakeMSH = _load_plugin_class()
+    plugin = PluginCls()
+    plugin.init_plugin({"enabled": True, "enable_download_guard": True, "enable_overwrite_guard": True, "notify": False})
+
+    # 1) 存储等价键解析：单实例互转，多实例不串号，不同类型不混用
+    storages_single = [
+        {"id": "local", "type": "local"},
+        {"id": "storage-8e30", "type": "u115"},
+    ]
+    assert guard_rules.resolve_equivalent_storage_keys("storage-8e30", storage_configs=storages_single) == ["storage-8e30", "u115"]
+    assert guard_rules.resolve_equivalent_storage_keys("u115", storage_configs=storages_single) == ["u115", "storage-8e30"]
+    assert guard_rules.resolve_equivalent_storage_keys("local", storage_configs=storages_single) == ["local"]
+
+    storages_multi = [
+        {"id": "storage-a", "type": "u115"},
+        {"id": "storage-b", "type": "u115"},
+    ]
+    # 无 host_aliases 主绑定时，多实例同类型不互相映射到共享类型名
+    assert guard_rules.resolve_equivalent_storage_keys("storage-a", storage_configs=storages_multi) == ["storage-a"]
+    assert guard_rules.resolve_equivalent_storage_keys("storage-b", storage_configs=storages_multi) == ["storage-b"]
+    assert guard_rules.resolve_equivalent_storage_keys("u115", storage_configs=storages_multi) == ["u115"]
+    # 有 host_aliases 主绑定（u115 -> storage-a）时，仅主实例互转，副实例 storage-b 绝不匹配 u115
+    assert guard_rules.resolve_equivalent_storage_keys(
+        "storage-a", storage_configs=storages_multi, host_aliases={"u115": "storage-a"}
+    ) == ["storage-a", "u115"]
+    assert guard_rules.resolve_equivalent_storage_keys(
+        "storage-b", storage_configs=storages_multi, host_aliases={"u115": "storage-a"}
+    ) == ["storage-b"]
+    assert guard_rules.resolve_equivalent_storage_keys(
+        "u115", storage_configs=storages_multi, host_aliases={"u115": "storage-a"}
+    ) == ["u115", "storage-a"]
+
+    # 2) 复现《紫色大丽花》E07（旧记录 u115，新覆写 storage-8e30）与 E09（新失败记录遮挡旧成功 HDR 记录）
+    dest_e07 = "/vol1/media/serials/chinese/紫色大丽花 (2026)/Season 1/紫色大丽花 - S01E07 - 第7集.mkv"
+    dest_e09 = "/vol1/media/serials/chinese/紫色大丽花 (2026)/Season 1/紫色大丽花 - S01E09 - 第9集.mkv"
+    row_e07_hdr = SimpleNamespace(
+        id=22087, status=True, title="紫色大丽花", year="2026", type="电视剧",
+        media_source="themoviedb", media_id="297430", seasons="S01", episodes="E07",
+        dest_storage="u115", dest=dest_e07,
+        src="/vol1/downloads/紫色大丽花.Purple.Dahlia.S01E07.2026.2160p.YK.WEB-DL.H265.HDR.AAC-ADWeb.mkv",
+        date="2026-12-28 11:59:19",
+    )
+    row_e09_hdr = SimpleNamespace(
+        id=22924, status=True, title="紫色大丽花", year="2026", type="电视剧",
+        media_source="themoviedb", media_id="297430", seasons="S01", episodes="E09",
+        dest_storage="storage-8e30", dest=dest_e09,
+        src="/vol1/downloads/Purple.Dahlia.S01E09.2026.2160p.YK.WEB-DL.H.265.HDR.AAC2.0-HHWEB.mkv",
+        date="2026-12-30 11:57:48",
+    )
+    row_e09_fail = SimpleNamespace(
+        id=23105, status=False, title="紫色大丽花", year="2026", type="电视剧",
+        media_source="themoviedb", media_id="297430", seasons="S01", episodes="E09",
+        dest_storage="storage-8e30", dest=dest_e09,
+        src="/vol1/downloads/[紫色大丽花].Purple.Dahlia.2026.S01E09.2160p.WEB-DL.H265.10bit.AAC-UBWEB.mkv",
+        date="2026-12-31 15:21:15",
+    )
+
+    class _FakeTransferOper:
+        def get_by_dest(self, dest, storage=None):
+            if dest == dest_e07 and storage == "u115":
+                return row_e07_hdr
+            if dest == dest_e09 and storage == "storage-8e30":
+                return row_e09_fail  # 最新一条是失败记录，遮挡了 22924
+            return None
+
+        def get_by(self, **kwargs):
+            if kwargs.get("dest") == dest_e09:
+                return [row_e09_hdr, row_e09_fail]
+            return []
+
+    class _FakeSysCfg:
+        def get(self, key):
+            return storages_single
+
+    with (
+        patch.object(mod, "_get_transfer_history_oper", return_value=_FakeTransferOper()),
+        patch.object(mod, "_get_system_config_oper", return_value=_FakeSysCfg()),
+        patch.object(plugin, "_get_tmdb_seasons_cached", return_value=[]),
+        patch.object(plugin, "_is_variety_tmdb_cached", return_value=False),
+    ):
+        # E07: target_storage=storage-8e30 必须命中 dest_storage=u115 的 HDR 记录并拦截 SDR 降级
+        ev_e07 = SimpleNamespace(
+            overwrite=None, overwrite_mode="latest",
+            fileitem=SimpleNamespace(path="/vol1/downloads/[紫色大丽花].Purple.Dahlia.2026.S01E07.2160p.WEB-DL.H265.10bit.AAC-UBWEB.mkv"),
+            target_path=dest_e07, target_storage="storage-8e30",
+            source=None, reason=None,
+        )
+        plugin.handle_transfer_overwrite_check(FakeEvent(ev_e07))
+        assert ev_e07.overwrite is False and "HDR" in (ev_e07.reason or "")
+
+        # E09: 最新记录是失败记录，仍必须回溯到 22924 (HDR) 并拦截第二次 SDR 降级
+        ev_e09 = SimpleNamespace(
+            overwrite=None, overwrite_mode="latest",
+            fileitem=SimpleNamespace(path="/vol1/downloads/Another.SDR.S01E09.2160p.WEB-DL.H265.AAC-GRP.mkv"),
+            target_path=dest_e09, target_storage="storage-8e30",
+            source=None, reason=None,
+        )
+        plugin.handle_transfer_overwrite_check(FakeEvent(ev_e09))
+        assert ev_e09.overwrite is False and "HDR" in (ev_e09.reason or "")
+
+        # 不同存储（local）绝不跨存储误匹配 u115 记录
+        assert plugin._lookup_existing_transfer_by_dest(dest_e07, storage="local") is None
+
+    # 3) 单集质量最低门槛计算与评估
+    ep_all_95 = {str(i): 95 for i in range(1, 13)}
+    assert guard_rules.compute_episode_priority_floor(ep_all_95, total_episode=12) == 95
+    assert guard_rules.compute_episode_priority_floor(json.dumps({**ep_all_95, "12": 82}), total_episode=12) == 82
+    assert guard_rules.compute_episode_priority_floor({str(i): 95 for i in range(1, 12)}, total_episode=12) is None
+    assert guard_rules.compute_episode_priority_floor({**ep_all_95, "5": 0}, total_episode=12) is None
+    assert guard_rules.compute_episode_priority_floor({"10": 95, "11": 93, "12": 95}, total_episode=12, start_episode=10) == 93
+
+    assert guard_rules.evaluate_full_pack_downgrade(candidate_priority=93, episode_floor=95, current_priority=0, meta_season=1) is not None
+    assert guard_rules.evaluate_full_pack_downgrade(candidate_priority=95, episode_floor=95, current_priority=0, meta_season=1) is None
+    assert guard_rules.evaluate_full_pack_downgrade(candidate_priority=99, episode_floor=95, current_priority=0, meta_season=1) is None
+    assert guard_rules.evaluate_full_pack_downgrade(candidate_priority=None, episode_floor=95, current_priority=0, meta_season=1) is None
+    assert guard_rules.evaluate_full_pack_downgrade(candidate_priority=93, episode_floor=95, current_priority=0, meta_season=0) is None
+
+    # 4) 端到端钩子：复现《紫色大丽花》转全集洗版归零后拦截 93 分 UBWEB SDR、放行 95 分 HDR 与手动下载，且不改写订阅表
+    sub_778 = SimpleNamespace(
+        id=778, name="紫色大丽花", type="电视剧", tmdbid=297430, season=1,
+        best_version=1, best_version_full=1, current_priority=0,
+        total_episode=12, start_episode=None, episode_priority=ep_all_95,
+    )
+    class _FakeSubOper:
+        def __init__(self, items):
+            self._items = items
+        def list(self):
+            return list(self._items)
+
+    media_pd = SimpleNamespace(type="电视剧", tmdb_id=297430, title="紫色大丽花", year="2026", genre_ids=[18])
+    ctx_sdr = SimpleNamespace(
+        media_info=media_pd,
+        meta_info=SimpleNamespace(type="电视剧", name="紫色大丽花", begin_season=1, end_season=None, begin_episode=None, end_episode=None),
+        torrent_info=SimpleNamespace(title="Purple Dahlia 2026 S01 Complete 2160p WEB-DL H265 10bit AAC-UBWEB", description="", pri_order=93),
+    )
+    ctx_hdr = SimpleNamespace(
+        media_info=media_pd,
+        meta_info=SimpleNamespace(type="电视剧", name="紫色大丽花", begin_season=1, end_season=None, begin_episode=None, end_episode=None),
+        torrent_info=SimpleNamespace(title="Purple Dahlia 2026 S01 Complete 2160p WEB-DL H265 HDR AAC-HHWEB", description="", pri_order=95),
+    )
+    fake_sub_oper = _FakeSubOper([sub_778])
+    with patch.object(mod, "_get_subscribe_oper", return_value=fake_sub_oper):
+        plugin._invalidate_full_wash_floor_cache()
+        ev_sel = SimpleNamespace(origin="Subscribe", contexts=[ctx_sdr, ctx_hdr], updated=False, updated_contexts=None, source=None)
+        plugin.handle_resource_selection(FakeEvent(ev_sel))
+        assert ev_sel.updated is True and ev_sel.updated_contexts == [ctx_hdr]
+        # 只读校验：订阅表 current_priority 未被插件篡改
+        assert sub_778.current_priority == 0
+
+        # 手动下载放行
+        ev_manual = SimpleNamespace(origin="Manual", contexts=[ctx_sdr], updated=False, updated_contexts=None, source=None)
+        plugin.handle_resource_selection(FakeEvent(ev_manual))
+        assert ev_manual.updated is False
+
+        # ResourceSubmit 第二层兜底拦截并记录
+        ev_sub = SimpleNamespace(
+            context=ctx_sdr,
+            file_list=[f"Purple.Dahlia.S01E{i:02d}.2026.2160p.WEB-DL.mkv" for i in range(1, 13)],
+            user_specified=False, cancel=False, source=None, reason=None, options={},
+        )
+        plugin.handle_resource_submit(FakeEvent(ev_sub))
+        assert ev_sub.cancel is True and "全集洗版防降级" in (ev_sub.reason or "")
+
+        # SubscribeModified 清空缓存后立即生效
+        sub_778.episode_priority = {}
+        plugin.handle_subscribe_modified_cache_invalidate(FakeEvent({}))
+        ev_sel2 = SimpleNamespace(origin="Subscribe", contexts=[ctx_sdr], updated=False, updated_contexts=None, source=None)
+        plugin.handle_resource_selection(FakeEvent(ev_sel2))
+        assert ev_sel2.updated is False
+
+    # 5) 冷审查回归覆盖（全部 6 项）
+    # 5a) 失败记录 media_id 与原成功记录不同（如跨年翻拍/v2迁移无 media_id）时，get_by 仅返回 [row_fail] 后必须继续回退 get_by_title 找到原 HDR 记录
+    row_cross_fail = SimpleNamespace(
+        id=24001, status=False, title="紫色大丽花", year="2026", type="电视剧",
+        media_source="themoviedb", media_id="999999", seasons="S01", episodes="E09",
+        dest_storage="storage-8e30", dest=dest_e09,
+        src="/vol1/downloads/Wrong.SDR.S01E09.mkv", date="2026-12-31 15:30:00",
+    )
+    class _FakeCrossFailOper:
+        def get_by_dest(self, dest, storage=None):
+            if dest == dest_e09 and storage == "storage-8e30":
+                return row_cross_fail
+            return None
+        def get_by(self, **kwargs):
+            # 模拟 get_by(media_id="999999") 仅返回 [row_cross_fail]
+            if kwargs.get("media_id") == "999999":
+                return [row_cross_fail]
+            return []
+        def get_by_title(self, title):
+            return [row_e09_hdr, row_cross_fail] if title == "紫色大丽花" else []
+
+    with (
+        patch.object(mod, "_get_transfer_history_oper", return_value=_FakeCrossFailOper()),
+        patch.object(mod, "_get_system_config_oper", return_value=_FakeSysCfg()),
+    ):
+        found_hdr = plugin._lookup_existing_transfer_by_dest(dest_e09, storage="storage-8e30")
+        assert found_hdr is not None and found_hdr["id"] == 22924
+
+    # 5b) 单集、局部区间分集、ResourceSubmit 单文件、副标题多季包均绝不被误拦
+    assert guard_rules.evaluate_full_pack_downgrade(
+        candidate_priority=93, episode_floor=95, meta_season=1, meta_ep=5, meta_ep2=None, target_episodes_count=12,
+    ) is None
+    assert guard_rules.evaluate_full_pack_downgrade(
+        candidate_priority=93, episode_floor=95, meta_season=1, meta_ep=1, meta_ep2=6, target_episodes_count=12,
+    ) is None
+    assert guard_rules.evaluate_full_pack_downgrade(
+        candidate_priority=93, episode_floor=95, meta_season=1, target_episodes_count=12, video_file_count=1,
+    ) is None
+    assert guard_rules.evaluate_full_pack_downgrade(
+        candidate_priority=93, episode_floor=95, meta_season=None, torrent_title="Show Complete 2160p", torrent_subtitle="某剧 全2季 完结",
+    ) is None
+    assert guard_rules.evaluate_full_pack_downgrade(
+        candidate_priority=93, episode_floor=95, meta_season=None, meta_end_season=2, torrent_title="Show Complete 2160p",
+    ) is None
+
+    # 5c) 暂停订阅（state="S" / "P"）被排除，且 S01 全集洗版 + S02 追更时无季号候选绝不误套 S01 门槛
+    sub_paused = SimpleNamespace(
+        id=901, name="已暂停剧", type="电视剧", tmdbid=297431, season=1, state="S",
+        best_version=1, best_version_full=1, current_priority=0, total_episode=12, episode_priority=ep_all_95,
+    )
+    sub_s1_full = SimpleNamespace(
+        id=902, name="多季测试", type="电视剧", tmdbid=297432, season=1, state="R",
+        best_version=1, best_version_full=1, current_priority=0, total_episode=12, episode_priority=ep_all_95,
+    )
+    sub_s2_chase = SimpleNamespace(
+        id=903, name="多季测试", type="电视剧", tmdbid=297432, season=2, state="R",
+        best_version=1, best_version_full=0, current_priority=0, total_episode=12, episode_priority={},
+    )
+    with patch.object(mod, "_get_subscribe_oper", return_value=_FakeSubOper([sub_paused, sub_s1_full, sub_s2_chase])):
+        plugin._invalidate_full_wash_floor_cache()
+        fl_map, act_s = plugin._get_full_wash_floor_snapshot()
+        assert (297431, 1) not in fl_map
+        assert plugin._lookup_full_wash_floor_from_snapshot(fl_map, act_s, 297432, 1) is not None
+        assert plugin._lookup_full_wash_floor_from_snapshot(fl_map, act_s, 297432, None, hint_text="MultiShow Complete") is None
+        assert plugin._lookup_full_wash_floor_from_snapshot(fl_map, act_s, 297432, 0) is None
+        assert plugin._lookup_full_wash_floor_from_snapshot(fl_map, act_s, 297432, None, hint_text="Show 全2季 完结") is None
+
+    # 5d) 异常冷却与单轮一次读库（oper.list() 报错后 10s 内不再重复触发）+ bool/inf 健壮性
+    assert guard_rules.compute_episode_priority_floor(ep_all_95, total_episode=True) is None
+    assert guard_rules.compute_episode_priority_floor({"1": float("inf")}, total_episode=1) is None
+
+    call_cnt = {"n": 0}
+    class _FailingSubOper:
+        def list(self):
+            call_cnt["n"] += 1
+            raise RuntimeError("sqlite busy")
+    with patch.object(mod, "_get_subscribe_oper", return_value=_FailingSubOper()):
+        plugin._invalidate_full_wash_floor_cache()
+        assert plugin._get_full_wash_floor_snapshot() == ({}, {})
+        assert plugin._get_full_wash_floor_snapshot() == ({}, {})
+        assert call_cnt["n"] == 1
+
+
+
 
 
 

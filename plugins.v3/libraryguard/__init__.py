@@ -36,6 +36,7 @@ from .guard_rules import (
     TmdbEpisodeInfo,
     TmdbSeasonInfo,
     TorrentCandidate,
+    _RE_RECUT_MULTI_SEASON,
     _extract_season_counts_from_mediainfo,
     _infer_single_season_from_text,
     _is_ongoing_latest_season,
@@ -52,8 +53,10 @@ from .guard_rules import (
     choose_canonical_folder_from_history,
     classify_variety_extra_tag,
     compute_effective_missing_episodes,
+    compute_episode_priority_floor,
     detect_variety_pilot_offset,
     estimate_cour_episode_offset,
+    evaluate_full_pack_downgrade,
     evaluate_overwrite_check,
     evaluate_recut_pack_selection,
     evaluate_recut_pack_submit,
@@ -86,6 +89,7 @@ from .guard_rules import (
     parse_year_from_media_path,
     precheck_torrent_candidate,
     remove_managed_rule_from_list,
+    resolve_equivalent_storage_keys,
     resolve_variety_split_target,
     sanitize_pt_text,
     sanitize_secret_text,
@@ -120,6 +124,9 @@ _EVENT_RESOURCE_SELECTION = getattr(ChainEventType, "ResourceSelection", None)
 _EVENT_RESOURCE_SUBMIT = getattr(ChainEventType, "ResourceSubmit", None)
 _EVENT_TRANSFER_RENAME = getattr(ChainEventType, "TransferRename", None)
 _EVENT_TRANSFER_FAILED = getattr(EventType, "TransferFailed", None)
+_EVENT_SUBSCRIBE_MODIFIED = getattr(EventType, "SubscribeModified", None)
+_EVENT_SUBSCRIBE_DELETED = getattr(EventType, "SubscribeDeleted", None)
+_EVENT_SUBSCRIBE_COMPLETE = getattr(EventType, "SubscribeComplete", None)
 
 
 def _register_optional_event(event_type: Any) -> Callable[[Any], Any]:
@@ -495,7 +502,7 @@ class LibraryGuard(_PluginBase):
         "自动重试文件转移临时失败、刷新已覆盖的 .strm 媒体信息。"
     )
     plugin_icon = "Emby_A.png"
-    plugin_version = "2.6.5"
+    plugin_version = "2.6.6"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "libraryguard_"
@@ -537,6 +544,12 @@ class LibraryGuard(_PluginBase):
         self._tmdb_variety_cache: Dict[int, Tuple[float, bool]] = {}
         self._tmdb_variety_confirmed: Set[int] = set()
         self._tmdb_en_title_cache: Dict[int, Tuple[float, str]] = {}
+        self._guard_cache_lock = threading.Lock()
+        self._storage_alias_cache: Optional[Tuple[float, List[Any], Dict[str, str]]] = None
+        self._full_wash_floor_gen: int = 0
+        self._full_wash_floor_cache: Optional[
+            Tuple[float, Dict[Tuple[int, int], Tuple[int, Optional[int], int]], Dict[int, Set[int]]]
+        ] = None
         self._learned_tokens_cache: Optional[Tuple[str, ...]] = None
         self._heal_lock = threading.Lock()
         self._self_heal_allowlist: Dict[Tuple[str, int], Tuple[float, str]] = {}
@@ -583,6 +596,10 @@ class LibraryGuard(_PluginBase):
     def init_plugin(self, config: Optional[dict] = None) -> None:
         self._stop_event.clear()
         self._invalidate_learned_tokens_cache()
+        with self._guard_cache_lock:
+            self._storage_alias_cache = None
+            self._full_wash_floor_gen += 1
+            self._full_wash_floor_cache = None
         with self._rename_cache_lock:
             self._canonical_folder_cache.clear()
             self._emby_folder_index = {}
@@ -1829,7 +1846,8 @@ class LibraryGuard(_PluginBase):
 
     @eventmanager.register(EventType.SubscribeAdded)
     def handle_subscribe_added(self, event: Event) -> None:
-        """监听新增订阅事件：异步结合站内真实资源预配识别词、综艺排除词与可选清晰度条件。"""
+        """监听新增订阅事件：刷新只读内存缓存，并异步结合站内真实资源预配识别词、综艺排除词与可选清晰度条件。"""
+        self._invalidate_full_wash_floor_cache()
         cfg = self._snapshot_config()
         if (
             not cfg.enabled
@@ -3917,17 +3935,304 @@ class LibraryGuard(_PluginBase):
     # 模块 C：同路径覆写前同步裁判（TransferOverwriteCheck）
     # ------------------------------------------------------------------
 
-    def _lookup_existing_transfer_by_dest(self, dest_path: str, *, storage: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    def _invalidate_full_wash_floor_cache(self) -> None:
+        with self._guard_cache_lock:
+            self._full_wash_floor_gen += 1
+            self._full_wash_floor_cache = None
+
+    @_register_optional_event(_EVENT_SUBSCRIBE_MODIFIED)
+    def handle_subscribe_modified_cache_invalidate(self, event: Event) -> None:
+        """订阅变更时仅刷新只读内存缓存，不回写任何订阅字段。"""
+        self._invalidate_full_wash_floor_cache()
+
+    @_register_optional_event(_EVENT_SUBSCRIBE_DELETED)
+    def handle_subscribe_deleted_cache_invalidate(self, event: Event) -> None:
+        self._invalidate_full_wash_floor_cache()
+
+    @_register_optional_event(_EVENT_SUBSCRIBE_COMPLETE)
+    def handle_subscribe_complete_cache_invalidate(self, event: Event) -> None:
+        self._invalidate_full_wash_floor_cache()
+
+    def _get_full_wash_floor_snapshot(
+        self,
+    ) -> Tuple[Dict[Tuple[int, int], Tuple[int, Optional[int], int]], Dict[int, Set[int]]]:
+        """
+        只读读取活跃全集洗版剧集订阅的单集最低优先级门槛与活跃剧集季集合（30 秒缓存 + 代次防 TOCTOU + 10 秒异常冷却）：
+          返回 (floors_by_tid_season, active_tv_seasons_by_tid)
+          其中 floors_by_tid_season[(tid, season)] = (episode_floor, current_priority, target_episodes_count)。
+        """
+        now = time.monotonic()
+        with self._guard_cache_lock:
+            if self._full_wash_floor_cache is not None and now < self._full_wash_floor_cache[0]:
+                return self._full_wash_floor_cache[1], self._full_wash_floor_cache[2]
+            load_gen = self._full_wash_floor_gen
+
+        floors: Dict[Tuple[int, int], Tuple[int, Optional[int], int]] = {}
+        active_seasons: Dict[int, Set[int]] = {}
+        try:
+            oper = _get_subscribe_oper()
+            subs = oper.list() or []
+            for sub in subs:
+                mtype = normalize_media_type(_field_of(sub, "type"))
+                if mtype != "tv":
+                    continue
+                state = str(_field_of(sub, "state") or "").strip().upper()
+                # 排除已暂停/停止/待定（S/P 等非活跃状态），兼容单测精简对象未填 state 的情况
+                if state and state not in ("R", "N"):
+                    continue
+                tid = extract_tmdb_id_from_record(
+                    {
+                        "tmdb_id": _field_of(sub, "tmdbid"),
+                        "media_source": _field_of(sub, "media_source"),
+                        "media_id": _field_of(sub, "media_id"),
+                    }
+                )
+                season = parse_season_number(_field_of(sub, "season"))
+                if tid is None or season is None or season <= 0:
+                    continue
+                active_seasons.setdefault(int(tid), set()).add(int(season))
+                if not _field_of(sub, "best_version") or not _field_of(sub, "best_version_full"):
+                    continue
+                raw_tot = _field_of(sub, "total_episode")
+                raw_start = _field_of(sub, "start_episode")
+                floor = compute_episode_priority_floor(
+                    _field_of(sub, "episode_priority"),
+                    total_episode=raw_tot,
+                    start_episode=raw_start,
+                )
+                if floor is None or floor <= 0:
+                    continue
+                try:
+                    tot_i = int(raw_tot or 0)
+                    start_i = int(raw_start or 1)
+                    if start_i <= 0:
+                        start_i = 1
+                    target_cnt = max(1, tot_i - start_i + 1)
+                except (TypeError, ValueError, OverflowError):
+                    target_cnt = 1
+                cur_pri_raw = _field_of(sub, "current_priority")
+                try:
+                    cur_pri = int(cur_pri_raw) if (cur_pri_raw is not None and not isinstance(cur_pri_raw, bool)) else None
+                except (TypeError, ValueError, OverflowError):
+                    cur_pri = None
+                prev = floors.get((int(tid), int(season)))
+                if prev is None or floor > prev[0]:
+                    floors[(int(tid), int(season))] = (floor, cur_pri, target_cnt)
+        except Exception:  # noqa: BLE001
+            # 短暂 10 秒异常冷却，避免单轮 ResourceSelection 对 100+ 候选重复同步打爆故障数据库
+            with self._guard_cache_lock:
+                if self._full_wash_floor_gen == load_gen:
+                    self._full_wash_floor_cache = (time.monotonic() + 10.0, {}, {})
+            return {}, {}
+
+        with self._guard_cache_lock:
+            if self._full_wash_floor_gen == load_gen:
+                self._full_wash_floor_cache = (time.monotonic() + 30.0, floors, active_seasons)
+        return floors, active_seasons
+
+    def _lookup_full_wash_floor_from_snapshot(
+        self,
+        floors: Dict[Tuple[int, int], Tuple[int, Optional[int], int]],
+        active_seasons: Dict[int, Set[int]],
+        tmdb_id: Optional[int],
+        season: Optional[int],
+        *,
+        hint_text: str = "",
+    ) -> Optional[Tuple[int, Optional[int], int, Optional[int]]]:
+        """从内存快照中查出 (episode_floor, current_priority, target_episodes_count, resolved_season)。"""
+        if tmdb_id is None or not floors:
+            return None
+        if season is not None and season <= 0:
+            return None
+        if hint_text and _RE_RECUT_MULTI_SEASON.search(hint_text):
+            return None
+        eff_s = season if season is not None else _infer_single_season_from_text(hint_text)
+        if eff_s is not None:
+            if eff_s <= 0:
+                return None
+            hit = floors.get((int(tmdb_id), int(eff_s)))
+            return (hit[0], hit[1], hit[2], int(eff_s)) if hit is not None else None
+        # 无季号时仅当该剧唯一活跃剧集订阅恰好是该全集洗版季才回退，避免 S02 错套 S01 门槛
+        tid_seasons = active_seasons.get(int(tmdb_id)) or set()
+        if len(tid_seasons) == 1:
+            only_s = next(iter(tid_seasons))
+            hit = floors.get((int(tmdb_id), int(only_s)))
+            return (hit[0], hit[1], hit[2], int(only_s)) if hit is not None else None
+        return None
+
+    def _get_equivalent_storage_keys(self, storage: Optional[str]) -> List[str]:
+        raw = str(storage or "").strip()
+        if not raw:
+            return []
+        now = time.monotonic()
+        with self._guard_cache_lock:
+            cached = self._storage_alias_cache
+        if cached is not None and now < cached[0]:
+            storages_cfg, host_aliases = cached[1], cached[2]
+        else:
+            storages_cfg: List[Any] = []
+            cfg_ok = False
+            try:
+                sys_cfg = _get_system_config_oper().get(getattr(SystemConfigKey, "Storages", "Storages"))
+                if isinstance(sys_cfg, list):
+                    storages_cfg = sys_cfg
+                    cfg_ok = True
+            except Exception:  # noqa: BLE001
+                pass
+            host_aliases: Dict[str, str] = {}
+            alias_ok = False
+            try:
+                from app.application.storage import StorageHelper
+
+                refs = StorageHelper.get_storage_references() or {}
+                if isinstance(refs, dict):
+                    alias_ok = True
+                    for rk, ik in refs.items():
+                        rks = str(rk or "").strip()
+                        iks = str(ik or "").strip()
+                        if rks and iks and rks.lower() != iks.lower():
+                            host_aliases[rks] = iks
+            except Exception:  # noqa: BLE001
+                pass
+            ttl = 300.0 if (cfg_ok or alias_ok) else 15.0
+            with self._guard_cache_lock:
+                self._storage_alias_cache = (time.monotonic() + ttl, storages_cfg, host_aliases)
+        return resolve_equivalent_storage_keys(raw, storage_configs=storages_cfg, host_aliases=host_aliases)
+
+    def _lookup_existing_transfer_by_dest(
+        self,
+        dest_path: str,
+        *,
+        storage: Optional[str] = None,
+        title_hint: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """
+        按目标路径查询最近一条成功整理记录：
+          1. 自动展开同一存储的等价键（如 `storage-8e30...` ↔ `u115`），避免实例 ID 与类型名混用漏查；
+          2. 若任一等价键最新记录为失败拦截（status=False，可能遮挡同路径更早的成功高画质记录），
+             逐级回溯公开 get_by / get_by_title 接口恢复真正的最新成功记录，防止二次覆盖穿透。
+        """
         try:
             oper = _get_transfer_history_oper()
-            try:
-                row = oper.get_by_dest(dest_path, storage=storage) if storage else oper.get_by_dest(dest_path)
-            except TypeError:
-                row = oper.get_by_dest(dest_path)
-            if row is not None:
-                norm = self._normalize_transfer_row(row)
+            storage_keys = self._get_equivalent_storage_keys(storage)
+            allowed_storages_l = {k.lower() for k in storage_keys}
+
+            success_rows: List[Dict[str, Any]] = []
+            failed_rows: List[Dict[str, Any]] = []
+            dropped_seed_titles: List[str] = []
+            seen_row_keys: Set[Tuple[int, str, str]] = set()
+
+            def _accept_row(raw_row: Any, *, enforce_storage: bool = False) -> bool:
+                if raw_row is None:
+                    return False
+                norm = self._normalize_transfer_row(raw_row)
+                if str(norm.get("dest") or "").strip() != dest_path:
+                    return False
+                if enforce_storage and allowed_storages_l:
+                    row_st = str(norm.get("dest_storage") or "").strip().lower()
+                    if row_st and row_st not in allowed_storages_l:
+                        t_drop = str(norm.get("title") or "").strip()
+                        if t_drop:
+                            dropped_seed_titles.append(t_drop)
+                        return False
+                r_key = (int(norm.get("id") or 0), str(norm.get("date") or ""), str(norm.get("src") or ""))
+                if r_key in seen_row_keys:
+                    return False
+                seen_row_keys.add(r_key)
                 if norm.get("status") is True:
-                    return norm
+                    success_rows.append(norm)
+                    return True
+                failed_rows.append(norm)
+                return False
+
+            if storage_keys:
+                used_one_arg = False
+                for s_key in storage_keys:
+                    try:
+                        row = oper.get_by_dest(dest_path, storage=s_key)
+                    except TypeError:
+                        if not used_one_arg:
+                            used_one_arg = True
+                            row = oper.get_by_dest(dest_path)
+                            _accept_row(row, enforce_storage=True)
+                        break
+                    _accept_row(row, enforce_storage=False)
+            else:
+                _accept_row(oper.get_by_dest(dest_path), enforce_storage=False)
+
+            # 若任一存储键出现失败记录（可能遮挡了同存储键更早的成功记录）或尚无成功记录且有标题线索，逐级回溯
+            if failed_rows or (not success_rows and (title_hint or dropped_seed_titles)):
+                # 按失败记录的 (media_source, media_id, mtype) -> (title, year) -> title 逐级查询，
+                # 每级先入库筛选，仅当本级未新增成功记录时继续放宽到下一级，避免 [row_fail] 遮蔽后续回退
+                recovered_ok = False
+                seed_identities: List[Tuple[Any, str, str]] = []
+                seed_title_years: List[Tuple[str, str, Optional[str]]] = []
+                seed_titles: List[str] = []
+
+                for frow in failed_rows:
+                    msrc = frow.get("media_source")
+                    mid = str(frow.get("media_id") or "").strip()
+                    mt = str(frow.get("type") or "").strip()
+                    if msrc and mid and mt:
+                        seed_identities.append((msrc, mid, mt))
+                    ft = str(frow.get("title") or "").strip()
+                    fy = str(frow.get("year") or "").strip()
+                    if ft and fy:
+                        seed_title_years.append((ft, fy, mt or None))
+                    if ft and ft not in seed_titles:
+                        seed_titles.append(ft)
+                for extra_t in [title_hint, *dropped_seed_titles]:
+                    et = str(extra_t or "").strip()
+                    if et and et not in seed_titles:
+                        seed_titles.append(et)
+
+                if hasattr(oper, "get_by"):
+                    for msrc, mid, mt in seed_identities:
+                        try:
+                            cands = oper.get_by(
+                                media_source=msrc,
+                                media_id=mid,
+                                mtype=mt,
+                                dest=dest_path,
+                            ) or []
+                            for c in cands:
+                                if _accept_row(c, enforce_storage=True):
+                                    recovered_ok = True
+                        except Exception:  # noqa: BLE001
+                            pass
+                    if not recovered_ok:
+                        for ft, fy, mt in seed_title_years:
+                            try:
+                                cands = oper.get_by(
+                                    title=ft,
+                                    year=fy,
+                                    mtype=mt,
+                                    dest=dest_path,
+                                ) or []
+                                for c in cands:
+                                    if _accept_row(c, enforce_storage=True):
+                                        recovered_ok = True
+                            except Exception:  # noqa: BLE001
+                                pass
+
+                if not recovered_ok and hasattr(oper, "get_by_title"):
+                    for qt in seed_titles:
+                        try:
+                            cands = oper.get_by_title(qt) or []
+                            for c in cands:
+                                _accept_row(c, enforce_storage=True)
+                        except Exception:  # noqa: BLE001
+                            pass
+
+            if success_rows:
+                success_rows.sort(
+                    key=lambda r: (
+                        int(r.get("id") or 0),
+                        str(r.get("date") or ""),
+                    ),
+                    reverse=True,
+                )
+                return success_rows[0]
         except Exception:  # noqa: BLE001
             pass
         return None
@@ -3954,7 +4259,12 @@ class LibraryGuard(_PluginBase):
         if not src_path or not dest_path:
             return
 
-        existing = self._lookup_existing_transfer_by_dest(dest_path, storage=target_storage)
+        ow_title_hint = str(
+            _field_of(_field_of(data, "mediainfo"), "title")
+            or _field_of(_field_of(data, "meta"), "name")
+            or ""
+        ).strip()
+        existing = self._lookup_existing_transfer_by_dest(dest_path, storage=target_storage, title_hint=ow_title_hint)
         if not existing or not existing.get("src"):
             return
 
@@ -4283,6 +4593,10 @@ class LibraryGuard(_PluginBase):
         origin_l = str(_field_of(data, "origin") or "").strip().lower()
         is_auto_subscribe = origin_l.startswith("subscribe")
         learned_tokens = self._get_active_learned_tokens()
+        full_wash_floors: Dict[Tuple[int, int], Tuple[int, Optional[int], int]] = {}
+        full_wash_active_seasons: Dict[int, Set[int]] = {}
+        if cfg.enable_download_guard and is_auto_subscribe:
+            full_wash_floors, full_wash_active_seasons = self._get_full_wash_floor_snapshot()
         kept: List[Any] = []
         filtered_any = False
         obs_batch: List[Dict[str, Any]] = []
@@ -4350,6 +4664,34 @@ class LibraryGuard(_PluginBase):
                     filtered_any = True
                     logger.info(f"[LibraryGuard] 选种过滤（{m_title or t_title}）：{yr_hit[3]} | 种子={t_title}")
                     continue
+
+            if cfg.enable_download_guard and is_auto_subscribe and (meta_season is None or meta_season > 0) and full_wash_floors:
+                cand_pri = _field_of(torrent_info, "pri_order")
+                floor_info = self._lookup_full_wash_floor_from_snapshot(
+                    full_wash_floors,
+                    full_wash_active_seasons,
+                    tid,
+                    meta_season,
+                    hint_text=f"{t_title} {t_sub}",
+                )
+                if floor_info is not None:
+                    ep_floor, cur_pri, target_cnt, resolved_s = floor_info
+                    fw_hit = evaluate_full_pack_downgrade(
+                        candidate_priority=cand_pri,
+                        episode_floor=ep_floor,
+                        current_priority=cur_pri,
+                        meta_season=resolved_s,
+                        meta_end_season=meta_end_season,
+                        meta_ep=meta_ep,
+                        meta_ep2=meta_ep2,
+                        target_episodes_count=target_cnt,
+                        torrent_title=t_title,
+                        torrent_subtitle=t_sub,
+                    )
+                    if fw_hit is not None:
+                        filtered_any = True
+                        logger.info(f"[LibraryGuard] 选种过滤（{m_title or t_title}）：{fw_hit[2]} | 种子={t_title}")
+                        continue
 
             if not self._is_variety_fast_no_io(tid, mediainfo=media_info):
                 if cfg.enable_download_guard and is_auto_subscribe and self._is_confirmed_non_variety_no_io(tid, mediainfo=media_info):
@@ -4564,6 +4906,53 @@ class LibraryGuard(_PluginBase):
                     notify_text=f"种子：{t_title or '-'}\n原因：{reason}\n（标题年份 {obs_yr} vs 预期年份 {exp_yr}，已自动跳过）",
                 )
                 return
+
+        if cfg.enable_download_guard and not user_specified and (meta_season is None or meta_season > 0):
+            cand_pri = _field_of(torrent_info, "pri_order")
+            fw_floors, fw_seasons = self._get_full_wash_floor_snapshot()
+            floor_info = self._lookup_full_wash_floor_from_snapshot(
+                fw_floors,
+                fw_seasons,
+                tid,
+                meta_season,
+                hint_text=f"{t_title} {t_sub}",
+            )
+            if floor_info is not None:
+                ep_floor, cur_pri, target_cnt, resolved_s = floor_info
+                sub_ep1 = _safe_int(_field_of(meta_info, "begin_episode"), 0, 0, 9999) or None
+                sub_ep2 = _safe_int(_field_of(meta_info, "end_episode"), 0, 0, 9999) or None
+                fw_hit = evaluate_full_pack_downgrade(
+                    candidate_priority=cand_pri,
+                    episode_floor=ep_floor,
+                    current_priority=cur_pri,
+                    meta_season=resolved_s,
+                    meta_end_season=meta_end_season,
+                    meta_ep=sub_ep1,
+                    meta_ep2=sub_ep2,
+                    target_episodes_count=target_cnt,
+                    video_file_count=len(video_files) if raw_files else None,
+                    torrent_title=t_title,
+                    torrent_subtitle=t_sub,
+                )
+                if fw_hit is not None:
+                    c_pri, f_pri, reason = fw_hit
+                    data.cancel = True
+                    data.source = self.__class__.__name__
+                    data.reason = reason
+                    logger.warning(f"[LibraryGuard] 阻止提交降级整季包（{m_title or t_title}）：{reason}")
+                    self._record_submit_guard_block(
+                        cfg,
+                        dedup_key=f"rs_fw:{tid}:{resolved_s}:{_short_id(t_title)}",
+                        title=m_title or t_title,
+                        tmdb_id=tid,
+                        src_path=t_title or (str(raw_files[0]) if raw_files else ""),
+                        meta_season=resolved_s,
+                        reason_code="full_pack_quality_downgrade",
+                        reason=reason,
+                        notify_title=f"媒体库守护：已拦截降级整季包《{m_title or t_title}》",
+                        notify_text=f"种子：{t_title or '-'}\n原因：{reason}\n（候选优先级 {c_pri} < 单集最低门槛 {f_pri}，已自动跳过）",
+                    )
+                    return
 
         is_var = self._is_variety_fast_no_io(tid, mediainfo=media_info, category=cat)
         if not is_var and tid is not None:
