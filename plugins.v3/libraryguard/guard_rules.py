@@ -52,9 +52,10 @@ _RE_MULTI_SEASON_DIR = re.compile(
     re.IGNORECASE,
 )
 _RE_REMASTER_HINT = re.compile(r"(?<![A-Za-z0-9])(?:Remaster(?:ed)?|BluRay|BDRip|BDMV|修复版)(?![A-Za-z0-9])", re.IGNORECASE)
-# 仅在有效边界处匹配年份，排除 1920x1080 / 2048x1080 / 2000kbps / 2000fps / 1920p 等技术参数
+# 仅在有效边界处匹配年份，排除 1920x1080 / 1920*1080 / 1920_1080 / 1920 x 1080 / 2000 kbps / 1920p 等技术参数，
+# 同时保留下划线分隔片名（如 Show_Name_2024_S01E01.mkv）的年份识别
 _RE_YEAR = re.compile(
-    r"(?<![A-Za-z0-9xX×])(19\d{2}|20\d{2})(?![A-Za-z0-9xX×]|(?:kbps|mbps|fps|hz|p|i)\b)",
+    r"(?<![A-Za-z0-9xX×*])(?!(?:1920|2048)_\d{3,4}\b)(19\d{2}|20\d{2})(?![A-Za-z0-9xX×*]|\s*(?:[xX×*]\s*\d{3,4}\b|(?:kbps|mbps|fps|hz)\b)|(?:p|i)\b)",
     re.IGNORECASE,
 )
 _RE_OFFSET_EXPR = re.compile(r"^EP\s*([+-])\s*(\d{1,3})$", re.IGNORECASE)
@@ -4467,3 +4468,351 @@ def evaluate_recut_pack_submit(
         f"已取消提交避免下载器仅下前 {resolved_expected} 集造成剧情截断"
     )
     return observed_count, resolved_expected, reason
+
+
+_RE_MOVIE_COLLECTION_HINT = re.compile(
+    r"(?:Complete[\s._-]+Collection|Trilogy|Quadrilogy|Pentalogy|Hexalogy|Anthology|Film[\s._-]+Collection|"
+    r"\b(?:1|I)\s*[-~]\s*(?:[2-9]|II|III|IV|V|VI)\b|合集|全集|系列|三部曲|四部曲|五部曲)",
+    re.IGNORECASE,
+)
+_RE_MOVIE_REMASTER_HINT = re.compile(
+    r"(?:Remaster(?:ed)?|Restor(?:ed|ation)|Anniversary|Reissue|Re-?Release|重映|修复版?|修復版?)",
+    re.IGNORECASE,
+)
+_RE_SP_EN_STRICT_TOKEN = re.compile(
+    r"(?<![A-Za-z0-9])(SP\d{1,2}|SPs|SP|OVA\d{0,2}|OAD\d{0,2}|OAV\d{0,2}|Specials)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+# 仅在无具体正片分集号（SxxExx）且非 Special Edition/Cut/Features 时匹配单数英文 Special
+_RE_SP_EN_BARE_SPECIAL = re.compile(
+    r"(?<![A-Za-z0-9])(Special)(?!\s*[\s._-]*(?:Edition|Cut|Features?|Release|Collector|Packaging|Delivery))(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_RE_SP_CN_TOKEN = re.compile(
+    r"(番外篇|番外|特别篇|特別篇|总集篇|總集篇|SP篇|剧场版|劇場版)",
+)
+_RE_SP_MIXED_PACK_HINT = re.compile(
+    r"(?:(?:\+|含|附|带|帶|加|with|&)\s*(?:SP\d{0,2}|SPs?|Specials?|OVA|OAD|OAV|番外|特别篇|特別篇|特典|花絮|剧场版|劇場版)|"
+    r"(?:Complete|全\s*\d+\s*[集话話期]|合集|全集))",
+    re.IGNORECASE,
+)
+_RE_SP_SUBDIR_NON_MAIN = re.compile(
+    r"^(?:SPs?|Extras?|Bonus|Specials?|Featurettes?|Menus?|Previews?|Trailers?|PVs?|CMs?|NCOP|NCED|OVA|OAD|OAV|花絮|特典|预告|預告|番外篇?|特别篇|特別篇|剧场版|劇場版|总集篇|總集篇)$",
+    re.IGNORECASE,
+)
+_RE_SP_STRICT_MAIN_EP = re.compile(r"(?<![A-Za-z0-9])S0*([1-9]\d?)E\d{1,4}(?![A-Za-z0-9])", re.IGNORECASE)
+_RE_TITLE_SEP_NORM = re.compile(r"[\s._\-'\"&·・:：/\\]+")
+
+
+def _extract_all_years(text: str, *, max_year: Optional[int] = None) -> List[int]:
+    """提取文本中所有合法年份（去重保序），自动排除分辨率/码率等技术数字。"""
+    if not text:
+        return []
+    upper = max_year if max_year is not None else (datetime.now().year + 2)
+    out: List[int] = []
+    seen: Set[int] = set()
+    for m in _RE_YEAR.finditer(str(text)):
+        val = int(m.group(1))
+        if 1900 <= val <= upper and val not in seen:
+            seen.add(val)
+            out.append(val)
+    return out
+
+
+def extract_season_years_from_mediainfo(mediainfo: Any) -> Dict[int, int]:
+    """零网络 IO 提取 MediaInfo 内各正片季的首播年份映射 {season_num: year}。"""
+    result: Dict[int, int] = {}
+    if mediainfo is None:
+        return result
+
+    def _collect(seq: Any) -> None:
+        if not isinstance(seq, (list, tuple)):
+            return
+        for item in seq:
+            if isinstance(item, dict):
+                s_raw = item.get("season_number")
+                air = item.get("air_date") or item.get("first_air_date")
+            else:
+                s_raw = getattr(item, "season_number", None)
+                air = getattr(item, "air_date", None) or getattr(item, "first_air_date", None)
+            try:
+                s_num = int(s_raw)
+            except (TypeError, ValueError):
+                continue
+            if s_num <= 0 or not air:
+                continue
+            yr = parse_year(str(air)[:4])
+            if yr is not None and s_num not in result:
+                result[s_num] = yr
+
+    if isinstance(mediainfo, dict):
+        _collect(mediainfo.get("seasons"))
+        _collect(mediainfo.get("season_info"))
+        tmdb_info = mediainfo.get("tmdb_info")
+        if isinstance(tmdb_info, dict):
+            _collect(tmdb_info.get("seasons"))
+    else:
+        _collect(getattr(mediainfo, "seasons", None))
+        _collect(getattr(mediainfo, "season_info", None))
+        tmdb_info = getattr(mediainfo, "tmdb_info", None)
+        if isinstance(tmdb_info, dict):
+            _collect(tmdb_info.get("seasons"))
+    return result
+
+
+def evaluate_remake_year_mismatch(
+    *,
+    media_type: str,
+    torrent_title: str,
+    media_year: Optional[int],
+    show_titles: Sequence[str] = (),
+    meta_season: Optional[int] = None,
+    meta_end_season: Optional[int] = None,
+    season_years: Optional[Dict[int, int]] = None,
+    is_ongoing_target_season: bool = False,
+) -> Optional[Tuple[int, int, str, str]]:
+    """
+    下载前跨年份翻拍 / 明确错季年份护栏（仅解析种子主标题，忽略剧名自带年份，零误杀保守放行）：
+      1. 电视剧：
+         - 跳过多季合集包；
+         - 若主标题全部有效发行年份均早于该剧 TMDB 首播年 2 年及以上（如 1986 版混入 2002 版），拦截；
+         - 若为明确多季剧单季订阅（season_years >= 2 季），且主标题年份与目标季年份相差 >= 2 年、
+           同时精确命中另一不同正片季首播年（且目标季非连载年番），拦截（如 S01 混入 2010 年的 S04）。
+      2. 电影：
+         - 跳过系列合集与修复/重映标题；
+         - 若主标题全部有效发行年份均与订阅年份相差 >= 3 年（如 2017 真人版混入 1995 动画版），拦截。
+    返回 (candidate_year, expected_year, reason_code, reason) 或 None。
+    """
+    t_title = str(torrent_title or "").strip()
+    if not t_title or media_year is None or media_year < 1900:
+        return None
+
+    # 剥离尾部的发布组后缀，收集剧名/片名中自带的字面年份（如 1923 / 1899 / 1917 / 2049）
+    clean_title = _RE_RELEASE_GROUP.sub("", t_title)
+    title_literal_years: Set[int] = set()
+    for st in show_titles or ():
+        for y in _extract_all_years(str(st or "")):
+            title_literal_years.add(y)
+
+    cand_years = [y for y in _extract_all_years(clean_title) if y not in title_literal_years]
+    if not cand_years:
+        return None
+
+    mtype = str(media_type or "").strip().lower()
+    if mtype == "tv":
+        if meta_season is not None and meta_season <= 0:
+            return None
+        if meta_end_season is not None and meta_season is not None and meta_end_season > meta_season:
+            return None
+        if _RE_RECUT_MULTI_SEASON.search(clean_title):
+            return None
+
+        # 规则 A：早于订阅首播年 >= 2 年 -> 跨年份翻拍/旧版误配（如 1986 版混入 2002 版）
+        if all(y <= media_year - 2 for y in cand_years):
+            obs_year = max(cand_years)
+            reason = (
+                f"疑似跨年份旧版/翻拍误配：种子标题年份为 {obs_year}，"
+                f"早于订阅剧集首播年（{media_year}）超过 1 年，已自动跳过"
+            )
+            return obs_year, media_year, "remake_year_mismatch", reason
+
+        # 规则 B：多季剧单季订阅，标题年份偏离目标季 >= 2 年且精确命中另一季首播年
+        # 注意：西方/PT 常见在 S02+ 标题里沿用剧集首播年（media_year == S01 年份，如 Game.of.Thrones.2011.S04），
+        # 因此当 meta_season >= 2 时，严禁把等于 media_year 的年份误判为 S01 错季！
+        if (
+            meta_season is not None
+            and meta_season >= 1
+            and not is_ongoing_target_season
+            and season_years
+            and len(season_years) >= 2
+            and meta_season in season_years
+        ):
+            target_s_year = season_years[meta_season]
+            # 只要主标题含与目标季 ±1 年内一致的年份，或者 S02+ 携带剧集首播年（±1 年），放行
+            if not any(abs(y - target_s_year) <= 1 for y in cand_years) and not (
+                meta_season >= 2 and any(abs(y - media_year) <= 1 for y in cand_years)
+            ):
+                for y in cand_years:
+                    if abs(y - target_s_year) < 2:
+                        continue
+                    if meta_season >= 2 and abs(y - media_year) <= 1:
+                        continue
+                    matched_other = [
+                        s_num
+                        for s_num, s_yr in season_years.items()
+                        if s_num != meta_season and s_yr == y and abs(s_yr - target_s_year) >= 2
+                    ]
+                    if matched_other:
+                        other_s = sorted(matched_other)[0]
+                        reason = (
+                            f"疑似错季年份资源：种子标题年份为 {y}（对应 TMDB S{other_s:02d}），"
+                            f"与当前订阅 S{meta_season:02d}（{target_s_year} 年）不符，已自动跳过"
+                        )
+                        return y, target_s_year, "wrong_season_year_mismatch", reason
+        return None
+
+    if mtype == "movie":
+        if _RE_MOVIE_COLLECTION_HINT.search(clean_title) or _RE_MOVIE_REMASTER_HINT.search(clean_title):
+            return None
+        if any(abs(y - media_year) <= 2 for y in cand_years):
+            return None
+        obs_year = cand_years[0]
+        reason = (
+            f"疑似同名不同年份影片误配：种子标题年份为 {obs_year}，"
+            f"与订阅影片年份（{media_year}）相差 {abs(obs_year - media_year)} 年，已自动跳过"
+        )
+        return obs_year, media_year, "remake_year_mismatch", reason
+
+    return None
+
+
+def _strip_show_titles_for_sp(text: str, show_titles: Sequence[str] = ()) -> str:
+    """移除剧名本身片段（兼容标点/点号/空格差异，如 Special Ops: Lioness vs Special.Ops.Lioness）与尾部发布组标签。"""
+    cleaned = _RE_RELEASE_GROUP.sub("", str(text or ""))
+    uniq = sorted({str(t or "").strip() for t in (show_titles or ()) if len(str(t or "").strip()) >= 2}, key=len, reverse=True)
+    for st in uniq:
+        parts = [p for p in _RE_TITLE_SEP_NORM.split(st) if p]
+        if not parts:
+            continue
+        if len(parts) == 1:
+            pat = re.escape(parts[0])
+        else:
+            pat = r"[\s._\-'\"&·・:：]*".join(re.escape(p) for p in parts)
+        cleaned = re.sub(pat, " ", cleaned, flags=re.IGNORECASE)
+    return cleaned
+
+
+def _extract_sp_marker(text: str, *, show_titles: Sequence[str] = (), allow_bare_special: bool = True) -> Optional[str]:
+    cleaned = _strip_show_titles_for_sp(text, show_titles=show_titles)
+    if not cleaned:
+        return None
+    mc = _RE_SP_CN_TOKEN.search(cleaned)
+    if mc:
+        return mc.group(1)
+    me = _RE_SP_EN_STRICT_TOKEN.search(cleaned)
+    if me:
+        return me.group(1)
+    # 单数英文 Special 仅在不含明确正片分集编号（如 S06E05）时才视为特别篇，防止单集标题 Special Delivery 误杀
+    if allow_bare_special and not _RE_SP_STRICT_MAIN_EP.search(cleaned):
+        ms = _RE_SP_EN_BARE_SPECIAL.search(cleaned)
+        if ms:
+            return ms.group(1)
+    return None
+
+
+def evaluate_sp_as_main_selection(
+    *,
+    torrent_title: str,
+    torrent_subtitle: str = "",
+    meta_season: Optional[int] = None,
+    meta_ep: Optional[int] = None,
+    meta_ep2: Optional[int] = None,
+    show_titles: Sequence[str] = (),
+    is_variety: bool = False,
+) -> Optional[Tuple[str, str]]:
+    """
+    选种阶段（ResourceSelection）SP / 番外 / 特别篇误入普通剧集正片季护栏：
+      - 跳过综艺（由综艺专属护栏处理）和 S00 特别篇订阅；
+      - 仅检查种子主标题（避免副标题里「含花絮/番外介绍」误杀）；
+      - 若标题或副标题包含「Complete / 全N集 / +SP / 含SP」或多集区间（如 E01-E26.SP）等混合合集提示，
+        放行交给 ResourceSubmit 按真实 file_list 判定；
+      - 否则命中独立 SP / OVA / OAD / 番外 / 特别篇 / 剧场版 标记时直接拦截。
+    """
+    if is_variety:
+        return None
+    if meta_season is not None and meta_season <= 0:
+        return None
+    t_title = str(torrent_title or "").strip()
+    if not t_title:
+        return None
+    marker = _extract_sp_marker(t_title, show_titles=show_titles)
+    if not marker:
+        return None
+    combined = f"{t_title} {torrent_subtitle or ''}"
+    if _RE_SP_MIXED_PACK_HINT.search(combined):
+        return None
+    # 若标题本身带明确多集区间（如 S01E01-E26 SP），视为混合合集交给 ResourceSubmit 核验 file_list
+    if meta_ep is not None and meta_ep2 is not None and (meta_ep2 - meta_ep + 1) >= 6:
+        return None
+    rm = _RE_RECUT_TITLE_EP_RANGE.search(t_title)
+    if rm and (int(rm.group(2)) - int(rm.group(1)) + 1) >= 6:
+        return None
+    s_label = f"S{int(meta_season):02d}" if meta_season else "正片季"
+    reason = f"疑似独立特别篇/番外资源（命中标记「{marker}」）误匹配为 {s_label} 正片，已自动跳过"
+    return marker, reason
+
+
+def evaluate_sp_as_main_submit(
+    *,
+    file_list: Sequence[str],
+    torrent_title: str = "",
+    meta_season: Optional[int] = None,
+    show_titles: Sequence[str] = (),
+    is_variety: bool = False,
+) -> Optional[Tuple[str, str]]:
+    """
+    提交下载器前（ResourceSubmit）按种子真实内部视频文件拦截纯 SP / 番外 / S00 资源误入正片季：
+      - 逐段检查路径：忽略含混合合集提示的根文件夹（如 S01.Complete+SP/），不因剧名或发布组误伤正片；
+      - 同时捕获「独立特别篇/剧场版/SP 目录 + 纯数字文件名」（如 `沧元图 特别篇/01.mkv`、`Show.S01.Special/01.mkv`）；
+      - 只要种子内包含至少 1 个普通正片季视频文件（例如正片全集附带花絮/SP），立即放行；
+      - 仅当种子内所有视频文件均为 S00 / SP / OVA / OAD / 番外 / 特别篇 / 剧场版时取消提交。
+    """
+    if is_variety:
+        return None
+    if meta_season is not None and meta_season <= 0:
+        return None
+    video_files = [str(f).strip() for f in (file_list or ()) if str(f).strip() and _is_recut_video_file(str(f))]
+    if not video_files:
+        return None
+
+    matched_markers: List[str] = []
+    for vf in video_files:
+        norm_f = vf.replace("\\", "/").lstrip("/")
+        parts = [p for p in norm_f.split("/") if p]
+        if not parts:
+            continue
+        base = parts[-1]
+        base_stem = os.path.splitext(base)[0]
+        dir_parts = parts[:-1]
+
+        s_num, _eps = _parse_main_video_season_eps(norm_f)
+        if s_num == 0:
+            matched_markers.append("S00")
+            continue
+
+        # 1) 检查文件自身是否带独立 SP/番外/特别篇/剧场版标记（已剥离剧名与发布组，且不误伤 S06E05.Special.Delivery）
+        fm = _extract_sp_marker(base_stem, show_titles=show_titles)
+        if fm:
+            matched_markers.append(fm)
+            continue
+
+        # 2) 检查子目录与独立非混合根目录（跳过带 Complete/+SP/全N集 等混合合集提示的根目录，防止 S01.Complete+SP/S01E01.mkv 误杀）
+        dir_marker: Optional[str] = None
+        for idx, seg in enumerate(dir_parts):
+            is_root = (idx == 0)
+            if _RE_SP_SUBDIR_NON_MAIN.fullmatch(seg.strip()):
+                dir_marker = seg.strip()
+                break
+            if is_root:
+                if _RE_SP_MIXED_PACK_HINT.search(seg):
+                    continue
+                rm_root = _RE_RECUT_TITLE_EP_RANGE.search(seg)
+                if rm_root and (int(rm_root.group(2)) - int(rm_root.group(1)) + 1) >= 6:
+                    continue
+            sm = _extract_sp_marker(seg, show_titles=show_titles)
+            if sm and (not is_root or not _RE_SP_STRICT_MAIN_EP.search(base_stem)):
+                dir_marker = sm
+                break
+        if dir_marker:
+            matched_markers.append(dir_marker)
+            continue
+
+        # 存在至少 1 个正常正片视频文件 -> 混合整季包放行
+        return None
+
+    if not matched_markers:
+        return None
+    uniq = " / ".join(dict.fromkeys(matched_markers))
+    s_label = f"S{int(meta_season):02d}" if meta_season else "正片季"
+    reason = f"种子内全部 {len(video_files)} 个视频文件均为特别篇/番外/非正片（{uniq}），已阻止误入 {s_label} 正片下载"
+    return uniq, reason

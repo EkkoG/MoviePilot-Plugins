@@ -7141,5 +7141,403 @@ def test_v264_recut_episode_overflow_rules_and_hooks():
         assert "综艺非正片" in (ev_sub_var.reason or "")
 
 
+def test_v265_remake_year_and_sp_as_main_guards():
+    """覆盖 v2.6.5 跨年份翻拍/错季年份护栏与 SP/番外误入正片护栏的规则层与双事件钩子。"""
+    mod, PluginCls, FakeEvent, _FakeMSH = _load_plugin_class()
+    plugin = PluginCls()
+    plugin.init_plugin({"enabled": True, "enable_download_guard": True, "enable_variety_guard": True, "notify": False})
+
+    # 1) 真实案例：倚天屠龙记 (2002) 拦截 1986 版，放行 2003 版（+1 年）
+    hit_1986 = guard_rules.evaluate_remake_year_mismatch(
+        media_type="tv",
+        torrent_title="New Heavenly Sword and Dragon Sabre S01 1986 1080p MyTVSuper WEB-DL H.265-HHWEB",
+        media_year=2002,
+        show_titles=["倚天屠龙记"],
+        meta_season=1,
+    )
+    assert hit_1986 is not None and hit_1986[0] == 1986 and hit_1986[2] == "remake_year_mismatch"
+
+    assert guard_rules.evaluate_remake_year_mismatch(
+        media_type="tv",
+        torrent_title="[大陆][倚天屠龙记][The.Heaven.Sword.And.The.Dragon.Sabre.2003.2160p.WEB-DL.H.265]",
+        media_year=2002,
+        show_titles=["倚天屠龙记"],
+        meta_season=1,
+    ) is None
+
+    # 2) 真实案例：神探狄仁杰 (2004) 多季剧 S01 拦截 2010 年（对应 S04），放行 S01 2004 与 S03 2008
+    dee_seasons = {1: 2004, 2: 2006, 3: 2008, 4: 2010}
+    hit_dee = guard_rules.evaluate_remake_year_mismatch(
+        media_type="tv",
+        torrent_title="Detective Dee S01 2010 2160p WEB-DL H265 AAC-ADWeb",
+        media_year=2004,
+        show_titles=["神探狄仁杰"],
+        meta_season=1,
+        season_years=dee_seasons,
+    )
+    assert hit_dee is not None and hit_dee[0] == 2010 and hit_dee[2] == "wrong_season_year_mismatch"
+    assert guard_rules.evaluate_remake_year_mismatch(
+        media_type="tv",
+        torrent_title="Detective Dee 2004 S01 Complete WEB-DL 4K HEVC-CMCTV",
+        media_year=2004,
+        show_titles=["神探狄仁杰"],
+        meta_season=1,
+        season_years=dee_seasons,
+    ) is None
+    assert guard_rules.evaluate_remake_year_mismatch(
+        media_type="tv",
+        torrent_title="Amazing Detective Di Renjie 2008 S03 Complete 2160p WEB-DL",
+        media_year=2004,
+        show_titles=["神探狄仁杰"],
+        meta_season=3,
+        season_years=dee_seasons,
+    ) is None
+
+    # 3) 真实案例：攻壳机动队 (1995) 电影拦截 2017 真人版，放行 1995 原版、重映修复版、合集与片名自带年份
+    hit_gits = guard_rules.evaluate_remake_year_mismatch(
+        media_type="movie",
+        torrent_title="Ghost in the Shell 2017 BluRay 2160p x265 10bit HDR 4Audio mUHD-FRDS",
+        media_year=1995,
+        show_titles=["攻壳机动队", "Ghost in the Shell"],
+    )
+    assert hit_gits is not None and hit_gits[0] == 2017 and hit_gits[2] == "remake_year_mismatch"
+    assert guard_rules.evaluate_remake_year_mismatch(
+        media_type="movie",
+        torrent_title="Ghost in the Shell 1995 RERiP 2160p BluRay DoVi",
+        media_year=1995,
+        show_titles=["攻壳机动队", "Ghost in the Shell"],
+    ) is None
+    assert guard_rules.evaluate_remake_year_mismatch(
+        media_type="movie",
+        torrent_title="Ghost in the Shell 2020 Remastered 2160p BluRay",
+        media_year=1995,
+        show_titles=["攻壳机动队", "Ghost in the Shell"],
+    ) is None
+    assert guard_rules.evaluate_remake_year_mismatch(
+        media_type="movie",
+        torrent_title="Ghost in the Shell Trilogy 1995-2004 Complete Collection 2160p",
+        media_year=1995,
+        show_titles=["攻壳机动队", "Ghost in the Shell"],
+    ) is None
+
+    # 4) 剧名自带历史年份、单季长篇年番、多季合集包均绝不误杀
+    assert guard_rules.evaluate_remake_year_mismatch(
+        media_type="tv",
+        torrent_title="1923 S01 2160p WEB-DL H265-GRP",
+        media_year=2022,
+        show_titles=["1923"],
+        meta_season=1,
+    ) is None
+    assert guard_rules.evaluate_remake_year_mismatch(
+        media_type="movie",
+        torrent_title="Back to 1942 2012 1080p BluRay x264-GRP",
+        media_year=2012,
+        show_titles=["一九四二"],
+    ) is None
+    assert guard_rules.evaluate_remake_year_mismatch(
+        media_type="tv",
+        torrent_title="Swallowed Star S01 2026 2160p WEB-DL-ADWeb",
+        media_year=2020,
+        show_titles=["吞噬星空"],
+        meta_season=1,
+        season_years={1: 2020},
+    ) is None
+    assert guard_rules.evaluate_remake_year_mismatch(
+        media_type="tv",
+        torrent_title="Detective Dee S01-S04 2004-2010 Complete 1080p",
+        media_year=2004,
+        show_titles=["神探狄仁杰"],
+        meta_season=1,
+        meta_end_season=4,
+        season_years=dee_seasons,
+    ) is None
+
+    # 5) 真实案例：沧元图 SP 番外误入正片季，在选种与提交两层均拦截；混合整季包/剧名含 Special/S00 放行
+    sp_hit = guard_rules.evaluate_sp_as_main_selection(
+        torrent_title="Azure Legacy S01 SP 2023 2160p WEB-DL H265 AAC-ADWeb",
+        torrent_subtitle="沧元图 特别篇",
+        meta_season=1,
+        show_titles=["沧元图", "Azure Legacy"],
+    )
+    assert sp_hit is not None and sp_hit[0].upper() == "SP"
+
+    # 含 SP 的混合整季包在选种阶段放行，交由 ResourceSubmit 看 file_list
+    assert guard_rules.evaluate_sp_as_main_selection(
+        torrent_title="Azure Legacy S01 Complete + SP 2023 2160p WEB-DL",
+        torrent_subtitle="沧元图 第一季 全26集+SP",
+        meta_season=1,
+        show_titles=["沧元图", "Azure Legacy"],
+    ) is None
+    # 剧名本身含 Special 时不误判
+    assert guard_rules.evaluate_sp_as_main_selection(
+        torrent_title="Special Ops Lioness S01E01 2023 2160p WEB-DL",
+        meta_season=1,
+        show_titles=["Special Ops: Lioness", "Special Ops Lioness"],
+    ) is None
+    # S00 订阅本身允许 SP
+    assert guard_rules.evaluate_sp_as_main_selection(
+        torrent_title="Azure Legacy S00 SP01 2023 2160p WEB-DL",
+        meta_season=0,
+        show_titles=["沧元图"],
+    ) is None
+
+    # ResourceSubmit 阶段：纯 SP 文件列表拦截，混合正片+SP 放行
+    sub_sp_hit = guard_rules.evaluate_sp_as_main_submit(
+        file_list=[
+            "Azure.Legacy.S01.SP01.2023.2160p.mkv",
+            "Azure.Legacy.S01.SP02.2023.2160p.mkv",
+            "Azure.Legacy.S01.SP01.nfo",
+        ],
+        torrent_title="Azure Legacy S01 SP 2023 2160p WEB-DL",
+        meta_season=1,
+        show_titles=["沧元图", "Azure Legacy"],
+    )
+    assert sub_sp_hit is not None
+
+    assert guard_rules.evaluate_sp_as_main_submit(
+        file_list=[
+            "Azure.Legacy.S01E01.2023.2160p.mkv",
+            "Azure.Legacy.S01E02.2023.2160p.mkv",
+            "Azure.Legacy.S01.SP01.2023.2160p.mkv",
+        ],
+        torrent_title="Azure Legacy S01 Complete + SP 2023 2160p",
+        meta_season=1,
+        show_titles=["沧元图", "Azure Legacy"],
+    ) is None
+
+    # 6) 双事件钩子端到端验证（自动订阅拦截、手动下载放行、拦截记录落盘）
+    media_yt = SimpleNamespace(type="电视剧", tmdb_id=200201, title="倚天屠龙记", year="2002", genre_ids=[18])
+    ctx_1986 = SimpleNamespace(
+        media_info=media_yt,
+        meta_info=SimpleNamespace(type="电视剧", name="倚天屠龙记", begin_season=1, end_season=None, begin_episode=None, end_episode=None),
+        torrent_info=SimpleNamespace(title="New Heavenly Sword and Dragon Sabre S01 1986 1080p MyTVSuper", description=""),
+    )
+    ctx_2003 = SimpleNamespace(
+        media_info=media_yt,
+        meta_info=SimpleNamespace(type="电视剧", name="倚天屠龙记", begin_season=1, end_season=None, begin_episode=None, end_episode=None),
+        torrent_info=SimpleNamespace(title="The Heaven Sword And The Dragon Sabre 2003 2160p WEB-DL", description=""),
+    )
+    ev_sel = SimpleNamespace(origin="Subscribe", contexts=[ctx_1986, ctx_2003], updated=False, updated_contexts=None, source=None)
+    plugin.handle_resource_selection(FakeEvent(ev_sel))
+    assert ev_sel.updated is True and len(ev_sel.updated_contexts) == 1 and ev_sel.updated_contexts[0] is ctx_2003
+
+    # 电影跨年份在 ResourceSelection 与 ResourceSubmit 均拦截，手动放行
+    media_mv = SimpleNamespace(type="电影", tmdb_id=9323, title="攻壳机动队", en_title="Ghost in the Shell", year="1995")
+    ctx_mv_bad = SimpleNamespace(
+        media_info=media_mv,
+        meta_info=SimpleNamespace(type="电影", name="攻壳机动队"),
+        torrent_info=SimpleNamespace(title="Ghost in the Shell 2017 BluRay 2160p HDR-FRDS", description=""),
+    )
+    ev_mv_sel = SimpleNamespace(origin="Subscribe", contexts=[ctx_mv_bad], updated=False, updated_contexts=None, source=None)
+    plugin.handle_resource_selection(FakeEvent(ev_mv_sel))
+    assert ev_mv_sel.updated is True and ev_mv_sel.updated_contexts == []
+
+    ev_mv_manual = SimpleNamespace(origin="Manual", contexts=[ctx_mv_bad], updated=False, updated_contexts=None, source=None)
+    plugin.handle_resource_selection(FakeEvent(ev_mv_manual))
+    assert ev_mv_manual.updated is False
+
+    ev_mv_sub = SimpleNamespace(context=ctx_mv_bad, file_list=["Ghost.in.the.Shell.2017.2160p.mkv"], user_specified=False, cancel=False, source=None, reason=None, options={})
+    plugin.handle_resource_submit(FakeEvent(ev_mv_sub))
+    assert ev_mv_sub.cancel is True
+
+    # 沧元图 SP 在 ResourceSubmit 拦截并写入 intercepted_transfers
+    media_cyt = SimpleNamespace(type="电视剧", tmdb_id=227700, title="沧元图", en_title="Azure Legacy", year="2023", genre_ids=[16])
+    ctx_cyt_sp = SimpleNamespace(
+        media_info=media_cyt,
+        meta_info=SimpleNamespace(type="电视剧", name="沧元图", begin_season=1, end_season=None, begin_episode=27, end_episode=30),
+        torrent_info=SimpleNamespace(title="Azure Legacy S01 SP 2023 2160p WEB-DL-ADWeb", description=""),
+    )
+    ev_sp_sub = SimpleNamespace(
+        context=ctx_cyt_sp,
+        file_list=["Azure.Legacy.S01.SP01.mkv", "Azure.Legacy.S01.SP02.mkv"],
+        user_specified=False,
+        cancel=False,
+        source=None,
+        reason=None,
+        options={},
+    )
+    plugin.handle_resource_submit(FakeEvent(ev_sp_sub))
+    assert ev_sp_sub.cancel is True
+    records = plugin.get_data("intercepted_transfers") or []
+    assert any(r.get("reason_code") == "sp_as_main_episode" for r in records)
+    assert any(r.get("reason_code") == "remake_year_mismatch" for r in records)
+
+    # 7) 冷审查回归覆盖（全部 9 项）
+    # 7a) TmdbSeasonInfo 使用 air_year（非 air_date），验证缓存与在线查季不抛 AttributeError
+    with plugin._tmdb_cache_lock:
+        plugin._tmdb_seasons_cache[44277] = (
+            time.monotonic() + 300,
+            [
+                guard_rules.TmdbSeasonInfo(season_number=1, episode_count=27, air_year=2004, name="第一季"),
+                guard_rules.TmdbSeasonInfo(season_number=4, episode_count=44, air_year=2010, name="第四季"),
+            ],
+        )
+    assert plugin._get_season_years_no_io(44277) == {1: 2004, 4: 2010}
+    assert plugin._get_season_years_cached(44277) == {1: 2004, 4: 2010}
+
+    # 7b) 连载剧 meta_season=None 且标题无季号时不抛 TypeError
+    media_ong = SimpleNamespace(
+        type="电视剧", tmdb_id=44277, title="连载测试", year="2020", status="Returning Series", genre_ids=[18]
+    )
+    ctx_ong = SimpleNamespace(
+        media_info=media_ong,
+        meta_info=SimpleNamespace(type="电视剧", name="连载测试", begin_season=None, end_season=None, begin_episode=None, end_episode=None),
+        torrent_info=SimpleNamespace(title="Ongoing.Show.2026.2160p.WEB-DL", description=""),
+    )
+    ev_ong = SimpleNamespace(origin="Subscribe", contexts=[ctx_ong], updated=False, updated_contexts=None, source=None)
+    plugin.handle_resource_selection(FakeEvent(ev_ong))
+    assert ev_ong.updated is False
+
+    # 7c) S00 订阅（meta_season == 0）不被回退为 S01，前传特别篇放行
+    ctx_s00 = SimpleNamespace(
+        media_info=SimpleNamespace(type="电视剧", tmdb_id=200201, title="倚天屠龙记", year="2002", genre_ids=[18]),
+        meta_info=SimpleNamespace(type="电视剧", name="倚天屠龙记", begin_season=0, end_season=None, begin_episode=1, end_episode=None),
+        torrent_info=SimpleNamespace(title="Show S01 SP 1999 1080p WEB-DL", description=""),
+    )
+    ev_s00 = SimpleNamespace(origin="Subscribe", contexts=[ctx_s00], updated=False, updated_contexts=None, source=None)
+    plugin.handle_resource_selection(FakeEvent(ev_s00))
+    assert ev_s00.updated is False
+
+    # 7d) 西方/PT 常见 S02+ 携带剧集首播年（media_year == S01 年份）绝不被规则 B 误杀
+    got_seasons = {1: 2011, 2: 2012, 3: 2013, 4: 2014, 5: 2015}
+    assert guard_rules.evaluate_remake_year_mismatch(
+        media_type="tv",
+        torrent_title="Game.of.Thrones.2011.S04.Complete.2160p.BluRay",
+        media_year=2011,
+        show_titles=["权力的游戏", "Game of Thrones"],
+        meta_season=4,
+        season_years=got_seasons,
+    ) is None
+    assert guard_rules.evaluate_remake_year_mismatch(
+        media_type="tv",
+        torrent_title="Doctor.Who.2005.S10E01.1080p.BluRay",
+        media_year=2005,
+        show_titles=["神秘博士", "Doctor Who"],
+        meta_season=10,
+        season_years={1: 2005, 10: 2017},
+    ) is None
+
+    # 7e) 混合根目录 (+SP)、剧名含非正片词、发布组 -SP/-PV 在 ResourceSubmit 均放行
+    assert guard_rules.evaluate_sp_as_main_submit(
+        file_list=[
+            "Azure.Legacy.S01.Complete+SP/Azure.Legacy.S01E01.2023.2160p.mkv",
+            "Azure.Legacy.S01.Complete+SP/Azure.Legacy.S01.SP01.2023.2160p.mkv",
+        ],
+        torrent_title="Azure Legacy S01 Complete+SP 2023 2160p",
+        meta_season=1,
+        show_titles=["沧元图", "Azure Legacy"],
+    ) is None
+    for ok_file, ok_title in [
+        ("Interview.with.the.Vampire.S01E01.1080p.WEB-DL.mkv", "Interview with the Vampire"),
+        ("Trailer.Park.Boys.S01E01.1080p.WEB-DL.mkv", "Trailer Park Boys"),
+        ("Making.a.Murderer.S01E01.1080p.WEB-DL.mkv", "Making a Murderer"),
+        ("Breaking.Bad.S01E01.1080p.WEB-DL-SP.mkv", "Breaking Bad"),
+        ("Breaking.Bad.S01E01.1080p.WEB-DL-PV.mkv", "Breaking Bad"),
+    ]:
+        assert guard_rules.evaluate_sp_as_main_submit(
+            file_list=[ok_file],
+            torrent_title=ok_file,
+            meta_season=1,
+            show_titles=[ok_title],
+        ) is None
+
+    # 7f) 标点归一化剧名、单集标题含 Special、以及 S01E01-E26.SP 多集混合包均放行
+    assert guard_rules.evaluate_sp_as_main_selection(
+        torrent_title="Special.Ops.Lioness.S01E01.2023.2160p.WEB-DL",
+        meta_season=1,
+        show_titles=["Special Ops: Lioness"],
+    ) is None
+    assert guard_rules.evaluate_sp_as_main_submit(
+        file_list=["Special.Ops.Lioness.S01E01.2023.2160p.WEB-DL.mkv"],
+        meta_season=1,
+        show_titles=["Special Ops: Lioness"],
+    ) is None
+    assert guard_rules.evaluate_sp_as_main_selection(
+        torrent_title="The.Rookie.S06E05.Special.Delivery.1080p.WEB-DL.H264-NTb",
+        meta_season=6,
+        show_titles=["The Rookie"],
+    ) is None
+    assert guard_rules.evaluate_sp_as_main_submit(
+        file_list=["The.Rookie.S06E05.Special.Delivery.1080p.WEB-DL.H264-NTb.mkv"],
+        meta_season=6,
+        show_titles=["The Rookie"],
+    ) is None
+    assert guard_rules.evaluate_sp_as_main_selection(
+        torrent_title="Some.Anime.S01E01-E26.SP.1080p.WEB-DL",
+        meta_season=1,
+        meta_ep=1,
+        meta_ep2=26,
+        show_titles=["Some Anime"],
+    ) is None
+
+    # 7g) 1920*1080 / 1920_1080 / 1920 x 1080 / 2000 kbps 不被误抽为年份；4K Restoration 放行
+    assert guard_rules.evaluate_remake_year_mismatch(
+        media_type="tv",
+        torrent_title="Some.Show.S01.1920*1080.2000 kbps.WEB-DL",
+        media_year=2024,
+        show_titles=["Some Show"],
+        meta_season=1,
+    ) is None
+    assert guard_rules.evaluate_remake_year_mismatch(
+        media_type="movie",
+        torrent_title="Some.Movie.1920_1080.1920 x 1080.WEB-DL",
+        media_year=2024,
+        show_titles=["Some Movie"],
+    ) is None
+    assert guard_rules.evaluate_remake_year_mismatch(
+        media_type="movie",
+        torrent_title="Ghost in the Shell 2020 4K Restoration 2160p BluRay",
+        media_year=1995,
+        show_titles=["Ghost in the Shell"],
+    ) is None
+
+    # 7h) media_info.year 为空时回退 first_air_date / release_date
+    media_fallback_yr = SimpleNamespace(
+        type="电影", tmdb_id=9323, title="攻壳机动队", en_title="Ghost in the Shell", year=None, release_date="1995-11-18"
+    )
+    ctx_fb = SimpleNamespace(
+        media_info=media_fallback_yr,
+        meta_info=SimpleNamespace(type="电影", name="攻壳机动队"),
+        torrent_info=SimpleNamespace(title="Ghost in the Shell 2017 BluRay 2160p", description=""),
+    )
+    ev_fb = SimpleNamespace(origin="Subscribe", contexts=[ctx_fb], updated=False, updated_contexts=None, source=None)
+    plugin.handle_resource_selection(FakeEvent(ev_fb))
+    assert ev_fb.updated is True and ev_fb.updated_contexts == []
+
+    # 7i) 嵌套 特别篇/剧场版/Special 目录 + 纯数字文件名在 ResourceSubmit 准确拦截
+    for bad_files in [
+        ["沧元图 特别篇/01.mkv", "沧元图 特别篇/02.mkv"],
+        ["沧元图 剧场版/Movie.mkv"],
+        ["Azure.Legacy.S01.Special/01.mkv", "Azure.Legacy.S01.Special/02.mkv"],
+    ]:
+        assert guard_rules.evaluate_sp_as_main_submit(
+            file_list=bad_files,
+            meta_season=1,
+            show_titles=["沧元图", "Azure Legacy"],
+        ) is not None
+
+    # 7j) Round 2 回归：下划线分隔片名正常提取年份，且 S01E01-E26.SP 混合根目录下纯数字分集不被误杀
+    assert guard_rules.parse_year("Show_Name_2024_S01E01.mkv") == 2024
+    assert guard_rules.parse_year("Ghost_in_the_Shell_2017_2160p_BluRay.mkv") == 2017
+    assert guard_rules.evaluate_remake_year_mismatch(
+        media_type="movie",
+        torrent_title="Ghost_in_the_Shell_2017_2160p_BluRay-FRDS",
+        media_year=1995,
+        show_titles=["Ghost in the Shell"],
+    ) is not None
+    assert guard_rules.evaluate_sp_as_main_submit(
+        file_list=[
+            "Azure.Legacy.S01E01-E26.SP.2023/01.mkv",
+            "Azure.Legacy.S01E01-E26.SP.2023/02.mkv",
+            "Azure.Legacy.S01E01-E26.SP.2023/SP01.mkv",
+        ],
+        torrent_title="Azure.Legacy.S01E01-E26.SP.2023.2160p.WEB-DL",
+        meta_season=1,
+        show_titles=["沧元图", "Azure Legacy"],
+    ) is None
+
+
+
+
 
 
