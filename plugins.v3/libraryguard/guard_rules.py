@@ -416,7 +416,7 @@ class GuardConfig:
     enable_rename_align: bool = True
     enable_duplicate_folder_guard: bool = True
     enable_subscribe_prerule: bool = True
-    enable_smart_sub_rules: bool = True
+    enable_smart_sub_rules: bool = False
     auto_unblock_subs: bool = True
     enable_pt_probe_for_llm: bool = True
     enable_variety_guard: bool = True

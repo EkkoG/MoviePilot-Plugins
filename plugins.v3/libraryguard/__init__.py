@@ -502,7 +502,7 @@ class LibraryGuard(_PluginBase):
         "自动重试文件转移临时失败、刷新已覆盖的 .strm 媒体信息。"
     )
     plugin_icon = "Emby_A.png"
-    plugin_version = "2.6.6"
+    plugin_version = "2.6.7"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "libraryguard_"
@@ -567,7 +567,7 @@ class LibraryGuard(_PluginBase):
         self._enable_rename_align: bool = True
         self._enable_duplicate_folder_guard: bool = True
         self._enable_subscribe_prerule: bool = True
-        self._enable_smart_sub_rules: bool = True
+        self._enable_smart_sub_rules: bool = False
         self._auto_unblock_subs: bool = True
         self._enable_pt_probe_for_llm: bool = True
         self._enable_variety_guard: bool = True
@@ -626,7 +626,7 @@ class LibraryGuard(_PluginBase):
             self._enable_rename_align = bool(config.get("enable_rename_align", True))
             self._enable_duplicate_folder_guard = bool(config.get("enable_duplicate_folder_guard", True))
             self._enable_subscribe_prerule = bool(config.get("enable_subscribe_prerule", True))
-            self._enable_smart_sub_rules = bool(config.get("enable_smart_sub_rules", True))
+            self._enable_smart_sub_rules = bool(config.get("enable_smart_sub_rules", False))
             self._auto_unblock_subs = bool(config.get("auto_unblock_subs", True))
             self._enable_pt_probe_for_llm = bool(config.get("enable_pt_probe_for_llm", True))
             self._enable_variety_guard = bool(config.get("enable_variety_guard", True))
@@ -7300,11 +7300,15 @@ class LibraryGuard(_PluginBase):
                             continue
                         s1_eps = season_eps or self._get_tmdb_episodes_cached(int(tid), 1)
                         if s1_eps:
+                            sample_year = next(
+                                (y for ps in verdict.positive_samples if (y := parse_year(ps)) is not None),
+                                None,
+                            )
                             cour_est = estimate_cour_episode_offset(
                                 s1_eps,
                                 target_season=1,
                                 declared_season=None,
-                                torrent_year=datetime.now(host_tz).year,
+                                torrent_year=sample_year if sample_year is not None else datetime.now(host_tz).year,
                             )
                         if cour_est is None or cour_est.confidence != "exact" or cour_est.offset <= 0:
                             continue
@@ -9235,7 +9239,7 @@ class LibraryGuard(_PluginBase):
                 "props": {"dense": True},
                 "content": [
                     self._build_form_switch("enable_subscribe_prerule", "订阅自动预配识别词"),
-                    self._build_form_switch("enable_smart_sub_rules", "智能预填清晰度与综艺过滤"),
+                    self._build_form_switch("enable_smart_sub_rules", "订阅自动预填清晰度与特效"),
                     self._build_form_switch("auto_unblock_subs", "受阻订阅自动松绑"),
                 ],
             },
@@ -9517,7 +9521,7 @@ class LibraryGuard(_PluginBase):
             "enable_rename_align": True,
             "enable_duplicate_folder_guard": True,
             "enable_subscribe_prerule": True,
-            "enable_smart_sub_rules": True,
+            "enable_smart_sub_rules": False,
             "auto_unblock_subs": True,
             "enable_pt_probe_for_llm": True,
             "enable_variety_guard": True,
