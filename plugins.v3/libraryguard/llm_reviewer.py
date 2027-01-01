@@ -540,7 +540,7 @@ def build_subscription_prerule_prompt(
             "1. 分辨率 resolution 仅可留空 \"\" 或填写 MoviePilot 标准值：\"4K|2160p|x2160\" / \"1080[pi]|x1080\" / \"720[pi]|x720\"。\n"
             "   - 只有当 pt_live_inventory 明确显示站内存在稳定的有种 4K 资源（seeded_4k_count >= 1）时才考虑填 4K；"
             "若站内没有有种 4K、或 4K 全是 0 做种死种，必须留空 \"\" 让主程序正常下载 1080p，绝不可盲目锁死 4K 卡住下载。\n"
-            "2. 特效 effect 仅可留空 \"\" 或填写标准值（\"[\\\\s.]+HDR[\\\\s.]+|HDR10|HDR10\\\\+\" 等），默认强烈建议留空 \"\" 避免卡死普通版本。\n"
+            "2. 特效 effect 必须留空 \"\"（不预填锁死特效，HDR/杜比视界交由全局规则组与洗版自动升级）。\n"
             "3. 若为综艺（is_variety=true）且当前 exclude 为空：请结合站内样本审阅 candidate_variety_exclude，"
             "在 sub_fields.apply_variety_exclude 中返回 true 或 false（确认应写入排除词或跳过）；如需微调正则可在 sub_fields.exclude 给出完整正则，"
             "若 variety_plus_dynamic=true 请勿在 exclude 中写死「加更」或「Plus」（加更交由下载提交前按 TMDB 特别篇实时判断）。\n"

@@ -502,7 +502,7 @@ class LibraryGuard(_PluginBase):
         "自动重试文件转移临时失败、刷新已覆盖的 .strm 媒体信息。"
     )
     plugin_icon = "Emby_A.png"
-    plugin_version = "2.6.7"
+    plugin_version = "2.6.8"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "libraryguard_"
@@ -2302,8 +2302,8 @@ class LibraryGuard(_PluginBase):
                 or self._stop_event.is_set()
             ):
                 return {"updated": False, "reason": "非剧集订阅"}
-            if str(sub.get("resolution") or "").strip() and str(sub.get("effect") or "").strip():
-                return {"updated": False, "reason": "电影订阅已配置清晰度与特效"}
+            if str(sub.get("resolution") or "").strip():
+                return {"updated": False, "reason": "电影订阅已配置清晰度"}
             movie_rev_key = f"movie_fields:{sub_id}"
             with self._data_lock:
                 reviewed_map = self._load_dict_data("sub_prerule_reviewed")
@@ -2350,11 +2350,8 @@ class LibraryGuard(_PluginBase):
                     self.save_data("sub_prerule_reviewed", cur_rev)
 
             proposed_sf: Dict[str, Any] = {}
-            if plan.parsed_ok:
-                if plan.set_resolution:
-                    proposed_sf["resolution"] = plan.set_resolution
-                if plan.set_effect:
-                    proposed_sf["effect"] = plan.set_effect
+            if plan.parsed_ok and plan.set_resolution:
+                proposed_sf["resolution"] = plan.set_resolution
             validated_sf, _rej = validate_sub_field_updates(
                 sub,
                 set_fields=proposed_sf,
@@ -2519,7 +2516,7 @@ class LibraryGuard(_PluginBase):
             active_cfg.enable_smart_sub_rules
             and active_cfg.enable_pt_probe_for_llm
             and not is_full_or_non_tv_wash_subscription(sub)
-            and (not str(sub.get("resolution") or "").strip() or not str(sub.get("effect") or "").strip())
+            and not str(sub.get("resolution") or "").strip()
             and not already_field_reviewed
         )
         needs_rule_plan = bool(
@@ -2675,7 +2672,7 @@ class LibraryGuard(_PluginBase):
                     v_ledger.insert(0, v_rec)
                     self.save_data("sub_variety_ledger", v_ledger[:_MAX_RULE_HISTORY])
 
-        # A2) 智能清晰度/特效预填（仅针对当前为空的字段，且必须有目标季站内真实做种佐证）
+        # A2) 智能清晰度预填（仅限 resolution，绝不自动锁死特效；必须有目标季站内真实做种佐证）
         field_updates_applied: Dict[str, Optional[str]] = {}
         if (
             can_smart_fields
@@ -2687,8 +2684,6 @@ class LibraryGuard(_PluginBase):
             proposed_sf: Dict[str, Any] = {}
             if plan.set_resolution:
                 proposed_sf["resolution"] = plan.set_resolution
-            if plan.set_effect:
-                proposed_sf["effect"] = plan.set_effect
             if proposed_sf:
                 validated_sf, _rej = validate_sub_field_updates(
                     sub,
@@ -9239,7 +9234,7 @@ class LibraryGuard(_PluginBase):
                 "props": {"dense": True},
                 "content": [
                     self._build_form_switch("enable_subscribe_prerule", "订阅自动预配识别词"),
-                    self._build_form_switch("enable_smart_sub_rules", "订阅自动预填清晰度与特效"),
+                    self._build_form_switch("enable_smart_sub_rules", "订阅自动预填清晰度"),
                     self._build_form_switch("auto_unblock_subs", "受阻订阅自动松绑"),
                 ],
             },

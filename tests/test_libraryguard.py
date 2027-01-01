@@ -5348,7 +5348,7 @@ def test_v250_pt_aware_preprovision_tv_movie_and_cleanup():
         {
             "rules": [],
             "skip_reason": "站内种子已全部标准标注 S02，无需写识别词",
-            "sub_fields": {"resolution": "4K|2160p|x2160", "effect": "", "reason": "站内已有稳定 4K 做种"},
+            "sub_fields": {"resolution": "4K|2160p|x2160", "effect": "HDR", "reason": "站内已有稳定 4K 做种"},
         }
     )
     with (
