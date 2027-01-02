@@ -2460,12 +2460,13 @@ def test_v160_four_new_tools_and_lean_tool_prompt():
     s_tv = json.loads(rt.dispatch_sync("get_similar_works", {"tmdb_id": 401, "media_type": "tv"}))
     assert s_tv["items"][0]["eligible"] is False and "tv:405:s1" not in rt.discovered_candidates
 
-    # 5. 工具优先提示词验证：含 pick_count/优先级排序、关闭 PT 时不提 4K 有种、开启工具时也完整保留简介供大模型直接语义初筛
+    # 5. 工具优先提示词验证：含 pick_count/优先级排序、查种结果绝不写进推荐语、开启工具时也完整保留简介供大模型直接语义初筛
     sys_t, usr_t = disc_mod.build_llm_prompt(shortlist, 2, ["科幻"], tools_enabled=True, pt_check_enabled=True, web_search_enabled=True)
     sys_no_pt, _usr_no_pt = disc_mod.build_llm_prompt(shortlist, 2, ["科幻"], tools_enabled=True, pt_check_enabled=False, web_search_enabled=False)
     sys_f, usr_f = disc_mod.build_llm_prompt(shortlist, 2, ["科幻"], tools_enabled=False)
     assert "discover_by_filters" in sys_t and "pick_count" in sys_t and "优先级" in sys_t
-    assert "中字/4K 有种" in sys_t and "中字/4K 有种" not in sys_no_pt
+    assert "check_pt_availability" in sys_t and "check_pt_availability" not in sys_no_pt
+    assert "绝不要把 4K、中字、有种或做种情况写进推荐语" in sys_t
     assert "冗长简介文本" in usr_t
     assert "冗长简介文本" in usr_f
 
@@ -3468,6 +3469,81 @@ def test_v1110_llm_first_rich_overview_and_expanded_budgets():
     usr_obj = json.loads(usr_p)
     ov_val = usr_obj["candidates"][0]["ov"]
     assert "\x00" not in ov_val and "\n" not in ov_val and "第一行" in ov_val and "第二行" in ov_val
+
+
+def test_v1111_natural_recommendation_copy_and_notify_format():
+    plugin_mod, disc_mod, _stubs = _load_smartdiscover_plugin_module()
+
+    # 1. 渠道名不再暴露“AI 跨圈层发掘”等系统黑话
+    assert "AI" not in disc_mod.CHANNEL_LABELS["llm_pick"]
+    assert "跨圈层" not in disc_mod.CHANNEL_LABELS["llm_pick"]
+
+    # 2. 三阶段提示词均约束自然口语、禁用 4K有种/豆瓣分数尾巴与 AI 影评套话
+    snap = disc_mod.MediaLibrarySnapshot(total_movies=5, user_count=1)
+    cfg = disc_mod.DiscoveryConfig()
+    cand = disc_mod.DiscoveryCandidate(media_type="movie", tmdb_id=101, title="暗战", year="1999", vote_average=7.4)
+
+    tp_sys, _ = disc_mod.build_llm_taste_profile_prompt(snap)
+    assert "排比" in tp_sys
+
+    bs_sys, _ = disc_mod.build_llm_brainstorm_prompt(snap, cfg)
+    assert "熟人随口安利" in bs_sys and "交织" in bs_sys
+
+    for tools_flag in (True, False):
+        cur_sys, _ = disc_mod.build_llm_prompt([cand], 2, ["犯罪"], tools_enabled=tools_flag, pt_check_enabled=True)
+        assert "熟人随口安利" in cur_sys
+        assert "严禁写任何查种/画质/字幕/分数/时长/集数参数" in cur_sys
+        assert "交织" in cur_sys and "围坐看" in cur_sys
+        assert "中字/4K 有种" not in cur_sys
+
+    # 3. 无 AI 兜底文案去掉跨圈层/宝藏/口味重合/评分达标/尚未入库等算法腔与重复分数后缀
+    for ch in ("llm_pick", "seed_movie", "seed_short_series", "sequel", "douban_wish", "douban"):
+        c = disc_mod.DiscoveryCandidate(
+            media_type="tv" if ch == "seed_short_series" else "movie",
+            tmdb_id=200,
+            title="样例片",
+            year="2020",
+            channel=ch,
+            source_seed_title="暗战",
+            vote_average=8.2,
+            douban_rating=8.6,
+            episode_count=10,
+            matched_users={"u1", "u2"},
+            is_hidden_gem=True,
+        )
+        reason = disc_mod.build_default_reason(c)
+        for banned in ("跨圈层", "宝藏", "口味重合", "评分达标", "尚未入库", "TMDB", "4K"):
+            assert banned not in reason
+
+    # 4. 推送消息格式：优先展示豆瓣评分，剧集带集数，不输出“AI 跨圈层发掘”
+    line_tv = plugin_mod.SmartDiscover._format_notify_item_line(
+        {
+            "display_title": "奇巧计程车 第1季",
+            "media_type": "tv",
+            "year": "2021",
+            "episode_count": 13,
+            "rating": 8.2,
+            "douban_rating": 9.4,
+            "channel_label": "延伸推荐",
+            "reason": "一辆午夜出租车把一群古怪乘客串成一桩失踪案，前面埋的闲笔最后全接上了",
+        }
+    )
+    assert line_tv.startswith("- 奇巧计程车 第1季（2021 · 共13集 · 豆瓣 9.4）\n  ")
+    assert "AI" not in line_tv and "延伸推荐" not in line_tv
+
+    line_movie = plugin_mod.SmartDiscover._format_notify_item_line(
+        {
+            "display_title": "暗战",
+            "media_type": "movie",
+            "year": "1999",
+            "rating": 7.4,
+            "douban_rating": None,
+            "channel_label": "延伸推荐",
+            "reason": "刘德华和刘青云一场72小时的猫鼠游戏，节奏干脆利落",
+        }
+    )
+    assert line_movie.startswith("- 暗战（1999 · 评分 7.4）\n  ")
+
 
 
 

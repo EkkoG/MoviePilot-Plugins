@@ -434,7 +434,7 @@ class SmartDiscover(_PluginBase):
         "自动发现并订阅库外高分电影、已完结单季短剧、已看剧集下一季和系列续集（支持复用主程序 AI 终选）。"
     )
     plugin_icon = "Youtube_A.png"
-    plugin_version = "1.11.0"
+    plugin_version = "1.11.1"
     plugin_author = "EkkoG"
     author_url = "https://github.com/EkkoG/MoviePilot-Plugins"
     plugin_config_prefix = "smartdiscover_"
@@ -641,10 +641,7 @@ class SmartDiscover(_PluginBase):
         for it in items[:8]:
             if not first_poster and it.get("poster_url"):
                 first_poster = str(it["poster_url"])
-            lines.append(
-                f"- {it.get('display_title') or it.get('title')}（{it.get('year') or '未知年份'}，{it.get('channel_label')}，评分 {it.get('rating')}）\n"
-                f"  {it.get('reason') or it.get('message') or ''}"
-            )
+            lines.append(self._format_notify_item_line(it))
         post_kwargs: Dict[str, Any] = {
             "channel": channel,
             "mtype": MessageType.Subscribe,
@@ -3623,10 +3620,7 @@ class SmartDiscover(_PluginBase):
             logger.info(f"[SmartDiscover] {summary}")
 
             if send_global_notify and cfg.notify and added_records:
-                lines = [
-                    f"- {r['display_title']}（{r['year'] or '未知年份'}，{r['channel_label']}，评分 {r['rating']}）\n  {r['reason']}"
-                    for r in added_records
-                ]
+                lines = [self._format_notify_item_line(r) for r in added_records]
                 if cleaned_stale:
                     lines.append(f"\n另已自动清理 {cleaned_stale} 条超过 {cfg.stale_days} 天无进展的旧淘片订阅。")
                 first_poster = next((str(r["poster_url"]) for r in added_records if r.get("poster_url")), "")
@@ -4240,6 +4234,27 @@ class SmartDiscover(_PluginBase):
         }
 
     @staticmethod
+    def _format_notify_item_line(item: Dict[str, Any]) -> str:
+        """格式化通知消息中的单条推荐：头部展示年份/集数/评分，正文保留自然推荐语，不重复塞系统渠道黑话。"""
+        title = str(item.get("display_title") or item.get("title") or "未命名影片").strip()
+        meta_parts: List[str] = []
+        year = str(item.get("year") or "").strip()
+        if year:
+            meta_parts.append(year)
+        ep_count = item.get("episode_count")
+        if str(item.get("media_type") or "").strip().lower() == "tv" and isinstance(ep_count, int) and ep_count > 0:
+            meta_parts.append(f"共{ep_count}集")
+        douban_rating = item.get("douban_rating")
+        rating = item.get("rating")
+        if isinstance(douban_rating, (int, float)) and not isinstance(douban_rating, bool) and douban_rating > 0:
+            meta_parts.append(f"豆瓣 {douban_rating:.1f}")
+        elif isinstance(rating, (int, float)) and not isinstance(rating, bool) and rating > 0:
+            meta_parts.append(f"评分 {rating:.1f}")
+        header = f"- {title}（{' · '.join(meta_parts)}）" if meta_parts else f"- {title}"
+        reason = str(item.get("reason") or item.get("message") or "").strip()
+        return f"{header}\n  {reason}" if reason else header
+
+    @staticmethod
     def _build_media_card(item: Dict[str, Any], *, is_preview: bool = False) -> dict:
         """紧凑白底描边影视卡片：内边距海报 + 单行标题 + 精简徽章 + 两行理由 + 底部元信息，高度与海报齐平。"""
         status_meta = {
@@ -4250,17 +4265,22 @@ class SmartDiscover(_PluginBase):
         }
         short_channels = {
             "追更已看剧集下一季": "追更下一季",
-            "补全已看电影系列": "系列续集",
+            "补全已看电影系列": "系列补全",
+            "系列作品补全": "系列补全",
             "院线热映补全前作": "院线补前作",
+            "院线热映补前作": "院线补前作",
             "常看影人代表作": "常看影人",
-            "AI 跨圈层发掘": "AI发掘",
+            "最爱影人补完": "常看影人",
+            "AI 跨圈层发掘": "延伸推荐",
             "成员豆瓣想看": "豆瓣想看",
-            "全家豆瓣高星典藏": "豆瓣典藏",
-            "亲友好评安利": "亲友安利",
-            "猜你喜欢电影": "猜你喜欢",
+            "全家豆瓣高星典藏": "全家豆瓣高分",
+            "亲友好评安利": "成员好评",
+            "猜你喜欢电影": "同类电影",
             "已完结单季短剧": "完结短剧",
-            "豆瓣口碑精选": "豆瓣口碑",
-            "TMDB 近期热门": "TMDB热门",
+            "完结短剧精选": "完结短剧",
+            "豆瓣口碑精选": "豆瓣高分",
+            "TMDB 近期热门": "近期热门",
+            "近期口碑热门": "近期热门",
         }
         title = str(item.get("display_title") or item.get("title") or "未命名影片").strip()
         year = str(item.get("year") or "").strip()

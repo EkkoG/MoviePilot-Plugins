@@ -1604,7 +1604,7 @@ class CuratorToolRuntime:
                 {
                     "name": "check_pt_availability",
                     "description": (
-                        f"在确定最终推荐名单前，按主程序过滤规则只读检索 PT 站点是否有有效做种资源（做种数/画质/中字提示）。"
+                        f"在确定最终推荐名单前，按主程序过滤规则只读检索 PT 站点是否有有效做种资源（仅用于选片排雷，不要把画质、中字或做种情况写进推荐语）。"
                         f"全轮最多查 {self._max_pt_checks} 部，请只对最后准备入选的头部候选调用。"
                     ),
                     "parameters": {
